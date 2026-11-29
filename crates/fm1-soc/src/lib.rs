@@ -618,6 +618,16 @@ impl Soc {
         self.reset_req.is_some()
     }
 
+    /// A reset asked for from outside the chip (a UI key, say), not by the firmware itself:
+    /// `chip_reset` on the next cpu0 boundary, same as `p33::Event::Reset`'s PR_PWR path.
+    /// Lets a terminal already attached to the USB CDC console (which `CdcPort::service`
+    /// does not tear down across a reset, only on a real unplug) watch the boot banner print
+    /// again without having had to be connected before the device first came up.
+    pub fn request_reset(&mut self) {
+        self.reset_req.get_or_insert(p33::P33::RST_SOFT);
+        self.periph.next_due = 0;
+    }
+
     /// The reset that is due: cpu0 back where the loader started it, the chip's registers as
     /// the loader left them, core 1 held (the runner drops it: `resets` counts up), the boot
     /// parameters written again, the cause in P33's `RST_SRC`, the HW DSP, EQ and SRC units'

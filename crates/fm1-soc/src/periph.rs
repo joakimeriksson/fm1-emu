@@ -332,6 +332,10 @@ pub enum Action {
     KeyVel { vel: u8 },
     /// FM-1: a held key pressed to the force of velocity `vel` (aftertouch; 1..127).
     Pressure { id: u8, vel: u8 },
+    /// Not a panel input: a chip reset asked for from outside (a UI key), same as the firmware's
+    /// own PR_PWR request. `Periph::apply` does not carry this out itself -- there is no `Soc`
+    /// to call `request_reset` on from here -- the caller must match it before `apply`.
+    Reset,
 }
 
 /// A key's force: from `from` to `to` (0..1) over `dur` cycles from cycle `t0`.
@@ -778,6 +782,9 @@ impl Periph {
                 }
                 self.uart.q.push_back(b);
             }
+            // Carried out by `Soc::request_reset`, not here: `Periph` alone can't reach it.
+            // Callers of `apply` match this out first; this arm only keeps the match exhaustive.
+            Action::Reset => {}
         }
     }
 
