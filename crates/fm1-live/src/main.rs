@@ -343,6 +343,8 @@ struct Machine {
     flag_audit: Option<FlagAudit>,
     /// --remote: what the firmware has played, for FM1.getAudioMetrics
     heard: remote::Heard,
+    /// --remote: the keys FM1.pressButton holds down, and when each goes up
+    held: remote::Held,
 }
 
 /// FM1_FLAG_AUDIT: while the reference loop steps cpu0, every instruction that reads psr flags is
@@ -495,7 +497,7 @@ impl Machine {
         let watch_call = std::env::var("FM1_WATCH_LEDPUT").ok().and_then(|v| v.parse().ok()).map(|ms| (0x0201_ad60u32, ms));
         let blocks = blocks && watch_call.is_none();
         let flag_audit = std::env::var_os("FM1_FLAG_AUDIT").map(|_| FlagAudit::default());
-        Ok(Self { m, skip_log, blocks, watch_call, watch_hits: 0, flag_audit, heard: Default::default() })
+        Ok(Self { m, skip_log, blocks, watch_call, watch_hits: 0, flag_audit, heard: Default::default(), held: Default::default() })
     }
 
     /// Run n instructions of cpu0, and of cpu1 alongside once it is running
@@ -1558,7 +1560,8 @@ remote:   --remote PORT  another program plays and reads this run: JSON-RPC over
                          and a page with the LCD at http://127.0.0.1:PORT (README: Remote control)
           --host ADDR    with --remote: listen on ADDR, not 127.0.0.1 (0.0.0.0: every interface). There is
                          no password: whoever reaches the address can play and read the emulator
-          --headless     with --remote: no window, no sound, no MIDI inputs
+          --headless     with --remote: no window, no sound, no MIDI inputs. It runs until FM1.quit (which
+                         saves --flash, as closing the window does); killed, it saves nothing
 headless: --bench MS   run MS emulated ms as fast as it goes, report the speed
           --shot MS    run MS ms, then write the panel to work/panel.ppm
           --record DIR with --shot: a PPM frame every 16 ms (62.5 fps) as DIR/000000.ppm…, and the audio
@@ -1820,7 +1823,7 @@ fn main() {
     // --remote: its server (threads of its own), and what they ask of the machine, for the emulation thread
     let jobs = o.remote.map(|port| {
         let host = o.host.unwrap_or(std::net::Ipv4Addr::LOCALHOST.into());
-        match remote::start(host, port, &o.name, board, leds.clone(), status.clone()) {
+        match remote::start(host, port, &o.name, board, leds.clone(), status.clone(), o.headless.then(|| quit.clone())) {
             Ok((mut addr, jobs)) => {
                 // (listening on every interface: this computer's own is the one to show)
                 if addr.ip().is_unspecified() {
@@ -1849,6 +1852,7 @@ fn main() {
         let flash = o.flash.clone();
         let recorder = recorder.clone();
         let floor_ms = o.latency_ms;
+        let headless = o.headless;
         std::thread::spawn(move || {
             let _priority = high_priority();
             let start = Instant::now();
@@ -1947,7 +1951,9 @@ fn main() {
                         speed, m.soc.periph.hz / 1_000_000, buffered, target.ms, ring.underruns.load(Ordering::Relaxed),
                         if audio_lost { " | AUDIO STOPPED" } else { "" }
                     );
-                    if e / 2000 != stat_emu / 2000 {
+                    // (not from a headless run: what started it may not be reading what it says, and
+                    // a pipe that is full would stop this thread; FM1.getInfo has the line)
+                    if e / 2000 != stat_emu / 2000 && !headless {
                         eprintln!("[{:5.1} s] {}", e as f64 / 1000.0, status.lock().unwrap());
                     }
                     stat_emu = e;
@@ -1960,11 +1966,15 @@ fn main() {
     };
 
     if o.headless {
-        // no window to close: it runs until it is killed, or until the machine halts
-        let _ = emu.join();
+        // no window to close: it runs until FM1.quit (its --flash saved as the thread ends), until
+        // the machine halts, or until it is killed
+        if emu.join().is_err() {
+            std::process::exit(101); // (the emulation thread panicked, and has said so)
+        }
         if status.lock().unwrap().starts_with("halted") {
             std::process::exit(1);
         }
+        std::thread::sleep(Duration::from_millis(100)); // (FM1.quit's answer leaves before the program does)
         return;
     }
     if board == fm1_soc::Board::Smk37 {

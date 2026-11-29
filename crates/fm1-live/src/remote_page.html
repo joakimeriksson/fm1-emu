@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html><head><meta charset="utf-8"><title>FM-1 (native)</title>
+<html><head><meta charset="utf-8"><title>fm1-live</title>
 <style>
   body { margin: 0; background: #18191b; display: flex; flex-direction: column; align-items: center; }
   canvas { image-rendering: pixelated; }
@@ -20,7 +20,10 @@ let ws;
 function connect() {
   ws = new WebSocket(wsUrl);
   ws.binaryType = 'arraybuffer';
-  ws.onopen = function() { rpc('FM1.streamLcd', {on: true}); };
+  ws.onopen = function() {
+    rpc('FM1.streamLcd', {on: true});
+    rpc('FM1.getInfo').then(function(i) { document.title = (i.board || 'fm1-live') + ' \u00b7 ' + i.firmware; }, function() {});
+  };
   ws.onmessage = function(ev) {
     if (ev.data instanceof ArrayBuffer) {
       const rgba = new Uint8ClampedArray(ev.data);
@@ -63,6 +66,7 @@ function rpc(method, params) {
   });
 }
 
+// (the FM-1's names: an SMK-37 takes ids with pressButton(id) and turnEncoder(enc, clicks))
 const Button = {OCT_DOWN:0, OCT_UP:1, FX:2, SCL:3, ENV:4, LFO:5, EDIT:6, GLO:7,
                 HOME:8, SAVE:9, ARP:10, SEQ:11, PLAY:12, REC:13};
 const Encoder = {SELECT:0, ALGORITHM:1, KNOB1:2, KNOB2:3, KNOB3:4, KNOB4:5, PRESETS:6};
@@ -103,6 +107,6 @@ window.remoteApi = function() {
           nav: ['SELECT','PRESETS','ALGORITHM'],
           rpc: ['FM1.getInfo','FM1.getLcd','FM1.lcdHash','FM1.lcdRevision',
                 'FM1.getLeds','FM1.getAudioMetrics','FM1.getEngineState',
-                'FM1.pressButton','FM1.turnEncoder','FM1.sendMidi','FM1.streamLcd']};
+                'FM1.pressButton','FM1.turnEncoder','FM1.sendMidi','FM1.streamLcd','FM1.quit']};
 };
 </script></body></html>
