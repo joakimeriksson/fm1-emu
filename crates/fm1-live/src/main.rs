@@ -1337,6 +1337,92 @@ impl UsbPorts {
     fn open(&mut self, _name: &str, _tx: &mpsc::Sender<Vec<u8>>) {}
 }
 
+/// --usb, live: the device's USB CDC-ACM console (if its configuration has one) as a PTY on
+/// this computer, for a real terminal (screen, minicom, ...) to talk to while it is on the bus.
+#[derive(Default)]
+struct CdcPort {
+    /// The PTY's master end: written with the device's output, read (on `open`'s thread) for
+    /// what a terminal attached to the slave end types.
+    master: Option<std::fs::File>,
+    /// The slave's path (`/dev/pts/N`), printed once when the console opens.
+    path: Option<String>,
+}
+
+impl CdcPort {
+    /// The bus's news: bytes typed into the PTY go to the device, its console output comes
+    /// back out the PTY. A no-op once `UsbEvent::Detached` or no PTY (Windows; openpty failed).
+    fn service(&mut self, m: &mut Machine, rx: &mpsc::Receiver<Vec<u8>>, tx: &mpsc::Sender<Vec<u8>>) {
+        if self.master.is_none() && m.soc.usb.cdc_connected() {
+            if let Some(path) = self.open(tx) {
+                eprintln!("USB: CDC console on {path} (connect with: screen {path}, or minicom -D {path})");
+                self.path = Some(path);
+            }
+        }
+        if self.master.is_some() {
+            while let Ok(bytes) = rx.try_recv() {
+                m.soc.usb.cdc_send(&bytes);
+            }
+            let out = m.soc.usb.cdc_take();
+            if !out.is_empty() {
+                use std::io::Write;
+                if let Err(e) = self.master.as_mut().unwrap().write_all(&out) {
+                    eprintln!("USB: CDC console: {e}; closing {}", self.path.as_deref().unwrap_or(""));
+                    *self = CdcPort::default();
+                }
+            }
+        }
+        if !m.soc.usb.cdc_connected() && self.master.is_some() {
+            *self = CdcPort::default();
+        }
+    }
+
+    /// A PTY pair (BSD-style, `openpty`): the slave's path is handed to the user to open with
+    /// their own terminal program, same idea as `midir`'s virtual MIDI port but for a byte
+    /// stream instead of MIDI messages. A reader thread feeds `tx` (`service`'s `rx.try_recv()`
+    /// drains it) so `service` never blocks on a read.
+    #[cfg(unix)]
+    fn open(&mut self, tx: &mpsc::Sender<Vec<u8>>) -> Option<String> {
+        use nix::pty::openpty;
+        let pty = openpty(None, None).ok()?;
+        let path = nix::unistd::ttyname(&pty.slave).ok()?.to_string_lossy().into_owned();
+        // We only need the slave's path: the terminal program the user runs opens its own fd on
+        // it. Dropping ours here does not affect that -- a PTY slave exists as long as its
+        // device node does, not as long as some fd has it open.
+        drop(pty.slave);
+        let master = std::fs::File::from(pty.master);
+        let reader = master.try_clone().ok()?;
+        let tx = tx.clone();
+        std::thread::spawn(move || cdc_reader(reader, tx));
+        self.master = Some(master);
+        Some(path)
+    }
+    #[cfg(not(unix))]
+    fn open(&mut self, _tx: &mpsc::Sender<Vec<u8>>) -> Option<String> {
+        None
+    }
+}
+
+/// `CdcPort::open`'s reader thread: blocking reads of what a terminal on the PTY's slave end
+/// types, each push sent up through `tx` (consumed by `service`'s `rx.try_recv()`), mirroring
+/// `UsbPorts::open`'s `midir` virtual-input callback.
+#[cfg(unix)]
+fn cdc_reader(mut master: std::fs::File, tx: mpsc::Sender<Vec<u8>>) {
+    use std::io::Read;
+    let mut buf = [0u8; 256];
+    loop {
+        match master.read(&mut buf) {
+            Ok(0) => break, // every fd on the slave closed: nothing left to serve
+            Ok(n) => {
+                if tx.send(buf[..n].to_vec()).is_err() {
+                    break; // the emulation thread is gone
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+}
+
 /// FM1_DUMPRAM=FILE: the RAM as the run left it.
 fn dump_ram(m: &mut Machine) {
     if let Ok(path) = std::env::var("FM1_DUMPRAM") {
@@ -1787,6 +1873,7 @@ fn main() {
     let control = Arc::new(control);
     let _midi = midi_inputs(&o, &tx, &control);
     let (usb_tx, usb_rx) = mpsc::channel::<Vec<u8>>();
+    let (cdc_tx, cdc_rx) = mpsc::channel::<Vec<u8>>();
     let usb_on = o.usb;
     // F3: a WAV of what the firmware plays, written as the emulation makes it
     let recorder: Arc<Mutex<Option<wav::Wav>>> = Arc::new(Mutex::new(None));
@@ -1805,6 +1892,7 @@ fn main() {
             let mut last_stat = Instant::now();
             let (mut stat_emu, mut stat_wall) = (0u64, Instant::now());
             let mut usb_ports = UsbPorts::default();
+            let mut cdc_port = CdcPort::default();
             let mut target = AudioTarget::new(floor_ms, Instant::now());
             let mut underruns_seen = 0u64;
             let mut audio_lost = false;
@@ -1814,6 +1902,7 @@ fn main() {
                 }
                 if usb_on {
                     usb_ports.service(&mut m, &usb_rx, &usb_tx);
+                    cdc_port.service(&mut m, &cdc_rx, &cdc_tx);
                 }
                 let real = start.elapsed().as_secs_f64() * 1000.0 - offset_ms;
                 let emu_ms = m.soc.periph.cycles as f64 * 1000.0 / m.soc.periph.hz as f64;

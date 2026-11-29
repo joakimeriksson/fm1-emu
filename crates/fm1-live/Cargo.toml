@@ -13,6 +13,10 @@ cpal = "0.15"
 midir = "0.10"
 fm1-map = { path = "../fm1-map" }
 
+# --usb's CDC console: a PTY, so a real terminal (screen, minicom) can talk to it
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.29", features = ["term"] }
+
 # --exclusive: WASAPI exclusive mode
 [target.'cfg(windows)'.dependencies]
 wasapi = "0.26"
