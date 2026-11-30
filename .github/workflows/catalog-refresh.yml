@@ -1,0 +1,106 @@
+# The page's catalog kept up with the FM-1 Firmware Hub. Every day tools/catalog_refresh.py takes
+# the Hub's list, fetches and plays what moved to a newer package or is new (the JIT and the
+# interpreter must agree, and the audio must last), holds back what fails, and measures a minimum
+# clock for what plays. What that changes is pushed to the branch `catalog-refresh` and proposed
+# as one pull request, which the next day's run brings up to date; nothing reaches master until
+# that pull request is merged by hand.
+#
+# - A pull request opened by a workflow starts no workflows of its own, so this one starts the
+#   tests and the catalog check on the branch itself (their results show on the pull request).
+# - Opening the pull request needs Settings -> Actions -> General -> "Allow GitHub Actions to
+#   create and approve pull requests". Without it the branch is still pushed, and the run fails
+#   with a link that opens the pull request by hand.
+# - GitHub stops a scheduled workflow after 60 days without a commit to the repository; "Run
+#   workflow" on its page starts it again.
+# - A pull request that changes this file or the tools it runs does the refresh too, as a
+#   rehearsal: nothing is pushed or proposed from it.
+
+name: Catalog refresh
+
+on:
+  schedule:
+    - cron: '17 5 * * *'      # 05:17 UTC, every day
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/catalog-refresh.yml
+      - tools/catalog_refresh.py
+      - tools/hub_catalog.mjs
+      - tools/clock_floors.py
+      - tools/readme_firmwares.mjs
+
+permissions:
+  contents: read
+
+# (one at a time: two runs would push the same branch)
+concurrency:
+  group: catalog-refresh-${{ github.event_name == 'pull_request' && github.ref || 'master' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  refresh:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    # (the branch, its pull request, and the two workflows started on it; a rehearsal uses none)
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Rust and ALSA headers
+        run: |
+          command -v cargo || { curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal; echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"; }
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libasound2-dev pkg-config
+
+      - name: Build fm1-live
+        run: cargo build --release -p fm1-live
+
+      - name: Refresh the catalog
+        run: |
+          python3 tools/catalog_refresh.py --summary "$RUNNER_TEMP/summary.md"
+          cat "$RUNNER_TEMP/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          git status --short
+
+      - name: Propose what changed
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          if git diff --quiet; then
+            echo "Nothing to propose: the catalog is current with the Hub."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          day=$(date -u +%F)
+          git checkout -q -B catalog-refresh
+          git add -u
+          git commit -q -m "Catalog: the Hub's day ($day)"
+          # (the branch as an earlier run left it: the same files again are not pushed again)
+          if git fetch -q origin catalog-refresh 2>/dev/null && [ "$(git rev-parse 'HEAD^{tree}')" = "$(git rev-parse 'FETCH_HEAD^{tree}')" ]; then
+            echo "The branch catalog-refresh already has this."
+          else
+            git push -q --force origin catalog-refresh
+            gh workflow run pages.yml --repo "$REPO" --ref catalog-refresh
+            gh workflow run catalog.yml --repo "$REPO" --ref catalog-refresh
+          fi
+          {
+            cat "$RUNNER_TEMP/summary.md"
+            echo
+            echo "Made by the Catalog refresh workflow (tools/catalog_refresh.py) on $day. The next day's run brings this pull request up to date until it is merged or closed."
+          } > "$RUNNER_TEMP/body.md"
+          pr=$(gh pr list --repo "$REPO" --head catalog-refresh --state open --json number --jq '.[0].number')
+          if [ -n "$pr" ]; then
+            gh pr edit "$pr" --repo "$REPO" --title "Catalog: the Hub's day ($day)" --body-file "$RUNNER_TEMP/body.md"
+          elif ! gh pr create --repo "$REPO" --base "${{ github.event.repository.default_branch }}" --head catalog-refresh --title "Catalog: the Hub's day ($day)" --body-file "$RUNNER_TEMP/body.md"; then
+            echo "::error::The branch catalog-refresh is pushed, but this workflow may not open a pull request (Settings -> Actions -> General -> Allow GitHub Actions to create and approve pull requests). Open it by hand: https://github.com/$REPO/compare/catalog-refresh?expand=1"
+            exit 1
+          fi
