@@ -820,6 +820,11 @@ impl Periph {
         self.uart.q.len()
     }
 
+    /// How many more MIDI bytes the queue behind the jack takes before it drops them.
+    pub fn midi_room(&self) -> usize {
+        MIDI_QUEUE_MAX.saturating_sub(self.uart.q.len())
+    }
+
     /// MIDI bytes dropped (no receiver set up: the UART off or no DMA ring; or a full queue).
     pub fn midi_dropped(&self) -> u64 {
         self.uart.dropped
