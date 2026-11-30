@@ -12,7 +12,9 @@
    they were), a new one stays out of the file (the page still lists it among the Hub's newcomers,
    marked as not yet run here, web/fwsc.js hubNewcomers). A firmware gone from the Hub leaves
    tests/catalog.json too.
-4. What moved or is new and plays gets its minimum clock (tools/clock_floors.py).
+4. What moved or is new and plays gets its minimum clock (tools/clock_floors.py) and a picture
+   of its screen for its card (tools/firmware_shots.py, which needs numpy and Pillow; a picture
+   that cannot be taken is said and is not an error: the card goes without).
 5. docs/FIRMWARES.md, the list with authors the README links to, follows the file
    (tools/readme_firmwares.mjs).
 6. The summary (markdown, for a pull request) says what moved, what is new, what was held back
@@ -107,6 +109,13 @@ measured = [i for i in playable if i not in held]
 if measured and sh([sys.executable, "tools/clock_floors.py", "--jobs", jobs, *measured]).returncode != 0:
     sys.exit("clock_floors.py failed")
 
+# (with nothing to take it still drops the pictures of firmwares gone from the catalog)
+shots = sh([sys.executable, "tools/firmware_shots.py", "--jobs", jobs, *(measured or ["-"])], capture_output=True)
+print(shots.stdout, shots.stderr, sep="")
+no_picture = [m.group(1) for m in re.finditer(r"^(\S+): (?!ok$)", shots.stdout, re.M) if m.group(1) in after]
+if shots.returncode != 0 and not no_picture:
+    sys.exit("firmware_shots.py failed")
+
 if sh(["node", "tools/readme_firmwares.mjs"]).returncode != 0:
     sys.exit("readme_firmwares.mjs failed")
 
@@ -130,6 +139,8 @@ if held:
     lines += [""]
 if gone:
     lines += ["**Gone from the Hub:** " + ", ".join(before[i]["name"] for i in gone), ""]
+if no_picture:
+    lines += ["**No picture taken** (the card goes without): " + ", ".join(after[i]["name"] for i in no_picture), ""]
 summary = "\n".join(lines) if (moved or new or gone) else "The catalog is current with the Hub."
 print("\n" + summary)
 if summary_path:

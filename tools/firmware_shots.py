@@ -108,9 +108,12 @@ def main():
                 failed.append(fid)
                 print(f"{fid}: {status}", flush=True)
     # the list the page reads: each picture by the start of its hash (its URL's ?v=, so a new
-    # picture is fetched again), and whether it belongs on the wall
+    # picture is fetched again), and whether it belongs on the wall. Every firmware of the catalog
+    # that has a picture, whether or not its package is here: a run for a few firmwares (the
+    # catalog's refresh fetches only what moved) keeps the others' pictures
+    known = [f["id"] for f in catalog]
     listed = {}
-    for fid in sorted(have):
+    for fid in sorted(known):
         p = os.path.join(OUT, fid + ".webp")
         if os.path.exists(p):
             e = {"v": hashlib.sha256(open(p, "rb").read()).hexdigest()[:8]}
@@ -118,7 +121,7 @@ def main():
                 e["wall"] = False
             listed[fid] = e
     for f in os.listdir(OUT):
-        if f.endswith(".webp") and f[:-5] not in have:
+        if f.endswith(".webp") and f[:-5] not in known:
             os.remove(os.path.join(OUT, f))          # (a firmware no longer in the catalog)
     with open(os.path.join(OUT, "shots.json"), "w") as fh:
         json.dump(listed, fh, indent=0, sort_keys=True)

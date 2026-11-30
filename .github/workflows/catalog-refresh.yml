@@ -27,6 +27,7 @@ on:
       - tools/catalog_refresh.py
       - tools/hub_catalog.mjs
       - tools/clock_floors.py
+      - tools/firmware_shots.py
       - tools/readme_firmwares.mjs
 
 permissions:
@@ -58,6 +59,8 @@ jobs:
           command -v cargo || { curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal; echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"; }
           sudo apt-get update -qq
           sudo apt-get install -y -qq libasound2-dev pkg-config
+          # (tools/firmware_shots.py: the pictures on the cards)
+          python3 -m pip install --quiet --user numpy pillow
 
       - name: Build fm1-live
         run: cargo build --release -p fm1-live
@@ -74,7 +77,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
         run: |
-          if git diff --quiet; then
+          if [ -z "$(git status --porcelain web tests docs)" ]; then
             echo "Nothing to propose: the catalog is current with the Hub."
             exit 0
           fi
@@ -82,7 +85,7 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           day=$(date -u +%F)
           git checkout -q -B catalog-refresh
-          git add -u
+          git add -A web tests docs      # (new firmwares' pictures are new files)
           git commit -q -m "Catalog: the Hub's day ($day)"
           # (the branch as an earlier run left it: the same files again are not pushed again)
           if git fetch -q origin catalog-refresh 2>/dev/null && [ "$(git rev-parse 'HEAD^{tree}')" = "$(git rev-parse 'FETCH_HEAD^{tree}')" ]; then
