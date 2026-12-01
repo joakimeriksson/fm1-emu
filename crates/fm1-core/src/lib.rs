@@ -3882,7 +3882,18 @@ impl Cpu {
             // goto from inside it back out of it (`pred_left_back`)
             self.pred_skips.retain(|&(te, _, ts)| pc <= te && !(back && ts <= at && at < te && pred_left_back(pc, ts, next_pc, rets)));
         }
-        if self.rep_end != 0 && jumped.is_none() && self.pc == self.rep_end {
+        // Reaching rep_end ends one iteration whether the last instruction in the block fell
+        // through to it or branched there itself (`rep N R { ...; goto 0 }`, newlib's lock
+        // primitives: a retry/early-exit branch *inside* the block, landing on its own end) --
+        // both are "at" (this instruction's own address) inside [rep_start, rep_end). Only an
+        // unrelated jump from *outside* the block that happens to land exactly on rep_end (not
+        // this instruction's own doing) must stay excluded, or a still-genuinely-in-progress rep
+        // would look finished. Before this, the `jumped.is_none()` form excluded the branch-exit
+        // case too, leaving rep_end stuck non-zero forever once such a branch was taken --
+        // irq_ready() requires rep_end == 0, so every interrupt (including the timer tick
+        // mruby/c's scheduler and this port's USB polling depend on) silently stopped firing.
+        let rep_block_own_branch = jumped.is_some() && self.rep_start <= at && at < self.rep_end;
+        if self.rep_end != 0 && self.pc == self.rep_end && (jumped.is_none() || rep_block_own_branch) {
             // fell off the end of a rep block: count down, loop or finish
             let remaining = match self.rep_reg {
                 Some(r) => {
@@ -5053,6 +5064,33 @@ mod tests {
         let mut cpu = Cpu::new(0);
         cpu.step(&mut ram).unwrap();
         assert_eq!(cpu.pc, 4); // 2 + 2
+    }
+
+    /// A real crash: felucca-bsp's port/femtoruby/main.c (a bare-metal, no-OS firmware) hung
+    /// solid -- CPU pegged, no more output -- within seconds of the first byte ever arriving over
+    /// its USB CDC console. newlib's lock primitives (this corpus: pi32v2 clang 4.0.1) compile a
+    /// spinlock retry/early-exit as `rep N R { ...; goto 0 }`: an unconditional branch *as the
+    /// block's own last instruction*, landing exactly on rep_end (the fall-through address) --
+    /// functionally a no-op (falling through would land there too), but still a `jumped`.
+    /// `finish()`'s old `self.rep_end != 0 && jumped.is_none() && self.pc == self.rep_end` check
+    /// excluded exactly this case, so the loop/finish bookkeeping below it never ran: rep_end
+    /// stayed stuck at that address forever. `irq_ready()` requires `rep_end == 0` (a rep in
+    /// progress can't safely be interrupted), so every interrupt silently stopped firing from
+    /// that point on -- including the timer tick a no-OS port's whole scheduler and USB polling
+    /// run on, which is what actually hung: not this instruction, everything *after* it.
+    /// `rep 8 2 { nop; nop; nop; goto 0 }` (`30 81` + `00 00` x3 + `04 80`, bytes lifted from a
+    /// real build's disassembly rather than hand-encoded, so this is decoded exactly as that
+    /// firmware's compiled code was): a tiny, self-contained repro of the same shape.
+    #[test]
+    fn a_rep_blocks_own_branch_to_its_end_still_finishes_the_rep() {
+        let code = [0x30u8, 0x81, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x80];
+        let mut ram = FlatRam::new(code.to_vec());
+        let mut cpu = Cpu::new(0);
+        for _ in 0..9 {
+            cpu.step(&mut ram).unwrap();
+        }
+        assert_eq!(cpu.pc, 10, "both rep iterations ran: 2 x (3 nops + the branch)");
+        assert_eq!(cpu.rep_end, 0, "stuck non-zero is the actual bug: irq_ready() would never pass again");
     }
 
     #[test]
@@ -7111,7 +7149,19 @@ fn has(h: &str, n: &str) -> bool {
 
 fn trace_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("FM1_TRACE").is_ok())
+    *ON.get_or_init(|| std::env::var("FM1_TRACE").is_ok()) || RX_TRACE_TRIGGERED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static RX_TRACE_TRIGGERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Temporary: with FM1_TRACE_FROM_RX set, a caller (fm1-soc's usb.rs, the moment a byte actually
+/// reaches an RX endpoint) can arm `trace_on()` retroactively -- a full per-instruction trace from
+/// exactly the interesting moment on, skipping the tens of thousands of boring boot instructions
+/// FM1_TRACE alone would have to print through first.
+pub fn arm_rx_trace() {
+    if std::env::var_os("FM1_TRACE_FROM_RX").is_some() {
+        RX_TRACE_TRIGGERED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// Temporary: forces the same single-step path FM1_TRACE does (`run_fast`'s early return, this

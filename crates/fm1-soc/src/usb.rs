@@ -715,6 +715,7 @@ impl Usb {
         if std::env::var_os("FM1_RX_LOG").is_some() {
             eprintln!("RX: dev_out ep={n} set intrrx={:#06x} rx_rdy={}", self.intrrx, e.rx_rdy);
         }
+        fm1_core::arm_rx_trace();
         Reply::Ack
     }
 

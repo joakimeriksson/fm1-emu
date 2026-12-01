@@ -563,6 +563,14 @@ pub fn cpu0_between(cpu: &mut Cpu, soc: &mut Soc) {
         cpu.pc_win = soc.pc_windows();
     }
     soc.periph.in_isr = !cpu.irq_levels.is_empty();
+    if std::env::var_os("FM1_IRQ_LOG").is_some() && !soc.periph.any_pending() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static N: AtomicU32 = AtomicU32::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        if n % 500_000 == 0 {
+            eprintln!("IRQ: any_pending()=false (n={n}) ie={} irq_levels={:?}", cpu.ie, cpu.irq_levels);
+        }
+    }
     if soc.periph.any_pending() {
         if let Some((irq, prio)) = soc.pending_irq() {
             if cpu.irq_ready(prio) {
@@ -577,6 +585,27 @@ pub fn cpu0_between(cpu: &mut Cpu, soc: &mut Soc) {
                 if irq == 1 {
                     soc.periph.exc_pending = false; // (the exception: taken once)
                 }
+            } else if std::env::var_os("FM1_IRQ_LOG").is_some() {
+                // Temporary: something is pending (irq, prio) but irq_ready() blocked it --
+                // dumps every term of irq_ready()'s AND chain so a stuck one is visible directly,
+                // throttled (this is the hang's *steady state*, called every cpu0_between).
+                use std::sync::atomic::{AtomicU32, Ordering};
+                static N: AtomicU32 = AtomicU32::new(0);
+                let n = N.fetch_add(1, Ordering::Relaxed);
+                if n % 5000 == 0 {
+                    eprintln!(
+                        "IRQ: pending irq={irq} prio={prio} BLOCKED ie={} sreg0_bit8={} rep_end={} pred_skips={} pair_pending={} hold_irq={} irq_levels={:?} nest_ok={}",
+                        cpu.ie, cpu.sreg_store[0] & 0x100 != 0, cpu.rep_end, cpu.pred_skips.len(),
+                        cpu.pair_pending.is_some(), cpu.hold_irq, cpu.irq_levels, cpu.nest_ok
+                    );
+                }
+            }
+        } else if std::env::var_os("FM1_IRQ_LOG").is_some() {
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static N: AtomicU32 = AtomicU32::new(0);
+            let n = N.fetch_add(1, Ordering::Relaxed);
+            if n % 5000 == 0 {
+                eprintln!("IRQ: any_pending() true but pending_irq() returned None");
             }
         }
     }
