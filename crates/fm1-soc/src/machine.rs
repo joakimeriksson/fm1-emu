@@ -567,6 +567,9 @@ pub fn cpu0_between(cpu: &mut Cpu, soc: &mut Soc) {
         if let Some((irq, prio)) = soc.pending_irq() {
             if cpu.irq_ready(prio) {
                 let handler = soc.read32(VEC_BASE + 4 * irq as u32);
+                if std::env::var_os("FM1_IRQ_LOG").is_some() {
+                    eprintln!("IRQ: irq={irq} prio={prio} handler={handler:#010x} pc={:#010x}", cpu.pc);
+                }
                 cpu.interrupt(handler, prio);
                 // the handler's first instruction may stay in compiled code (a micro-op now):
                 // TIMER4's idle skip must see "in an ISR" from that instruction on

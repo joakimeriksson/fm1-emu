@@ -668,7 +668,7 @@ impl Cpu {
     /// their tests per instruction, which cost it 30%).
     #[inline(always)]
     fn run_fast_in<B: Bus, const STRETCH: bool, const COST: bool>(&mut self, bus: &mut B, budget: u32) -> Result<(u32, bool), CoreError> {
-        if trace_on() {
+        if trace_on() || force_single_step() {
             return Ok((0, false));
         }
         let mut n = 0u32;
@@ -2828,7 +2828,14 @@ impl Cpu {
             }
         };
         match s {
-            "nop" | "csync" | "pfetch [R]"
+            // "sevl" (SEV Local): sets this core's own WFE event latch, which this emulator's
+            // "idle" doesn't model as a gated latch at all (`bus.idle` below just lets time pass
+            // unconditionally) -- so, same as the others here, a plain no-op is correct. Only
+            // ever reached by the slow/general decode path (`exec_syntax`): the hot `run_fast`/
+            // `step_one`'s `l.fast` micro-op path has its own separate handling and never gets
+            // here, which is why this was undiscovered until something forced single-step
+            // through FM1_TRACE/FM1_NO_FAST instead.
+            "nop" | "csync" | "pfetch [R]" | "sevl"
             | "sti R" | "cli R" => {}
             // freezes the trace unit's PC history (Felucca's and Dinghy's fault stub runs it
             // first, so the crash report's ETM PCs are the ones before the fault): no trace here
@@ -7105,6 +7112,17 @@ fn has(h: &str, n: &str) -> bool {
 fn trace_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("FM1_TRACE").is_ok())
+}
+
+/// Temporary: forces the same single-step path FM1_TRACE does (`run_fast`'s early return, this
+/// file's other `trace_on()` check) without FM1_TRACE's own per-instruction eprintln (way too
+/// slow to get anywhere near real USB/CDC interaction before the terminal gives up). Paired with
+/// an FM1_BREAK_PCS-style check elsewhere to confirm run_fast's batching -- not single stepping
+/// per se -- isn't itself where the EP3 RX interrupt bit gets lost between fm1-soc setting it and
+/// felucca-bsp's own usb_poll() seeing it.
+fn force_single_step() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("FM1_NO_FAST").is_ok())
 }
 
 thread_local! {

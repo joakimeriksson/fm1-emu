@@ -248,6 +248,7 @@ pub struct Usb {
     power: u8,
     intrtx: u16,
     intrrx: u16,
+    rx_log_n: u32, // temporary: FM1_RX_LOG call counter for sie_read(S_INTRRX1)
     intrusb: u8,
     intrtxe: u16,
     intrrxe: u16,
@@ -387,6 +388,15 @@ impl Usb {
                 let r = (v >> 8) & 0x3f;
                 if v & 0x4000 != 0 {
                     self.sie_data = self.sie_read(r);
+                    if r == S_INTRRX1 && std::env::var_os("FM1_RX_LOG").is_some() {
+                        self.rx_log_n += 1;
+                        if self.sie_data != 0 || self.rx_log_n <= 20 || self.rx_log_n % 2000 == 0 {
+                            eprintln!(
+                                "RX: sie_read(S_INTRRX1) #{} now={now} sie_cycles={} -> {:#04x}",
+                                self.rx_log_n, self.sie_cycles, self.sie_data
+                            );
+                        }
+                    }
                 } else {
                     self.sie_write(r, (v & 0xff) as u8);
                     self.sie_data = 0;
@@ -702,6 +712,9 @@ impl Usb {
         e.rx_rdy = true;
         e.rx_count = data.len() as u16;
         self.intrrx |= 1 << n;
+        if std::env::var_os("FM1_RX_LOG").is_some() {
+            eprintln!("RX: dev_out ep={n} set intrrx={:#06x} rx_rdy={}", self.intrrx, e.rx_rdy);
+        }
         Reply::Ack
     }
 
