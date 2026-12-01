@@ -1570,6 +1570,54 @@ mod tests {
         assert!(!u.cdc_connected());
     }
 
+    /// `a_polling_device_enumerates_and_talks_cdc` above talks CDC over EP1 (`cdc_conf`'s own
+    /// shorthand, reusing `Fw`'s EP1 polling) -- felucca-bsp's real device uses EP3 (`chip/usb.c`'s
+    /// `D_CDC`: `7, 5, 0x03, ...` / `7, 5, 0x83, ...`), a register slot (`radr`/`tadr`(3), i.e.
+    /// `regs[11]`/`regs[12]`) no other test ever exercises. This pins that slot down directly,
+    /// against felucca-bsp's own config descriptor bytes (read out of a built r2p2-femtoruby-fm1.elf's
+    /// CFG_DESC with objdump), independent of `find_cdc`'s own already-tested parsing.
+    #[test]
+    fn cdc_over_ep3_reaches_the_ep3_rx_dma_address() {
+        fn unhex(s: &str) -> Vec<u8> {
+            (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+        }
+        let real_conf = unhex(
+            "0902af000401008032080b0002010100000904000000010100000924010001090001010904010002\
+             010300000724010001410006240201010006240202020009240301030102010009240302040101010\
+             009050102400000000005250101010905810240000000000525010103080b02020202010009040200\
+             0102020100052400100105240100030424020205240602030705820308001009040300020a00000007\
+             05030240000007058302400000",
+        );
+
+        const EP3_RX: u32 = 0x500;
+        let mut u = Usb { cable: true, sie_cycles: 1, ..Default::default() };
+        u.write(USB_LO, 1 | 4, 0); // on, the SIE out of reset, every endpoint's DMA on
+        u.write(USB_LO + 0x18, 0x100, 0); // EP0
+        u.write(USB_LO + 0x1c, 0x200, 0); // EP1 TX
+        u.write(USB_LO + 0x20, 0x300, 0); // EP1 RX
+        u.write(USB_LO + 0x2c, 0x400, 0); // EP3 TX (tadr(3), regs[11])
+        u.write(USB_LO + 0x30, EP3_RX, 0); // EP3 RX (radr(3), regs[12])
+        let mut fw = Fw::new(real_conf);
+        let mut ram = Ram(vec![0; 0x1000]);
+        run(&mut u, &mut fw, &mut ram, 200);
+        assert!(u.cdc_connected(), "SET_CONTROL_LINE_STATE went through");
+        assert_eq!((u.cdc_comm_if, u.cdc_in_ep, u.cdc_out_ep), (2, 0x83, 0x03));
+
+        u.cdc_send(b"AB");
+        run(&mut u, &mut fw, &mut ram, 5);
+        assert_eq!(&ram.0[EP3_RX as usize..EP3_RX as usize + 2], b"AB",
+            "cdc_send's bytes never reached EP3's RX DMA address");
+
+        // ep3_rx() itself (chip/usb.c) does: sie_wr(S_INDEX,3); csr=sie_rd(S_RXCSR1); n=sie_rd
+        // (S_RXCOUNT1)|sie_rd(S_RXCOUNT2)<<8 -- reproduce that exactly, through the same SFR
+        // read/write path (Fw::r/w) real firmware uses, not Usb's private fields.
+        fw.w(&mut u, S_INDEX, 3);
+        let csr = fw.r(&mut u, S_RXCSR1);
+        assert_eq!(csr & 1, 1, "RXCSR1 bit 0 (RxPktRdy) not set: ep3_rx() would see nothing to read");
+        let n = fw.r(&mut u, S_COUNT0) as u16 | (fw.r(&mut u, S_RXCOUNT2) as u16) << 8;
+        assert_eq!(n, 2, "ep3_rx()'s own byte count computation would see 0, not 2 -- it would skip copying");
+    }
+
     /// MIDI's configuration and a USB audio streaming interface: IF 2, alt 0 without an
     /// endpoint, alt 1 with an isochronous IN endpoint 0x84 and a Type I format of 2 channels of
     /// 16 bits at 44100 or 48000 Hz.
