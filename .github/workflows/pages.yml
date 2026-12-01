@@ -204,7 +204,8 @@ jobs:
           awk '/ms emulated/ { for (i = 1; i <= NF; i++) if ($i ~ /x$/ && $(i+1) == "real") print $i + 0 }' jit.txt int.txt | paste -sd' ' - | awk 'NF == 2 { ok = $1 > 1.3 * $2 } END { exit !ok }'
 
   deploy:
-    if: github.event_name != 'pull_request'
+    # (master alone: a run started by hand on another branch tests it and publishes nothing)
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
     needs: build
     runs-on: ubuntu-latest
     permissions:
