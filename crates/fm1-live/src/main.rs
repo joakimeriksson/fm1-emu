@@ -1372,8 +1372,28 @@ struct CdcPort {
     /// The PTY's master end: written with the device's output, read (on `open`'s thread) for
     /// what a terminal attached to the slave end types.
     master: Option<std::fs::File>,
+    /// Our own fd on the slave end -- kept open, never read from, for no purpose but to hold
+    /// one. On Linux, once EVERY fd on a pty's slave closes, that pty's master starts returning
+    /// EOF from read() forever, even once some later process opens the slave path again (it
+    /// does not mean the device node went away, or that a fresh open can't succeed -- it means
+    /// THIS master is now permanently deaf). The previous code dropped its slave fd right after
+    /// `openpty()`, on the theory that the device node persists as long as the master does
+    /// (true) and so a user's terminal could open it later (also true) -- missing that our own
+    /// drop was, until some other process opened the slave, the LAST one, triggering exactly
+    /// that EOF the moment nobody (not even us) was holding it. Keeping this fd alive for the
+    /// whole life of the port means there is always at least one slave-side fd open, so a
+    /// terminal attaching and detaching repeatedly (screen, then minicom, then screen again)
+    /// never drops the open-fd count to zero in between.
+    _slave: Option<std::fs::File>,
     /// The slave's path (`/dev/pts/N`), printed once when the console opens.
     path: Option<String>,
+    /// Set by `cdc_reader` when every fd on the slave has closed at least once: a PTY whose
+    /// slave fully closed never serves a new open's data again on Linux (its master's read()
+    /// keeps returning EOF, permanently, even once a fresh process opens the slave path) --
+    /// unlike a USB-level disconnect (`service`'s `!usb.cable` check), there is no "wait, it
+    /// might come back" case here. `service` sees this and rebuilds the whole port, handing out
+    /// a new path.
+    reader_dead: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl CdcPort {
@@ -1403,7 +1423,11 @@ impl CdcPort {
         // causes (cdc_connected() goes false and comes back true within the same bus session).
         // A terminal already attached to the slave end stays attached across a reset, so it's
         // there to see the fresh boot banner once cdc_connected() is true again.
-        if !m.soc.usb.cable && self.master.is_some() {
+        let reader_dead = self.reader_dead.as_ref().is_some_and(|d| d.load(std::sync::atomic::Ordering::Relaxed));
+        if (!m.soc.usb.cable || reader_dead) && self.master.is_some() {
+            if reader_dead {
+                eprintln!("USB: CDC console: the PTY's slave fully closed; opening a new one");
+            }
             *self = CdcPort::default();
         }
     }
@@ -1415,17 +1439,37 @@ impl CdcPort {
     #[cfg(unix)]
     fn open(&mut self, tx: &mpsc::Sender<Vec<u8>>) -> Option<String> {
         use nix::pty::openpty;
+        use nix::sys::termios::{cfmakeraw, tcgetattr, tcsetattr, SetArg};
         let pty = openpty(None, None).ok()?;
+        // openpty(None, ..) leaves whatever termios the platform defaults a fresh pty to, which
+        // on Linux starts in canonical mode with software flow control (IXON/IXOFF) on. A
+        // terminal program told to open this path as a serial line (that's the point of handing
+        // it a device path instead of a pipe) applies its own raw-mode settings when it attaches
+        // -- but flow control is a port property a "serial" client can reasonably leave alone,
+        // expecting the device on the other end to honor XON/XOFF. We never send either, so if
+        // IXOFF left the kernel waiting to see one, keystrokes queue forever and look like they
+        // vanish: no echo, no error, nothing. Force raw + both flags off here, before anyone's
+        // had a chance to open the slave, so behavior does not depend on what a given client
+        // assumes about a "real" serial port.
+        if let Ok(mut t) = tcgetattr(&pty.slave) {
+            cfmakeraw(&mut t);
+            t.input_flags.remove(nix::sys::termios::InputFlags::IXON | nix::sys::termios::InputFlags::IXOFF);
+            let _ = tcsetattr(&pty.slave, SetArg::TCSANOW, &t);
+        }
         let path = nix::unistd::ttyname(&pty.slave).ok()?.to_string_lossy().into_owned();
-        // We only need the slave's path: the terminal program the user runs opens its own fd on
-        // it. Dropping ours here does not affect that -- a PTY slave exists as long as its
-        // device node does, not as long as some fd has it open.
-        drop(pty.slave);
+        // Kept open (see `_slave`'s doc comment) instead of dropped: a terminal program still
+        // opens its own, independent fd on the same path, same as always.
+        self._slave = Some(std::fs::File::from(pty.slave));
         let master = std::fs::File::from(pty.master);
         let reader = master.try_clone().ok()?;
         let tx = tx.clone();
-        std::thread::spawn(move || cdc_reader(reader, tx));
+        let dead = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        std::thread::spawn({
+            let dead = dead.clone();
+            move || cdc_reader(reader, tx, dead)
+        });
         self.master = Some(master);
+        self.reader_dead = Some(dead);
         Some(path)
     }
     #[cfg(not(unix))]
@@ -1438,12 +1482,18 @@ impl CdcPort {
 /// types, each push sent up through `tx` (consumed by `service`'s `rx.try_recv()`), mirroring
 /// `UsbPorts::open`'s `midir` virtual-input callback.
 #[cfg(unix)]
-fn cdc_reader(mut master: std::fs::File, tx: mpsc::Sender<Vec<u8>>) {
+fn cdc_reader(mut master: std::fs::File, tx: mpsc::Sender<Vec<u8>>, dead: std::sync::Arc<std::sync::atomic::AtomicBool>) {
     use std::io::Read;
     let mut buf = [0u8; 256];
     loop {
         match master.read(&mut buf) {
-            Ok(0) => break, // every fd on the slave closed: nothing left to serve
+            // Every fd on the slave closed. On Linux this master's read() now returns EOF (0)
+            // forever, even once some later process opens the slave path again -- so looping on
+            // it here would just spin, and leaving `master`/`self.reader_dead` as they were
+            // would leave `service` writing console output into a PTY nothing will ever read
+            // from again. Flag it dead and stop: `service` sees the flag and rebuilds the whole
+            // port (a fresh openpty, a fresh path) next tick.
+            Ok(0) => break,
             Ok(n) => {
                 if tx.send(buf[..n].to_vec()).is_err() {
                     break; // the emulation thread is gone
@@ -1453,6 +1503,7 @@ fn cdc_reader(mut master: std::fs::File, tx: mpsc::Sender<Vec<u8>>) {
             Err(_) => break,
         }
     }
+    dead.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// FM1_DUMPRAM=FILE: the RAM as the run left it.
