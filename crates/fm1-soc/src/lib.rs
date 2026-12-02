@@ -837,6 +837,11 @@ impl Soc {
         self.periph.usb_next = self.periph.cycles + self.periph.usb_period;
     }
 
+    /// Connect a USB mass-storage device backed by the given sector storage.
+    pub fn usb_disk(&mut self, storage: Box<dyn usb::SectorStorage>) {
+        self.usb_peer(Box::new(usb::MscDevice::new(storage)));
+    }
+
     /// The highest-priority enabled pending interrupt: (irq, prio).
     #[inline]
     pub fn pending_irq(&self) -> Option<(u8, u8)> {

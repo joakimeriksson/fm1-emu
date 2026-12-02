@@ -43,6 +43,8 @@
 use std::collections::VecDeque;
 mod loopback;
 pub use loopback::LoopbackDevice;
+mod msc;
+pub use msc::MscDevice;
 
 /// A USB peripheral attached to the host port. The engine dispatches packets
 /// through this trait; each device type (mass storage, ethernet, loopback)
@@ -55,6 +57,14 @@ pub trait UsbPeripheral: Send {
     fn bulk_in(&mut self, endpoint: u8) -> Reply;
     fn bulk_out(&mut self, endpoint: u8, data: &[u8]) -> Reply;
     fn reset(&mut self);
+    fn disk_bytes(&self) -> Option<&[u8]> { None }
+}
+
+pub trait SectorStorage: Send {
+    fn sectors(&self) -> u32;
+    fn read_sector(&mut self, lba: u32, data: &mut [u8; 512]) -> std::io::Result<()>;
+    fn write_sector(&mut self, lba: u32, data: &[u8; 512]) -> std::io::Result<()>;
+    fn as_bytes(&self) -> Option<&[u8]> { None }
 }
 
 pub const USB_LO: u32 = 0x11800;
@@ -335,6 +345,10 @@ impl Usb {
         self.sie_cycles = (hz * ns / 1_000_000_000).max(1);
         self.packet_cycles = (hz / 10_000).max(1); // 100 us, separate from SIE access latency
         self.trace = std::env::var_os("FM1_USB_TRACE").is_some();
+    }
+
+    pub fn disk_bytes(&self) -> Option<&[u8]> {
+        self.peer.as_ref().and_then(|d| d.disk_bytes())
     }
 
     /// Attach a peripheral without starting a guest host session or supplying external VBUS.
