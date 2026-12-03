@@ -182,6 +182,14 @@ struct Opts {
     host: Option<std::net::IpAddr>,
     /// --headless: no window, no sound and no MIDI inputs; --remote is the way in
     headless: bool,
+    /// --net internet: the real network behind a USB Ethernet adapter (off by default)
+    internet: bool,
+    /// --net lan: with --net internet, this computer's own addresses and its LAN too
+    allow_lan: bool,
+    /// --usb ethernet: a USB network adapter on the host port (the virtual subnet behind it)
+    usb_ethernet: bool,
+    /// --forward HOST:GUEST: forward host TCP port to guest TCP port
+    forwards: Vec<(u16, u16)>,
 }
 
 /// The firmware catalog web/firmwares.json as (id, name, version, package path): each package is
@@ -222,8 +230,14 @@ fn parse() -> Option<Opts> {
 
 /// The options that only do something together: refused rather than ignored.
 fn check_opts(o: &Opts) -> Result<(), String> {
-    if o.usb && o.usb_host {
-        return Err("--usb / --usb-mode device conflicts with --usb-mode host".into());
+    if o.usb && (o.usb_host || o.usb_ethernet) {
+        return Err("--usb / --usb-mode device conflicts with --usb-mode host / ethernet".into());
+    }
+    if o.internet && !o.usb_ethernet {
+        return Err("--net internet needs a link: --usb-mode ethernet".into());
+    }
+    if !o.forwards.is_empty() && !o.internet {
+        return Err("--forward needs --net internet".into());
     }
     if o.seed.is_some() && o.flaky_core1.is_none() {
         return Err("--seed needs --flaky-core1 (it seeds its misreads)".into());
@@ -246,7 +260,8 @@ fn parse_args(a: Vec<String>) -> Option<Opts> {
                        flaky_core1: None, cpu1_survives: false, seed: None, flash: None, usb: false,
                        usb_host: false, theme: "default".into(),
                        flash_part: fm1_soc::FlashPart::P25q80, latency_ms: AUDIO_TARGET_DEFAULT_MS, buffer: None, exclusive: false,
-                       map: "auto".into(), midi_log: false, remote: None, host: None, headless: false };
+                       map: "auto".into(), midi_log: false, remote: None, host: None, headless: false,
+                       internet: false, allow_lan: false, usb_ethernet: false, forwards: Vec::new() };
     let mut i = 1;
     while i < a.len() {
         if a[i] == "--usb" {
@@ -269,6 +284,37 @@ fn parse_args(a: Vec<String>) -> Option<Opts> {
             i += 1;
             continue;
         }
+        if a[i] == "--internet" {
+            o.internet = true;
+            i += 1;
+            continue;
+        }
+        if a[i] == "--allow-lan" {
+            o.allow_lan = true;
+            i += 1;
+            continue;
+        }
+        if a[i] == "--net" || a[i].starts_with("--net=") {
+            let value = match a[i].strip_prefix("--net=") {
+                Some(v) => v.to_string(),
+                None => { i += 1; a.get(i)?.clone() }
+            };
+            match value.as_str() {
+                "offline" => (o.internet, o.allow_lan) = (false, false),
+                "internet" => o.internet = true,
+                "lan" => (o.internet, o.allow_lan) = (true, true),
+                _ => return None,
+            }
+            i += 1;
+            continue;
+        }
+        if a[i] == "--forward" {
+            let v = a.get(i + 1)?;
+            let (h, g) = v.split_once(':')?;
+            o.forwards.push((h.parse().ok()?, g.parse().ok()?));
+            i += 2;
+            continue;
+        }
         if a[i] == "--lcd-only" {
             o.lcd_only = true;
             i += 1;
@@ -278,6 +324,7 @@ fn parse_args(a: Vec<String>) -> Option<Opts> {
             "--usb-mode" => match a.get(i + 1)?.as_str() {
                 "device" => o.usb = true,
                 "host" => o.usb_host = true,
+                "ethernet" => o.usb_ethernet = true,
                 _ => return None,
             },
             "--bin" => {
@@ -504,7 +551,16 @@ impl Machine {
             soc.usb_plug();
         }
         if o.usb_host {
-            soc.usb_peer(Box::new(fm1_soc::usb::LoopbackDevice::new()));
+            soc.usb_ethernet();
+        }
+        if o.usb_ethernet {
+            soc.usb_ethernet();
+        }
+        if o.internet {
+            soc.enable_internet(o.allow_lan);
+        }
+        for &(h, g) in &o.forwards {
+            soc.add_port_forward(h, g)?;
         }
         let skip_log = std::env::var("FM1_SKIP_LOG").ok().map(|_| Default::default());
         let blocks = std::env::var("FM1_NO_BLOCKS").is_err();
@@ -1642,8 +1698,8 @@ fn open_another() -> Option<Vec<String>> {
 /// new one never loads or overwrites the old one's flash.
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 fn carried_over(args: &[String]) -> Vec<String> {
-    const WITH_VALUE: [&str; 7] = ["--mhz", "--midi", "--midi-ch", "--latency", "--buffer", "--map", "--flash-chip"];
-    const FLAGS: [&str; 3] = ["--usb", "--exclusive", "--midi-log"];
+    const WITH_VALUE: [&str; 9] = ["--mhz", "--midi", "--midi-ch", "--latency", "--buffer", "--map", "--flash-chip", "--net", "--forward"];
+    const FLAGS: [&str; 4] = ["--usb", "--exclusive", "--midi-log", "--usb-mode"];
     let mut out = Vec::new();
     let mut i = 0;
     while i < args.len() {

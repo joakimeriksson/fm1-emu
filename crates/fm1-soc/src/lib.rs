@@ -41,6 +41,10 @@ pub mod refill;
 pub mod smk;
 mod spiflash;
 pub mod usb;
+#[cfg(feature = "net")]
+pub mod nat;
+#[cfg(feature = "net")]
+pub mod net;
 
 pub use lcd::{write_bmp, Lcd};
 pub use periph::{Action, Periph, CPU_HZ, VEC_BASE};
@@ -396,6 +400,8 @@ pub struct Soc {
     pub hwsrc: hwsrc::HwSrc,
     /// USB0 and, with a cable (`usb_plug`), a host on the other end (usb.rs).
     pub usb: usb::Usb,
+    #[cfg(feature = "net")]
+    pub net: Option<net::VirtualNet>,
     /// Exact skipping of cpu0's polling loops (`machine::run_blocks`).
     pub loop_skip: machine::LoopSkip,
     /// Chip resets so far (the watchdog's, PR_PWR's: p33.rs), and the cause of one to come
@@ -576,6 +582,8 @@ impl Soc {
             hweq: hweq::HwEq::new(),
             hwsrc: Default::default(),
             usb: Default::default(),
+            #[cfg(feature = "net")]
+            net: None,
             // (FM1_TRACE: a trace shows every instruction as it runs, not a probe's)
             loop_skip: machine::LoopSkip::new(std::env::var_os("FM1_NO_LOOPSKIP").is_none() && std::env::var_os("FM1_TRACE").is_none()),
             resets: 0,
@@ -798,7 +806,13 @@ impl Soc {
             u.complete_packets(self, now);
             self.periph.usb_packet_next = u.packet_deadline();
             self.usb = u;
+            #[cfg(feature = "net")]
+            self.net_pump(false);
             self.periph.next_due = 0;
+        }
+        #[cfg(feature = "net")]
+        if due.net_tick {
+            self.net_pump(true);
         }
         if due.usb_frame {
             let pullup = self.sfr_get(usb::USB_IO_CON0) & 0x40 != 0;
@@ -830,11 +844,61 @@ impl Soc {
         self.periph.next_due = 0;
     }
 
-    /// Connect a USB peripheral; the firmware must initiate its host session.
-    pub fn usb_peer(&mut self, peer: Box<dyn usb::UsbPeripheral>) {
-        self.usb.attach_peer(peer, self.periph.hz);
+    #[cfg(feature = "net")]
+    fn enable_net(&mut self) {
+        self.net.get_or_insert_with(net::VirtualNet::new);
+        self.periph.arm_net_tick();
+    }
+
+    #[cfg(feature = "net")]
+    pub fn enable_internet(&mut self, allow_lan: bool) {
+        if let Some(net) = self.net.as_mut() {
+            net.enable_nat(allow_lan);
+        }
+    }
+
+    #[cfg(feature = "net")]
+    pub fn add_port_forward(&mut self, host_port: u16, guest_port: u16) -> std::io::Result<()> {
+        match self.net.as_mut() {
+            Some(net) => net.add_port_forward(host_port, guest_port),
+            None => Err(std::io::Error::new(std::io::ErrorKind::NotConnected, "no network")),
+        }
+    }
+
+    #[cfg(feature = "net")]
+    pub fn usb_ethernet(&mut self) {
+        self.usb.attach_devices(vec![usb::Attachment::Ethernet], self.periph.hz);
         self.periph.usb_period = (self.periph.hz / 1000).max(1);
         self.periph.usb_next = self.periph.cycles + self.periph.usb_period;
+        self.enable_net();
+    }
+
+    #[cfg(feature = "net")]
+    pub fn usb_attach(&mut self, devices: Vec<usb::Attachment>) {
+        self.usb.attach_devices(devices, self.periph.hz);
+        self.periph.usb_period = (self.periph.hz / 1000).max(1);
+        self.periph.usb_next = self.periph.cycles + self.periph.usb_period;
+        if self.usb.has_ethernet() {
+            self.enable_net();
+        }
+    }
+
+    #[cfg(feature = "net")]
+    fn net_pump(&mut self, tick: bool) {
+        let Some(net) = self.net.as_mut() else { return };
+        let ms = self.periph.ms();
+        if let Some(eth) = self.usb.ethernet_mut() {
+            for f in eth.drain_tx() {
+                for r in net.handle(&f) {
+                    eth.push_rx(r);
+                }
+            }
+            if tick {
+                for r in net.poll(ms) {
+                    eth.push_rx(r);
+                }
+            }
+        }
     }
 
     /// The highest-priority enabled pending interrupt: (irq, prio).

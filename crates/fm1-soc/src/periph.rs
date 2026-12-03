@@ -269,6 +269,7 @@ pub struct Periph {
     /// USB frames (usb.rs): the next, and cycles per millisecond; MAX = no cable.
     pub(crate) usb_next: u64,
     pub(crate) usb_period: u64,
+    pub(crate) net_next: u64,
     usb_sof_irq: bool,
     usb_ctrl_irq: bool,
     pub(crate) usb_packet_next: u64,
@@ -427,6 +428,7 @@ impl Default for Periph {
             spi2_next: u64::MAX,
             usb_next: u64::MAX,
             usb_period: 0,
+            net_next: u64::MAX,
             usb_sof_irq: false,
             usb_ctrl_irq: false,
             usb_packet_next: u64::MAX,
@@ -477,6 +479,7 @@ pub struct Due {
     pub usb_packet: bool,
     /// The watchdog ran out (the SoC resets the chip).
     pub wdt: bool,
+    pub net_tick: bool,
 }
 
 impl Periph {
@@ -486,6 +489,12 @@ impl Periph {
 
     pub fn cycle_of_ms(&self, ms: u64) -> u64 {
         ms * self.hz / 1000
+    }
+
+    #[cfg(feature = "net")]
+    pub(crate) fn arm_net_tick(&mut self) {
+        self.net_next = self.cycles;
+        self.next_due = 0;
     }
 
     /// I2S frames the DAC clock has counted since boot: 24 MHz / 544 a second whatever the CPU
@@ -556,7 +565,7 @@ impl Periph {
     /// The next cycle at which something timed happens.
     fn next_event(&self) -> u64 {
         let mut n = self.t5_next.min(self.alnk_next).min(self.tick_next).min(self.spi2_next).min(self.adc_next).min(self.spi1_irq_at);
-        n = n.min(self.uart.next).min(self.uart.ot_next).min(self.usb_next).min(self.usb_packet_next).min(self.wdt_at);
+        n = n.min(self.uart.next).min(self.uart.ot_next).min(self.usb_next).min(self.usb_packet_next).min(self.wdt_at).min(self.net_next);
         for t in &self.tmr {
             n = n.min(t.next);
         }
@@ -652,6 +661,10 @@ impl Periph {
             due.usb_packet = true;
             self.usb_packet_next = u64::MAX;
         }
+        if self.cycles >= self.net_next {
+            due.net_tick = true;
+            self.net_next = self.cycles + (self.hz / 100).max(1);
+        }
         if self.cycles >= self.wdt_at {
             self.wdt_at = u64::MAX;
             due.wdt = true;
@@ -705,6 +718,7 @@ impl Periph {
             adc_value: old.adc_value,
             usb_next: old.usb_next,
             usb_period: old.usb_period,
+            net_next: old.net_next,
             uart,
             sr_shift: old.sr_shift,
             sr_latched: old.sr_latched,

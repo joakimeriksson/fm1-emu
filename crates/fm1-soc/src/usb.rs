@@ -41,21 +41,14 @@
 //! SPDX-License-Identifier: MIT
 
 use std::collections::VecDeque;
-mod loopback;
-pub use loopback::LoopbackDevice;
-
-/// A USB peripheral attached to the host port. The engine dispatches packets
-/// through this trait; each device type (mass storage, ethernet, loopback)
-/// implements it.
-pub trait UsbPeripheral: Send {
-    fn address(&self) -> u8;
-    fn setup(&mut self, packet: &[u8]) -> Reply;
-    fn control_in(&mut self, status: bool) -> Reply;
-    fn control_out(&mut self, data: &[u8], status: bool) -> Reply;
-    fn bulk_in(&mut self, endpoint: u8) -> Reply;
-    fn bulk_out(&mut self, endpoint: u8, data: &[u8]) -> Reply;
-    fn reset(&mut self);
-}
+#[cfg(feature = "net")]
+mod ethernet;
+#[cfg(feature = "net")]
+mod hub;
+#[cfg(feature = "net")]
+use ethernet::EthDevice;
+#[cfg(feature = "net")]
+use hub::HubDevice;
 
 pub const USB_LO: u32 = 0x11800;
 pub const USB_HI: u32 = 0x1183f;
@@ -129,7 +122,7 @@ struct Ep {
 
 /// What the host gets back from a transaction.
 #[derive(Debug, PartialEq)]
-pub enum Reply {
+enum Reply {
     Data(Vec<u8>),
     Ack,
     Nak,
@@ -143,7 +136,6 @@ pub trait Dma {
     fn dma_read8(&mut self, addr: u32) -> u8;
     fn dma_write8(&mut self, addr: u32, v: u8);
 }
-
 
 /// One queued token. INDEX, target and DMA descriptors cannot be retargeted
 /// after submission. DMA data is sampled only when the emulated packet completes.
@@ -268,8 +260,11 @@ pub struct Usb {
     /// A cable to a host: without it the SIE never answers and nothing happens on the bus.
     pub cable: bool,
     /// An attached peripheral is distinct from the virtual computer (`cable`).
-    peer: Option<Box<dyn UsbPeripheral>>,
+    peer: Option<Peer>,
     devctl: u8,
+    /// MUSB's per-endpoint hub routing (TXFUNCADDR.. at 0x80 + 8 * ep): kept for the driver to
+    /// read back; the hub model routes by address.
+    hub_route: [[u8; 8]; 8],
     packets: [Option<Packet>; NEP * 2],
     packet_cycles: u64,
     /// CPU cycles per SIE round trip.
@@ -326,6 +321,93 @@ pub struct Usb {
     pub in_packets: u64,
 }
 
+/// What to plug into the FM-1's host port (`Usb::attach_devices`): one device sits on the cable
+/// itself, two or more behind a hub, as on the dock.
+#[cfg(feature = "net")]
+pub enum Attachment {
+    Ethernet,
+}
+
+/// What hangs off the FM-1's host port.
+#[cfg(feature = "net")]
+enum Peer {
+    Ethernet(EthDevice),
+    Hub(HubDevice),
+}
+
+#[cfg(not(feature = "net"))]
+enum Peer {}
+
+#[cfg(not(feature = "net"))]
+impl Peer {
+    fn reset(&mut self) { match *self {} }
+    fn setup(&mut self, _: &[u8]) -> Reply { match *self {} }
+    fn control_in(&mut self, _: bool) -> Reply { match *self {} }
+    fn control_out(&mut self, _: &[u8], _: bool) -> Reply { match *self {} }
+    fn bulk_in(&mut self, _: u8) -> Reply { match *self {} }
+    fn bulk_out(&mut self, _: u8, _: &[u8]) -> Reply { match *self {} }
+    fn route(&mut self, _: u8) -> Option<&mut Peer> { match *self {} }
+}
+
+#[cfg(feature = "net")]
+impl Peer {
+    fn address(&self) -> u8 {
+        match self { Peer::Ethernet(e) => e.address, Peer::Hub(h) => h.address }
+    }
+    fn reset(&mut self) {
+        match self { Peer::Ethernet(e) => e.reset(), Peer::Hub(h) => h.reset() }
+    }
+    fn setup(&mut self, packet: &[u8]) -> Reply {
+        match self { Peer::Ethernet(e) => e.setup(packet), Peer::Hub(h) => h.setup(packet) }
+    }
+    fn control_in(&mut self, status: bool) -> Reply {
+        match self { Peer::Ethernet(e) => e.control_in(status), Peer::Hub(h) => h.control_in(status) }
+    }
+    fn control_out(&mut self, data: &[u8], status: bool) -> Reply {
+        match self {
+            Peer::Ethernet(e) => e.control_out(data, status),
+            Peer::Hub(h) => h.control_out(data, status),
+        }
+    }
+    fn bulk_in(&mut self, ep: u8) -> Reply {
+        match self { Peer::Ethernet(e) => e.bulk_in(ep), Peer::Hub(h) => h.bulk_in(ep) }
+    }
+    fn bulk_out(&mut self, ep: u8, data: &[u8]) -> Reply {
+        match self { Peer::Ethernet(e) => e.bulk_out(ep, data), Peer::Hub(h) => h.bulk_out(ep, data) }
+    }
+    fn up(&self) -> bool {
+        match self {
+            Peer::Ethernet(e) => e.up(),
+            Peer::Hub(h) => h.children.iter().any(Peer::up),
+        }
+    }
+    fn ethernet_mut(&mut self) -> Option<&mut EthDevice> {
+        match self {
+            Peer::Ethernet(e) => Some(e),
+            Peer::Hub(h) => h.children.iter_mut().find_map(Peer::ethernet_mut),
+        }
+    }
+    fn into_attachments(self) -> Vec<Attachment> {
+        match self {
+            Peer::Ethernet(_) => vec![Attachment::Ethernet],
+            Peer::Hub(h) => h.children.into_iter().flat_map(Peer::into_attachments).collect(),
+        }
+    }
+    fn route(&mut self, address: u8) -> Option<&mut Peer> {
+        let mine = match &*self {
+            Peer::Hub(h) => h.is_me(address),
+            p => p.address() == address,
+        };
+        if mine {
+            return Some(self);
+        }
+        match self {
+            Peer::Hub(h) => h.route(address),
+            _ => None,
+        }
+    }
+}
+
 impl Usb {
     /// The cable in, to a host, with the CPU at `hz`.
     pub fn plug(&mut self, hz: u64) {
@@ -337,25 +419,69 @@ impl Usb {
         self.trace = std::env::var_os("FM1_USB_TRACE").is_some();
     }
 
-    /// Attach a peripheral without starting a guest host session or supplying external VBUS.
-    pub fn attach_peer(&mut self, peer: Box<dyn UsbPeripheral>, hz: u64) {
-        self.plug(hz);
+    #[cfg(feature = "net")]
+    /// Attach a USB Ethernet adapter (usb/ethernet.rs), likewise.
+    pub fn attach_ethernet(&mut self, hz: u64) {
+        self.attach_devices(vec![Attachment::Ethernet], hz);
+    }
+
+    #[cfg(feature = "net")]
+    /// Plug `devices` into the host port: one on the cable itself, two or more behind a hub
+    /// (usb/hub.rs), as on the dock. Nothing: the port is empty.
+    pub fn attach_devices(&mut self, devices: Vec<Attachment>, hz: u64) {
+        self.plug(hz); // common clock/trace configuration
         self.cable = false;
-        self.peer = Some(peer);
+        let mut peers: Vec<Peer> = devices.into_iter().map(|d| match d {
+            Attachment::Ethernet => Peer::Ethernet(EthDevice::new()),
+        }).collect();
+        self.peer = match peers.len() {
+            0 => None,
+            1 => peers.pop(),
+            _ => Some(Peer::Hub(HubDevice::new(peers))),
+        };
         self.sie_reset();
+    }
+
+    #[cfg(feature = "net")]
+    /// The network adapter on the host port (on the cable or behind the hub), if any: the SoC
+    /// pumps its frames to and from the virtual subnet.
+    pub(crate) fn ethernet_mut(&mut self) -> Option<&mut dyn crate::net::Link> {
+        self.peer.as_mut().and_then(Peer::ethernet_mut).map(|e| e as &mut dyn crate::net::Link)
+    }
+
+    #[cfg(feature = "net")]
+    /// Is a USB Ethernet adapter on the host port?
+    pub fn has_ethernet(&self) -> bool {
+        fn find(p: &Peer) -> bool {
+            match p { Peer::Ethernet(_) => true, Peer::Hub(h) => h.children.iter().any(find) }
+        }
+        self.peer.as_ref().is_some_and(find)
+    }
+
+    /// Is a peer on the host port, and is it configured with its link or medium ready?
+    pub fn peer_up(&self) -> Option<bool> {
+        self.peer.as_ref().map(|_p| {
+            #[cfg(feature = "net")]
+            { _p.up() }
+            #[cfg(not(feature = "net"))]
+            { unreachable!() }
+        })
     }
 
     fn host_session(&self) -> bool {
         self.peer.is_some() && self.devctl & 1 != 0 && self.sie_on()
     }
 
-    /// Retain the configured peer across a chip reset.
+    /// Retain the configured peer (and a disk's open storage) across a chip reset.
     pub fn keep_attachment(&mut self, old: &mut Usb, hz: u64) {
-        if let Some(peer) = old.peer.take() {
-            self.attach_peer(peer, hz);
-        } else if old.cable {
-            self.plug(hz);
+        #[cfg(feature = "net")]
+        match old.peer.take() {
+            Some(peer) => self.attach_devices(peer.into_attachments(), hz),
+            None if old.cable => self.plug(hz),
+            None => {}
         }
+        #[cfg(not(feature = "net"))]
+        if old.cable { self.plug(hz); }
     }
 
     /// After a chip reset (a fresh `Usb`, plugged again if `self` was): the recording goes on
@@ -434,7 +560,11 @@ impl Usb {
                 }
                 self.sie_accesses += 1;
                 self.sie_done_at = now.saturating_add(self.sie_cycles);
-                let r = (v >> 8) & 0x3f;
+                let r = if self.peer.is_some() {
+                    ((v >> 8) & 0xffff) & !0x40
+                } else {
+                    (v >> 8) & 0x3f
+                };
                 if v & 0x4000 != 0 {
                     self.sie_data = self.sie_read(r);
                 } else {
@@ -493,9 +623,8 @@ impl Usb {
             let enabled = self.host_session() && self.power & 8 == 0 && p.dma_enabled && self.ep_dma(n);
             let reply = if !enabled || !p.bulk || (!input && p.len > 64) {
                 Reply::Silent
-            } else if let Some(d) = &mut self.peer {
-                if p.address != d.address() { Reply::Silent }
-                else if input {
+            } else if let Some(d) = self.peer.as_mut().and_then(|peer| peer.route(p.address)) {
+                if input {
                     if n == 0 { d.control_in(p.status) } else { d.bulk_in(p.target) }
                 } else {
                     let bytes: Vec<u8> = (0..p.len).map(|i| dma.dma_read8(p.dma.wrapping_add(i as u32))).collect();
@@ -661,6 +790,7 @@ impl Usb {
             S_RXTYPE => e.rxtype,
             S_TXINTERVAL => e.txinterval,
             S_RXINTERVAL => e.rxinterval,
+            0x80..=0xbf => self.hub_route[((r - 0x80) / 8) as usize][(r % 8) as usize],
             _ => 0,
         }
     }
@@ -744,6 +874,7 @@ impl Usb {
             S_RXTYPE => self.ep[n].rxtype = v,
             S_TXINTERVAL => self.ep[n].txinterval = v,
             S_RXINTERVAL => self.ep[n].rxinterval = v,
+            0x80..=0xbf => self.hub_route[((r - 0x80) / 8) as usize][(r % 8) as usize] = v,
             _ => {}
         }
     }
@@ -1383,39 +1514,11 @@ mod tests {
         assert_eq!(usb.read(USB_LO + 4, usb.sie_cycles) & 0x18, 0x18);
     }
 
-    struct StubDevice {
-        addr: u8,
-        pending_addr: Option<u8>,
-        replies: VecDeque<Reply>,
-    }
-    impl StubDevice {
-        fn new(replies: Vec<Reply>) -> Self {
-            Self { addr: 0, pending_addr: None, replies: replies.into() }
-        }
-    }
-    impl UsbPeripheral for StubDevice {
-        fn address(&self) -> u8 { self.addr }
-        fn setup(&mut self, p: &[u8]) -> Reply {
-            if p.len() == 8 && p[1] == 5 { self.pending_addr = Some(p[2]); }
-            Reply::Ack
-        }
-        fn control_in(&mut self, status: bool) -> Reply {
-            if status {
-                if let Some(a) = self.pending_addr.take() { self.addr = a; }
-                return Reply::Data(vec![]);
-            }
-            self.replies.pop_front().unwrap_or(Reply::Nak)
-        }
-        fn control_out(&mut self, _: &[u8], _: bool) -> Reply { Reply::Ack }
-        fn bulk_in(&mut self, _: u8) -> Reply { self.replies.pop_front().unwrap_or(Reply::Nak) }
-        fn bulk_out(&mut self, _: u8, _: &[u8]) -> Reply { self.replies.pop_front().unwrap_or(Reply::Ack) }
-        fn reset(&mut self) { self.addr = 0; self.pending_addr = None; }
-    }
-
     #[test]
-    fn peer_attachment_waits_for_guest_session_and_survives_chip_reset() {
+    #[cfg(feature = "net")]
+    fn ethernet_attachment_waits_for_guest_session_and_survives_chip_reset() {
         let mut usb = Usb::default();
-        usb.attach_peer(Box::new(StubDevice::new(vec![])), 240_000_000);
+        usb.attach_ethernet(240_000_000);
         usb.write(USB_LO, 5, 0);
         assert!(usb.sie_on());
         assert!(!usb.pure(USB_LO + 4));
@@ -1449,18 +1552,143 @@ mod tests {
         reset.write(USB_LO, 5, 0);
         assert!(reset.sie_on());
         assert!(!reset.cable);
-        assert!(reset.peer.is_some());
+        assert_eq!(reset.sie_read(S_DEVCTL), 0);
+        assert!(matches!(reset.peer, Some(Peer::Ethernet(_))));
     }
 
-    fn host_peer() -> (Usb, Ram) {
-        host_peer_with(StubDevice::new(vec![
-            Reply::Data(vec![18, 1, 0, 2, 0, 0, 0, 64, 0, 0, 0xFF, 0xFF, 0, 1, 0, 1, 0, 1]),
-        ]))
-    }
-
-    fn host_peer_with(dev: StubDevice) -> (Usb, Ram) {
+    /// A USB Ethernet adapter on the host port, enumerated and configured as modd's usbnet_ecm
+    /// does it; a DHCP DISCOVER over its bulk OUT reaches the virtual subnet (through `Link`),
+    /// and the OFFER comes back over bulk IN, packet by packet.
+    #[test]
+    #[cfg(feature = "net")]
+    fn ethernet_adapter_links_the_host_port_to_the_subnet() {
+        use crate::net::{Link, VirtualNet};
         let mut usb = Usb::default();
-        usb.attach_peer(Box::new(dev), 240_000_000);
+        usb.attach_ethernet(240_000_000);
+        assert_eq!(usb.peer_up(), Some(false));
+        assert!(!usb.cable && usb.ethernet_mut().is_some());
+        usb.write(USB_LO, 5, 0);
+        assert_eq!(usb.read(USB_LO, 0) & (3 << 16), 0, "no session yet");
+        usb.sie_write(S_DEVCTL, 3);
+        assert_eq!(usb.read(USB_LO, 0) & (3 << 16), 1 << 16, "the line is up with a peer and a session");
+        let Some(Peer::Ethernet(e)) = usb.peer.as_mut() else { panic!("no adapter") };
+        ethernet::tests::enumerate(e);
+        assert_eq!(usb.peer_up(), Some(true));
+        let Some(Peer::Ethernet(e)) = usb.peer.as_mut() else { panic!("no adapter") };
+        // a DHCP DISCOVER from the station, as lwIP sends it: 342 bytes, 5 full packets and 22
+        let mut discover = vec![0xff; 6];
+        discover.extend(ethernet::MAC);
+        discover.extend([8, 0, 0x45, 0, 0x01, 0x48, 0, 0, 0, 0, 0x40, 0x11, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255]);
+        discover.extend([0, 68, 0, 67, 0x01, 0x34, 0, 0]);
+        discover.extend([1, 1, 6, 0, 0x12, 0x34, 0x56, 0x78, 0, 0, 0, 0]);
+        discover.extend([0; 16]);
+        discover.extend(ethernet::MAC);
+        discover.extend([0; 10 + 192]);
+        discover.extend([0x63, 0x82, 0x53, 0x63, 53, 1, 1, 255]);
+        discover.resize(342, 0);
+        for chunk in discover.chunks(64) {
+            assert_eq!(e.bulk_out(2, chunk), Reply::Ack);
+        }
+        let mut net = VirtualNet::new();
+        let sent = e.drain_tx();
+        assert_eq!(sent, vec![discover.clone()]);
+        for f in &sent {
+            for r in net.handle(f) {
+                e.push_rx(r);
+            }
+        }
+        assert_eq!(net.stats.dhcp_acks, 1, "the subnet answered the DISCOVER");
+        let mut offer = Vec::new();
+        loop {
+            match e.bulk_in(1) {
+                Reply::Data(p) => {
+                    let short = p.len() < 64;
+                    offer.extend(p);
+                    if short { break; }
+                }
+                other => panic!("{other:?} with {} bytes read", offer.len()),
+            }
+        }
+        let eth = &offer[..];
+        assert_eq!(&eth[..6], &ethernet::MAC, "to the station");
+        assert_eq!(&eth[12..14], &[8, 0]);
+        assert_eq!(&eth[14 + 20 + 8 + 16..14 + 20 + 8 + 20], &[10, 0, 2, 15], "yiaddr");
+        assert_eq!(e.bulk_in(1), Reply::Nak, "nothing more");
+        assert_eq!((e.frames_out, e.frames_in), (1, 1));
+        // a chip reset keeps the adapter (its session is the firmware's to start again)
+        let mut reset = Usb::default();
+        reset.keep_attachment(&mut usb, 240_000_000);
+        assert_eq!(reset.peer_up(), Some(false));
+        assert!(usb.peer.is_none());
+    }
+
+    /// Two devices on the host port sit behind a hub, as on the dock: the hub answers at the
+    /// default address first; a port reset puts its device there until the host addresses it;
+    /// then each adapter answers at its own address, and a chip reset keeps all of it.
+    #[test]
+    #[cfg(feature = "net")]
+    fn two_devices_on_the_host_port_sit_behind_a_hub() {
+        use crate::net::Link;
+        let mut usb = Usb::default();
+        usb.attach_devices(vec![Attachment::Ethernet, Attachment::Ethernet], 240_000_000);
+        assert!(matches!(usb.peer, Some(Peer::Hub(_))));
+        assert!(usb.has_ethernet() && usb.ethernet_mut().is_some());
+        assert_eq!(usb.peer_up(), Some(false));
+        let setup_status = |peer: &mut Peer, setup: [u8; 8]| {
+            assert_eq!(peer.setup(&setup), Reply::Ack, "{setup:?}");
+            assert_eq!(peer.control_in(true), Reply::Data(vec![]), "{setup:?}");
+        };
+        let peer = usb.peer.as_mut().unwrap();
+        // the hub at 0: addressed 1, configured, its two ports powered and port 1 reset
+        assert!(peer.route(0).is_some() && peer.route(1).is_none());
+        let hub = peer.route(0).unwrap();
+        assert!(matches!(hub, Peer::Hub(_)));
+        setup_status(hub, [0, 5, 1, 0, 0, 0, 0, 0]);
+        let hub = peer.route(1).expect("the hub at 1");
+        setup_status(hub, [0, 9, 1, 0, 0, 0, 0, 0]);
+        setup_status(hub, [0x23, 3, 8, 0, 1, 0, 0, 0]);
+        setup_status(hub, [0x23, 3, 8, 0, 2, 0, 0, 0]);
+        assert!(peer.route(0).is_none(), "nothing at the default address before a reset");
+        let hub = peer.route(1).unwrap();
+        setup_status(hub, [0x23, 3, 4, 0, 1, 0, 0, 0]);
+        // port 1's device, an adapter, at 0: addressed 2
+        let eth1 = peer.route(0).expect("the first adapter at the default address");
+        assert!(matches!(eth1, Peer::Ethernet(_)));
+        setup_status(eth1, [0, 5, 2, 0, 0, 0, 0, 0]);
+        assert!(peer.route(0).is_none() && matches!(peer.route(2), Some(Peer::Ethernet(_))));
+        // port 2's, the second adapter, at 0: addressed 3, configured, its link up
+        let hub = peer.route(1).unwrap();
+        setup_status(hub, [0x23, 3, 4, 0, 2, 0, 0, 0]);
+        let eth = peer.route(0).expect("the adapter at the default address");
+        assert!(matches!(eth, Peer::Ethernet(_)));
+        setup_status(eth, [0, 5, 3, 0, 0, 0, 0, 0]);
+        let eth = peer.route(3).unwrap();
+        setup_status(eth, [0, 9, 1, 0, 0, 0, 0, 0]);
+        setup_status(eth, [1, 11, 1, 0, 1, 0, 0, 0]);
+        setup_status(eth, [0x21, 0x43, 0x0d, 0, 0, 0, 0, 0]);
+        assert_eq!(usb.peer_up(), Some(true));
+        // a frame for the station reaches the adapter behind the hub
+        let mut to_us = ethernet::MAC.to_vec();
+        to_us.extend([0; 54]);
+        {
+            let Some(Peer::Hub(h)) = usb.peer.as_mut() else { panic!() };
+            let Peer::Ethernet(e) = &mut h.children[1] else { panic!() };
+            e.push_rx(to_us.clone());
+            assert_eq!(e.bulk_in(1), Reply::Data(to_us));
+        }
+        // the chip reset: the same two devices behind a hub again, unaddressed
+        let mut reset = Usb::default();
+        reset.keep_attachment(&mut usb, 240_000_000);
+        let Some(Peer::Hub(h)) = reset.peer.as_ref() else { panic!("the hub went") };
+        assert_eq!(h.children.len(), 2);
+        assert!(h.children.iter().all(|c| c.address() == 0));
+        assert!(reset.has_ethernet());
+    }
+
+    #[cfg(feature = "net")]
+    fn host_eth() -> (Usb, Ram) {
+        let mut usb = Usb::default();
+        usb.attach_ethernet(240_000_000);
         usb.write(USB_LO, 5, 0);
         usb.write(USB_LO + 0x18, EP0_BUF, 0);
         usb.write(USB_LO + 8, 8, 0);
@@ -1471,8 +1699,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "net")]
     fn host_packet_deadline_is_separate_from_sie_and_snapshots_index_dma_address() {
-        let (mut u, mut ram) = host_peer();
+        let (mut u, mut ram) = host_eth();
         u.write(USB_LO + 4, S_CSR0 << 8 | 0x0a, 100);
         let deadline = u.packet_deadline();
         assert_eq!(deadline, 100 + u.sie_cycles + u.packet_cycles);
@@ -1502,14 +1731,15 @@ mod tests {
         u.complete_packets(&mut ram, receive);
         assert_eq!(u.ep[0].rx_count, 18);
         assert_eq!(u.ep[0].host_tx & 0x21, 1);
-        assert_eq!(&ram.0[EP0_BUF as usize..EP0_BUF as usize + 8], &[18, 1, 0, 2, 0, 0, 0, 64]);
+        assert_eq!(&ram.0[EP0_BUF as usize..EP0_BUF as usize + 8], &[18, 1, 0, 2, 2, 0, 0, 64]);
         assert!(ram.0[EP1_RX as usize..EP1_RX as usize + 64].iter().all(|&b| b == 0xa5));
     }
 
     #[test]
+    #[cfg(feature = "net")]
     fn host_flush_reset_and_disabled_dma_cannot_write_stale_ram() {
         for reset in 0..6 {
-            let (mut u, mut ram) = host_peer();
+            let (mut u, mut ram) = host_eth();
             u.sie_write(S_CSR0, 0x0a);
             u.complete_packets(&mut ram, u.packet_deadline());
             u.sie_write(S_CSR0, 0x20);
@@ -1532,15 +1762,18 @@ mod tests {
             assert_eq!(u.packet_deadline(), u64::MAX);
             assert_eq!(u.ep[0].host_tx & 1, 0);
             if reset == 1 { assert!(u.host_session()); }
-            // A full controller reinitialization starts a fresh descriptor transfer.
+            // A full controller reinitialization starts a fresh descriptor transfer (after a
+            // chip reset the firmware programs the EP0 buffer and count again, as at the start).
             u.write(USB_LO, 0, deadline);
             u.write(USB_LO, 5, deadline);
+            u.write(USB_LO + 0x18, EP0_BUF, deadline);
+            u.write(USB_LO + 8, 8, deadline);
             u.sie_write(S_DEVCTL, 3);
             u.sie_write(S_CSR0, 0x0a);
             u.complete_packets(&mut ram, u.packet_deadline());
             assert_eq!(u.ep[0].host_tx & 0x16, 0);
         }
-        let (mut u, mut ram) = host_peer();
+        let (mut u, mut ram) = host_eth();
         u.write(USB_LO, 5 | 1 << 19, 0);
         u.sie_write(S_CSR0, 0x0a);
         u.write(USB_LO, 5, 0); // enabling after submission must not revive disabled DMA
@@ -1549,25 +1782,18 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "net")]
     fn host_bulk_target_errors_and_flush_are_direction_specific() {
-        let dev = StubDevice::new(vec![
-            // control_in: device descriptor
-            Reply::Data(vec![18, 1, 0, 2, 0, 0, 0, 64, 0, 0, 0xFF, 0xFF, 0, 1, 0, 1, 0, 1]),
-            // bulk_in: NAK then Stall
-            Reply::Nak, Reply::Stall,
-        ]);
-        let (mut u, mut ram) = host_peer_with(dev);
-        // Drive SET_ADDRESS(1) through the engine.
-        u.sie_write(S_CSR0, 0x0a); // SETUP: GET_DESCRIPTOR (queued by host_peer_with)
-        u.complete_packets(&mut ram, u.packet_deadline());
-        u.sie_write(S_CSR0, 0x20); // IN: device descriptor
-        u.complete_packets(&mut ram, u.packet_deadline());
-        ram.0[EP0_BUF as usize..EP0_BUF as usize + 8].copy_from_slice(&[0x00, 5, 1, 0, 0, 0, 0, 0]);
-        u.write(USB_LO + 8, 8, 0);
-        u.sie_write(S_CSR0, 0x0a); // SETUP: SET_ADDRESS
-        u.complete_packets(&mut ram, u.packet_deadline());
-        u.sie_write(S_CSR0, 0x60); // IN status (device switches address here)
-        u.complete_packets(&mut ram, u.packet_deadline());
+        let (mut u, mut ram) = host_eth();
+        let Some(Peer::Ethernet(e)) = u.peer.as_mut() else { panic!("no adapter") };
+        assert_eq!(e.setup(&[0, 5, 1, 0, 0, 0, 0, 0]), Reply::Ack);
+        e.control_in(true);
+        e.setup(&[0, 9, 1, 0, 0, 0, 0, 0]);
+        e.control_in(true);
+        e.setup(&[1, 11, 1, 0, 1, 0, 0, 0]);
+        e.control_in(true);
+        e.setup(&[0x21, 0x43, 0x0d, 0, 0, 0, 0, 0]);
+        e.control_in(true);
         u.sie_write(S_FADDR, 1);
         u.sie_write(S_INDEX, 1);
         u.sie_write(S_RXTYPE, 0x21);
@@ -1591,57 +1817,11 @@ mod tests {
     }
 
     #[test]
-    fn loopback_device_round_trips_bulk_data_through_the_engine() {
-        let mut u = Usb::default();
-        u.attach_peer(Box::new(LoopbackDevice::new()), 240_000_000);
-        u.write(USB_LO, 5, 0);
-        u.write(USB_LO + 0x18, EP0_BUF, 0);
-        u.write(USB_LO + 8, 8, 0);
-        u.sie_write(S_DEVCTL, 3);
-        let mut ram = Ram(vec![0; 4096]);
-        // SET_ADDRESS 1
-        ram.0[EP0_BUF as usize..EP0_BUF as usize + 8].copy_from_slice(&[0x00, 5, 1, 0, 0, 0, 0, 0]);
-        u.sie_write(S_CSR0, 0x0a);
-        u.complete_packets(&mut ram, u.packet_deadline());
-        u.sie_write(S_CSR0, 0x60); // IN status
-        u.complete_packets(&mut ram, u.packet_deadline());
-        u.sie_write(S_FADDR, 1);
-        // SET_CONFIGURATION 1
-        ram.0[EP0_BUF as usize..EP0_BUF as usize + 8].copy_from_slice(&[0x00, 9, 1, 0, 0, 0, 0, 0]);
-        u.sie_write(S_CSR0, 0x0a);
-        u.complete_packets(&mut ram, u.packet_deadline());
-        u.sie_write(S_CSR0, 0x60);
-        u.complete_packets(&mut ram, u.packet_deadline());
-        // Bulk OUT: write [0xDE, 0xAD, 0xBE, 0xEF] to EP2 via DMA
-        u.sie_write(S_INDEX, 1);
-        u.sie_write(S_TXTYPE, 0x22); // bulk, target endpoint 2
-        u.write(USB_LO + 0x1c, EP1_TX, 0); // TADR for EP1
-        u.write(USB_LO + 0x0c, 4, 0); // EP1 count = 4
-        ram.0[EP1_TX as usize..EP1_TX as usize + 4].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
-        u.sie_write(S_CSR0, 1); // TxPktRdy for EP1
-        u.complete_packets(&mut ram, u.packet_deadline());
-        assert_eq!(u.ep[1].host_tx & 0x24, 0); // no error, no stall
-        // Bulk IN: read back from EP1 (target endpoint 1)
-        u.sie_write(S_RXTYPE, 0x21); // bulk, target endpoint 1
-        u.write(USB_LO + 0x20, EP1_RX, 0); // RADR for EP1
-        u.sie_write(S_RXCSR1, 0x20); // ReqPkt
-        u.complete_packets(&mut ram, u.packet_deadline());
-        assert_eq!(u.ep[1].host_rx & 1, 1); // RxPktRdy
-        assert_eq!(u.ep[1].rx_count, 4);
-        assert_eq!(&ram.0[EP1_RX as usize..EP1_RX as usize + 4], &[0xDE, 0xAD, 0xBE, 0xEF]);
-        // Another bulk IN: should NAK (buffer empty)
-        u.sie_write(S_RXCSR1, 0x20);
-        u.complete_packets(&mut ram, u.packet_deadline());
-        assert_ne!(u.ep[1].host_rx & 8, 0); // NAK
-    }
-
-    #[test]
+    #[cfg(feature = "net")]
     fn host_packet_deadline_wakes_soc_before_the_next_frame() {
         use fm1_core::Bus;
         let mut soc = crate::Soc::new(1 << 20, vec![]);
-        soc.usb_peer(Box::new(StubDevice::new(vec![
-            Reply::Data(vec![18, 1, 0, 2, 0, 0, 0, 64, 0, 0, 0xFF, 0xFF, 0, 1, 0, 1, 0, 1]),
-        ])));
+        soc.usb_ethernet();
         let buffer = crate::RAM_BASE + 0x100;
         soc.write32(USB_LO, 5);
         soc.write32(USB_LO + 0x18, buffer);
