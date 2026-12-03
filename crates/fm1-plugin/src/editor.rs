@@ -141,6 +141,12 @@ pub fn create(params: Arc<Fm1Params>, link: Arc<Link>) -> Option<Box<dyn Editor>
                 enum_menu(bar, setter, "clock", &params.clock, &Clock::ALL, 90.0, Clock::name);
                 bar.label("Lead").on_hover_text("How far ahead of the host the firmware runs, beyond one host block: a note you play waits this long, plus the host's own buffers, before it sounds. 23 ms is room for any firmware; try less, and go back up if \"frames late\" appear in the status bar. An AU host learns the new latency when the plugin is loaded again");
                 enum_menu(bar, setter, "lead", &params.lead, &Lead::ALL, 70.0, Lead::name);
+                let mut sync = params.host_sync.value();
+                if bar.checkbox(&mut sync, "Host sync").on_hover_text("Send the host's tempo to the firmware as MIDI clock, with start and stop when the host starts and stops").changed() {
+                    setter.begin_set_parameter(&params.host_sync);
+                    setter.set_parameter(&params.host_sync, sync);
+                    setter.end_set_parameter(&params.host_sync);
+                }
                 bar.separator();
                 // the recorder: a WAV of the output, as the machine's thread reports it
                 let (file, said) = {

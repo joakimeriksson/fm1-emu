@@ -14,6 +14,7 @@ use nih_plug_egui::EguiState;
 use serde::{Deserialize, Serialize};
 use std::sync::{mpsc, Arc, Mutex};
 
+mod clock;
 mod editor;
 pub mod engine;
 pub mod savefile;
@@ -86,6 +87,9 @@ pub struct Fm1Params {
     /// note hears. Changing it changes the latency the plugin reports.
     #[id = "lead"]
     pub lead: EnumParam<Lead>,
+    /// Whether the host's tempo and transport go to the machine as MIDI clock, start and stop.
+    #[id = "hostsync"]
+    pub host_sync: BoolParam,
 }
 
 /// The emulated clock. The emulator runs one instruction a cycle at the chip's nominal 240 MHz,
@@ -186,6 +190,7 @@ impl Default for Fm1Params {
                 .with_value_to_string(Arc::new(|v| if v == 0 { "as sent".into() } else { v.to_string() })),
             clock: EnumParam::new("CPU clock", Clock::Mhz240).non_automatable(),
             lead: EnumParam::new("Lead", Lead::Safe).non_automatable(),
+            host_sync: BoolParam::new("Host sync", true).non_automatable(),
         }
     }
 }
@@ -224,6 +229,8 @@ pub struct Fm1 {
     frac: f64,
     cur: [f32; 2],
     next: [f32; 2],
+    /// MIDI clock from the host's transport
+    clock: clock::Clock,
 }
 
 impl Default for Fm1 {
@@ -242,6 +249,7 @@ impl Default for Fm1 {
             frac: 0.0,
             cur: [0.0; 2],
             next: [0.0; 2],
+            clock: clock::Clock::default(),
         }
     }
 }
@@ -376,8 +384,26 @@ impl Plugin for Fm1 {
             ctx.set_latency_samples((self.lead as f64 / self.ratio).round() as u32);
         }
         let start = self.taken;
+        let t = ctx.transport();
+        let clock = if self.params.host_sync.value() {
+            self.clock.block(t.playing, t.tempo, t.pos_beats(), t.sample_rate as f64, buffer.samples())
+        } else {
+            // off: nothing is sent, and turned on again it starts as with a new host
+            self.clock = clock::Clock::default();
+            clock::Block::default()
+        };
+        let mut clock = clock.as_slice().iter().copied().peekable();
+        // a message `at` samples into the block, to the machine
+        let (ratio, lead) = (self.ratio, self.lead as u64);
+        let frame_of = |at: u32| start + (at as f64 * ratio) as u64 + lead;
         while let Some(ev) = ctx.next_event() {
             let at = ev.timing();
+            // (the machine takes its messages in order: the clock's up to here go first)
+            while let Some((t, b)) = clock.next_if(|c| c.0 <= at) {
+                if let Some(m) = self.midi.as_mut() {
+                    let _ = m.push(Midi { frame: frame_of(t), bytes: [b, 0, 0], len: 1 });
+                }
+            }
             let Some(MidiResult::Basic(b)) = ev.as_midi() else { continue };
             let len = midi_len(b[0]);
             if len == 0 {
@@ -385,9 +411,14 @@ impl Plugin for Fm1 {
             }
             // (the machine's thread moves the channel when the message is due, with or without
             // a profile, so a profile switched on or off meanwhile routes it the new way)
-            let frame = start + (at as f64 * self.ratio) as u64 + self.lead as u64;
+            let frame = frame_of(at);
             if let Some(m) = self.midi.as_mut() {
                 let _ = m.push(Midi { frame, bytes: b, len });
+            }
+        }
+        for (t, b) in clock {
+            if let Some(m) = self.midi.as_mut() {
+                let _ = m.push(Midi { frame: frame_of(t), bytes: [b, 0, 0], len: 1 });
             }
         }
         let Some(rx) = self.audio.as_mut() else { return ProcessStatus::Normal };
