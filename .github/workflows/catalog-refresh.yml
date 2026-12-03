@@ -5,8 +5,11 @@
 # as one pull request, which the next day's run brings up to date; nothing reaches master until
 # that pull request is merged by hand.
 #
-# - A pull request opened by a workflow starts no workflows of its own, so this one starts the
-#   tests and the catalog check on the branch itself (their results show on the pull request).
+# - The pull request is the Actions bot's, and GitHub holds a bot's pull request's workflows until
+#   someone with write access lets them run: "Approve and run" on the pull request starts its
+#   tests and its catalog check. (Starting them from here did not do: their results did not show
+#   on the pull request, and the tests' deploy job ran for the branch, which only the Pages
+#   environment's own rule stopped.)
 # - Opening the pull request needs Settings -> Actions -> General -> "Allow GitHub Actions to
 #   create and approve pull requests". Without it the branch is still pushed, and the run fails
 #   with a link that opens the pull request by hand.
@@ -42,11 +45,10 @@ jobs:
   refresh:
     runs-on: ubuntu-24.04
     timeout-minutes: 180
-    # (the branch, its pull request, and the two workflows started on it; a rehearsal uses none)
+    # (the branch and its pull request; a rehearsal uses neither)
     permissions:
       contents: write
       pull-requests: write
-      actions: write
     steps:
       - uses: actions/checkout@v4
 
@@ -92,13 +94,11 @@ jobs:
             echo "The branch catalog-refresh already has this."
           else
             git push -q --force origin catalog-refresh
-            gh workflow run pages.yml --repo "$REPO" --ref catalog-refresh
-            gh workflow run catalog.yml --repo "$REPO" --ref catalog-refresh
           fi
           {
             cat "$RUNNER_TEMP/summary.md"
             echo
-            echo "Made by the Catalog refresh workflow (tools/catalog_refresh.py) on $day. The next day's run brings this pull request up to date until it is merged or closed."
+            echo "Made by the Catalog refresh workflow (tools/catalog_refresh.py) on $day. The next day's run brings this pull request up to date until it is merged or closed. Its tests and catalog check wait for \"Approve and run\" below: GitHub holds a bot's pull request's workflows until someone with write access starts them."
           } > "$RUNNER_TEMP/body.md"
           pr=$(gh pr list --repo "$REPO" --head catalog-refresh --state open --json number --jq '.[0].number')
           if [ -n "$pr" ]; then
