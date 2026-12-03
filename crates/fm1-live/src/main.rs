@@ -4,6 +4,7 @@
 //!   fm1-live --bench 3000          # headless: how fast does it run?
 //!   fm1-live --fwsc FM-1.fwsc [--syx bank.syx]   # M-VAVE's stock firmware, from its package
 //!   fm1-live ... --flash unit.bin  # the flash chip from this file (if it is there), back to it at the end
+//!   fm1-live ... --flash-size 4M   # a 4 MiB flash chip instead of the FM-1's 1 MiB
 //!
 //! The emulator runs on its own thread, paced to the wall clock: its
 //! emulated time stays a little ahead of real time and the I2S output is
@@ -165,6 +166,8 @@ struct Opts {
     theme: String,
     /// --flash-chip NAME: which part the FM-1's flash is (the stock Puya, or the newer units' UC25HQ80)
     flash_part: fm1_soc::FlashPart,
+    /// --flash-size SIZE: the flash chip's size in bytes (1 MiB unless given)
+    flash_size: usize,
     /// --latency MS: the audio queued ahead of the device to start with (it grows on underruns)
     latency_ms: f64,
     /// --buffer FRAMES: ask the audio device for this buffer size
@@ -236,11 +239,24 @@ fn check_opts(o: &Opts) -> Result<(), String> {
     Ok(())
 }
 
+/// --flash-size's value: bytes, or a number of KiB / MiB with a `K` / `M` after it (`1M`, `4M`, `512K`
+/// is too small), a power of two from 1 MiB to 16 MiB (`fm1_soc::check_flash_size`).
+fn parse_flash_size(v: &str) -> Result<usize, String> {
+    let (digits, unit) = match v.char_indices().last() {
+        Some((at, c @ ('k' | 'K'))) => (&v[..at], (c, 1usize << 10)),
+        Some((at, c @ ('m' | 'M'))) => (&v[..at], (c, 1usize << 20)),
+        _ => (v, ('B', 1)),
+    };
+    let size = digits.parse::<usize>().ok().and_then(|n| n.checked_mul(unit.1))
+        .ok_or_else(|| format!("{v:?} is not a size: bytes, or a number with K or M (4M)"))?;
+    fm1_soc::check_flash_size(size).map_err(|_| format!("{v:?} is not a flash size: a power of two from 1M to 16M (the three address bytes of the chip's commands reach 16 MiB)"))
+}
+
 fn parse_args(a: Vec<String>) -> Option<Opts> {
     let mut o = Opts { bin: "work/felucca_xip.bin".into(), entry: 0x0200_0120, mhz: 240, bench: None, shot: None,
                        record: None, lcd_only: false, name: "Felucca".into(), fwsc: None, syx: None, midi: "all".into(), midi_ch: 0,
                        flaky_core1: None, cpu1_survives: false, seed: None, flash: None, usb: false, theme: "default".into(),
-                       flash_part: fm1_soc::FlashPart::P25q80, latency_ms: AUDIO_TARGET_DEFAULT_MS, buffer: None, exclusive: false,
+                       flash_part: fm1_soc::FlashPart::P25q80, flash_size: fm1_soc::FLASH_SIZE, latency_ms: AUDIO_TARGET_DEFAULT_MS, buffer: None, exclusive: false,
                        map: "auto".into(), midi_log: false, remote: None, host: None, headless: false };
     let mut i = 1;
     while i < a.len() {
@@ -311,6 +327,10 @@ fn parse_args(a: Vec<String>) -> Option<Opts> {
             "--flash" => o.flash = Some(a.get(i + 1)?.clone()),
             "--theme" => o.theme = a.get(i + 1)?.clone(),
             "--flash-chip" => o.flash_part = fm1_soc::FlashPart::parse(a.get(i + 1)?)?,
+            "--flash-size" => o.flash_size = parse_flash_size(a.get(i + 1)?).unwrap_or_else(|e| {
+                eprintln!("error: --flash-size: {e}");
+                std::process::exit(2);
+            }),
             "--record" => o.record = Some(a.get(i + 1)?.clone()),
             "--latency" => o.latency_ms = a.get(i + 1)?.parse::<f64>().ok().filter(|v| (1.0..=500.0).contains(v))?,
             "--buffer" => o.buffer = Some(a.get(i + 1)?.parse().ok().filter(|v| (16..=8192).contains(v))?),
@@ -467,6 +487,7 @@ impl Machine {
             // (FM1_STRICT or FM1_LCD_TIMED; FM1_LCD_INSTANT turns it off again)
             lcd_timed: fm1_soc::lcd_timed_from_env(),
             flash_part: o.flash_part,
+            flash_size: o.flash_size,
             cpu1_survives: o.cpu1_survives,
             flaky_core1: o.flaky_core1.map(|rate| (rate, o.seed.unwrap_or(1))),
             // (the SFC with the chip key, as the loader leaves it: a `--flash` file reads through it)
@@ -483,8 +504,8 @@ impl Machine {
         let soc = &mut m.soc;
         if let Some(path) = o.flash.as_ref().filter(|p| std::path::Path::new(p).exists()) {
             let f = std::fs::read(path)?;
-            if f.len() != fm1_soc::FLASH_SIZE {
-                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{path}: not a {} byte flash image", fm1_soc::FLASH_SIZE)));
+            if f.len() != soc.flash.size() {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{path}: not a {} byte flash image", soc.flash.size())));
             }
             // (through the SFC as the loader leaves it, and again when the firmware sets its window)
             soc.restore_flash(&f);
@@ -1549,6 +1570,12 @@ options: [--mhz 240] [--syx BANK.syx] [--midi all|none|NAME] [--midi-ch N] [--fl
          [--flash-chip p25q80|uc25hq80]
                                  the FM-1's flash part: the stock Puya P25Q80 (85 60 14), or the
                                  UC25HQ80 (B3 60 14) of units sold since autumn 2026
+         [--flash-size SIZE]     the flash chip's size: 1M (the FM-1's, the default), 2M, 4M, 8M or 16M
+                                 (bytes too). The chip's JEDEC id reports it (last byte, 14 for 1M),
+                                 a --flash file must be that long, a package is laid in from the
+                                 start and the rest reads erased. 16M is the most: the chip's
+                                 3-byte addresses end there, and the XIP window shows all of it
+                                 (to 0x03000000, below the overlay RAM)
          [--map auto|none|NAME|FILE.json]  a MIDI controller as the panel (profiles: crates/fm1-map;
                                  yours in %APPDATA%\\fm1-emu\\controllers or ~/.config/fm1-emu/controllers);
                                  auto: the profile made for a controller, for that input only
@@ -1629,7 +1656,7 @@ fn open_another() -> Option<Vec<String>> {
 /// new one never loads or overwrites the old one's flash.
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 fn carried_over(args: &[String]) -> Vec<String> {
-    const WITH_VALUE: [&str; 7] = ["--mhz", "--midi", "--midi-ch", "--latency", "--buffer", "--map", "--flash-chip"];
+    const WITH_VALUE: [&str; 8] = ["--mhz", "--midi", "--midi-ch", "--latency", "--buffer", "--map", "--flash-chip", "--flash-size"];
     const FLAGS: [&str; 3] = ["--usb", "--exclusive", "--midi-log"];
     let mut out = Vec::new();
     let mut i = 0;
@@ -2566,12 +2593,49 @@ mod tests {
     }
 
     #[test]
+    fn flash_size_takes_bytes_or_k_and_m_and_a_power_of_two_from_1m_to_16m() {
+        for (v, bytes) in [("1M", 1 << 20), ("2m", 2 << 20), ("4M", 4 << 20), ("8M", 8 << 20), ("16M", 16 << 20),
+                           ("1024K", 1 << 20), ("4194304", 4 << 20)] {
+            assert_eq!(parse_flash_size(v), Ok(bytes), "{v}");
+        }
+        for v in ["", "M", "0", "512K", "3M", "5M", "32M", "17M", "1048577", "16777217", "-4M", "4MB", "4 M", "1.5M", "x",
+                  "99999999999999999999M"] {
+            assert!(parse_flash_size(v).is_err(), "{v:?}");
+        }
+        assert!(parse_flash_size("3M").unwrap_err().contains("power of two"));
+        assert!(parse_flash_size("x").unwrap_err().contains("not a size"));
+        assert_eq!(parse_args(args(&["--flash-size", "4M"])).unwrap().flash_size, 4 << 20);
+        assert_eq!(parse_args(args(&["--shot", "10"])).unwrap().flash_size, fm1_soc::FLASH_SIZE, "1 MiB unless asked");
+        assert!(parse_args(args(&["--flash-size"])).is_none());
+    }
+
+    #[test]
+    fn a_flash_image_must_be_the_chips_size() {
+        let dir = std::env::temp_dir().join(format!("fm1-live-flash-size-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("flash.bin");
+        let path = file.to_str().unwrap();
+        let bin = dir.join("xip.bin");
+        std::fs::write(&bin, [0u8; 16]).unwrap();
+        let bin = bin.to_str().unwrap();
+        let load = |size: &str, len: usize| {
+            std::fs::write(&file, vec![0x5a; len]).unwrap();
+            Machine::new(&parse_args(args(&["--bin", bin, "--flash-size", size, "--flash", path])).unwrap())
+        };
+        let m = load("4M", 4 << 20).unwrap();
+        assert_eq!((m.m.soc.flash.size(), m.m.soc.flash.mem[(4 << 20) - 1]), (4 << 20, 0x5a));
+        assert!(load("4M", 1 << 20).err().unwrap().to_string().contains("not a 4194304 byte flash image"));
+        assert!(load("1M", 4 << 20).err().unwrap().to_string().contains("not a 1048576 byte flash image"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn f4_carries_over_how_it_runs_not_the_firmware() {
         let a: Vec<String> = ["--fwsc", "a.fwsc", "--flash", "a.bin", "--mhz", "320", "--syx", "b.syx", "--usb",
-                              "--midi", "MPK", "--entry", "0x02000120", "--midi-ch", "2", "--latency", "20", "--flash-chip", "uc25hq80"]
+                              "--midi", "MPK", "--entry", "0x02000120", "--midi-ch", "2", "--latency", "20", "--flash-chip", "uc25hq80", "--flash-size", "4M"]
             .iter().map(|s| s.to_string()).collect();
         assert_eq!(super::carried_over(&a), ["--mhz", "320", "--usb", "--midi", "MPK", "--midi-ch", "2", "--latency", "20",
-                                              "--flash-chip", "uc25hq80"]);
+                                              "--flash-chip", "uc25hq80", "--flash-size", "4M"]);
     }
     use super::*;
 
