@@ -45,7 +45,7 @@ pub mod usb;
 pub use lcd::{write_bmp, Lcd};
 pub use periph::{Action, Periph, CPU_HZ, VEC_BASE};
 pub use ram::Ram;
-pub use spiflash::{FlashPart, SpiFlash, FLASH_SIZE};
+pub use spiflash::{check_flash_size, FlashPart, SpiFlash, FLASH_SIZE, FLASH_SIZE_MAX};
 
 pub const XIP_BASE: u32 = 0x0200_0000;
 pub const RAM_BASE: u32 = 0x01c0_0000;
@@ -262,7 +262,7 @@ pub struct Soc {
     pub xip: Vec<u8>,
     pub ram: Ram,
     pub lcd: Lcd,
-    /// SPI0 + the external NOR flash (1 MiB; `--flash` image loaded at 0).
+    /// SPI0 + the external NOR flash (1 MiB unless `with_flash_size`; `--flash` image loaded at 0).
     pub flash: SpiFlash,
     /// Console bytes written through DBG_MSG / UART-style debug boxes (the first `CONSOLE_MAX`).
     pub console: Vec<u8>,
@@ -502,7 +502,7 @@ impl Soc {
     /// differs goes to the chip and, as the firmware's own erases and programs do, through to
     /// the XIP window (whose installed copy would otherwise still show the package's bytes).
     pub fn restore_flash(&mut self, image: &[u8]) {
-        let n = image.len().min(spiflash::FLASH_SIZE);
+        let n = image.len().min(self.flash.size());
         for at in (0..n).step_by(4096) {
             let end = (at + 4096).min(n);
             if self.flash.mem[at..end] != image[at..end] {
@@ -521,8 +521,15 @@ impl Soc {
         self.flash.revision = self.flash.revision.wrapping_add(1);
     }
 
-    /// `ram_size` in bytes; `xip` = the app binary mapped at XIP_BASE.
+    /// `ram_size` in bytes; `xip` = the app binary mapped at XIP_BASE; a flash chip of `FLASH_SIZE`.
     pub fn new(ram_size: usize, xip: Vec<u8>) -> Self {
+        Self::with_flash_size(ram_size, xip, FLASH_SIZE)
+    }
+
+    /// The same with a flash chip of `flash_size` bytes (`check_flash_size`: a power of two from 1 MiB
+    /// to 16 MiB, which the XIP window shows whole: it ends at 0x03000000, below the overlay RAM at
+    /// `OVL_BASE`).
+    pub fn with_flash_size(ram_size: usize, xip: Vec<u8>, flash_size: usize) -> Self {
         let mut soc = Self {
             board: Board::Fm1,
             flash_part: spiflash::FlashPart::P25q80,
@@ -532,7 +539,7 @@ impl Soc {
             ovl: Ram::new(512 * 1024),
             sram2: Ram::new(256 * 1024),
             lcd: Lcd::new(),
-            flash: SpiFlash::new(),
+            flash: SpiFlash::with_size(flash_size),
             console: Vec::new(),
             dbg_cause: 0,
             pc_guard_dirty: false,
@@ -774,7 +781,9 @@ impl Soc {
     pub fn set_board(&mut self, board: Board) {
         self.board = board;
         self.periph.board = board;
-        self.flash.jedec = if board == Board::Smk37 { [0xeb, 0x60, 0x14] } else { self.flash_part.jedec() };
+        let mut id = if board == Board::Smk37 { [0xeb, 0x60, 0x14] } else { self.flash_part.jedec() };
+        id[2] = self.flash.capacity_byte();
+        self.flash.jedec = id;
     }
 
     /// Which part the FM-1's flash is (the SMK-37 Pro keeps its own): before or after the boot.
@@ -908,7 +917,7 @@ impl Soc {
             a if a >= XIP_BASE && (a - XIP_BASE) < self.xip.len() as u32 => Region::Xip,
             // past the loaded image the XIP window still shows the flash chip (the stock
             // firmware reads its USR preset area, which it writes over SPI, through XIP)
-            a if self.xip_flash && a >= XIP_BASE && (a - XIP_BASE) as usize + XIP_FLASH_OFFSET < spiflash::FLASH_SIZE => Region::XipFlash,
+            a if self.xip_flash && a >= XIP_BASE && (a - XIP_BASE) as usize + XIP_FLASH_OFFSET < self.flash.size() => Region::XipFlash,
             a if a >= RAM_BASE && (a - RAM_BASE) < self.ram.len() as u32 => Region::Ram,
             a if a >= OVL_BASE && (a - OVL_BASE) < self.ovl.len() as u32 => Region::Ovl,
             a if a >= SRAM2_BASE && (a - SRAM2_BASE) < self.sram2.len() as u32 => Region::Sram2,
