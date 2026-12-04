@@ -107,6 +107,30 @@ mod tests {
     use crate::Fm1;
     use nih_plug::prelude::{Plugin, PluginState};
 
+    /// The window's theme is the project's: saved and read back with the other fields; a project
+    /// saved before the Theme menu has none and keeps the grey panel; a name no build knows draws grey.
+    #[test]
+    fn the_theme_is_kept_with_the_project_and_one_without_it_stays_grey() {
+        use nih_plug::prelude::Params;
+        use crate::panel::{Theme, THEMES};
+        let p = crate::Fm1Params::default();
+        assert_eq!(*p.theme.lock().unwrap(), THEMES[0].0);
+        *p.theme.lock().unwrap() = THEMES[3].0.to_string();
+        let saved = p.serialize_fields();
+        let q = crate::Fm1Params::default();
+        q.deserialize_fields(&saved);
+        assert_eq!(*q.theme.lock().unwrap(), THEMES[3].0);
+        let mut before = saved.clone();
+        assert!(before.remove("theme").is_some());
+        let old = crate::Fm1Params::default();
+        old.deserialize_fields(&before);
+        assert_eq!(*old.theme.lock().unwrap(), THEMES[0].0);
+        // (what the window draws for a name: its theme, and grey for one this build does not know)
+        assert_eq!(Theme::by_name(THEMES[3].0).body_top, THEMES[3].2.body_top);
+        assert_ne!(THEMES[3].2.body_top, THEMES[0].2.body_top);
+        assert_eq!(Theme::by_name("a theme of a later build").body_top, THEMES[0].2.body_top);
+    }
+
     #[test]
     fn an_old_project_gets_no_profile_and_a_new_one_keeps_its_own() {
         // a state saved before profiles: no "controller"
