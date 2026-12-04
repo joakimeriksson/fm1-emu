@@ -67,6 +67,11 @@ pub struct Fm1Params {
     /// The MIDI controller profile (crates/fm1-map), with what was learned in it.
     #[persist = "controller"]
     pub controller: Mutex<map::Controller>,
+    /// The FM-1 panel's colours in the window: a name of panel::THEMES (the window's Theme menu).
+    /// A project saved before the menu has none and keeps the grey panel it had; a name this
+    /// build does not know draws grey too (Theme::by_name).
+    #[persist = "theme"]
+    pub theme: Mutex<String>,
     /// What the machine's thread tells the window about the controller (not saved).
     pub map: Mutex<map::MapView>,
     /// Why the firmware loaded does not run, as the machine's thread tells the window (not saved):
@@ -176,6 +181,7 @@ impl Default for Fm1Params {
             flash: Mutex::new(Vec::new()),
             rec: Mutex::new(RecView::default()),
             controller: Mutex::new(map::Controller::default()),
+            theme: Mutex::new(panel::THEMES[0].0.to_string()),
             map: Mutex::new(map::MapView::default()),
             halt: Mutex::new(None),
             master: FloatParam::new("Master", 900.0 / 1023.0, FloatRange::Linear { min: 0.0, max: 1.0 })
