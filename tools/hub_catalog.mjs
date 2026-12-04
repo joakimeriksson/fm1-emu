@@ -23,6 +23,7 @@ const OURS = { salt: "felucca-salt", floyd: "sloop-floyd", sloopbanks: "sloop-ba
 const SKIP = {
   "vibe-link": "crashes in the emulator a second or two after boot (a CPU exception at 0x0200338E: its own crash screen); held back until that is understood",
   lsdjburrito: "boots to its instructions, but makes no audio until an LSDJ song is sent to it over USB from its web page, which the emulator's page cannot do",
+  drumtonic: "makes no audio in the 8 s the catalog plays it (0.9.8), with the JIT or interpreted; not looked into yet",
 };
 // first in the list (the page's default first), then by id
 const FIRST = ["mvave-v15", "mvave", "felucca", "felucca-salt"];
