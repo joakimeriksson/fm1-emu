@@ -1005,6 +1005,9 @@ pub struct Options {
     pub lcd_timed: bool,
     /// Which part the FM-1's flash is.
     pub flash_part: FlashPart,
+    /// The flash chip's size in bytes (`FLASH_SIZE` on an FM-1; `check_flash_size`): a package is laid
+    /// in it from 0, the rest erased.
+    pub flash_size: usize,
     /// A fault on core 1 stops that core alone and cpu0 goes on (`Soc::cpu1_survives`).
     pub cpu1_survives: bool,
     /// A flaky core 1 (flaky.rs): the chance that one of its RAM loads misreads, and its generator's seed.
@@ -1027,6 +1030,7 @@ impl Default for Options {
             strict: false,
             lcd_timed: false,
             flash_part: FlashPart::P25q80,
+            flash_size: FLASH_SIZE,
             cpu1_survives: false,
             flaky_core1: None,
             sfc: false,
@@ -1058,7 +1062,7 @@ impl Machine {
     /// The chip and cpu0 as every boot starts them: the image in the XIP window, cpu0 at `entry`
     /// with r0 at an empty boot-parameter pair.
     fn start(xip: Vec<u8>, entry: u32, o: &Options) -> (Cpu, Soc) {
-        let mut soc = Soc::new(o.ram_size, xip);
+        let mut soc = Soc::with_flash_size(o.ram_size, xip, o.flash_size);
         // (before the boot: the board sets the flash chip's id from it)
         soc.set_flash_part(o.flash_part);
         soc.periph.cycle_ticks = if o.strict { 8 } else { 1 };
@@ -1169,10 +1173,11 @@ impl Machine {
     /// (`Soc::restore_sector`). The base stays the booted chip. All or nothing: with an offset that
     /// is no sector's, a length that is not a sector's or a sector given twice, nothing is written.
     pub fn restore_sectors(&mut self, sectors: &[(u32, &[u8])]) -> Result<(), String> {
-        let mut seen = [false; FLASH_SIZE / SECTOR];
+        let size = self.soc.flash.size();
+        let mut seen = vec![false; size / SECTOR];
         for &(at, data) in sectors {
             let at = at as usize;
-            if at >= FLASH_SIZE || at & (SECTOR - 1) != 0 || data.len() != SECTOR {
+            if at >= size || at & (SECTOR - 1) != 0 || data.len() != SECTOR {
                 return Err("invalid flash sector offset or length".into());
             }
             if std::mem::replace(&mut seen[at / SECTOR], true) {
@@ -2605,6 +2610,25 @@ mod machine_tests {
         Machine::from_stock(st, o)
     }
 
+    /// A package is laid into a larger chip from its start with the rest erased; the saved sectors
+    /// and the changed ones reach the chip's whole size, and a 1 MiB chip refuses what is past it.
+    #[test]
+    fn a_larger_chip_takes_a_package_and_its_sectors() {
+        let mut m = blank(&Options { flash_size: 4 << 20, ..Options::default() });
+        let flash = &m.soc.flash;
+        assert_eq!((flash.size(), flash.jedec[2], m.flash_base().len()), (4 << 20, 0x16, 4 << 20));
+        assert!(flash.mem[..FLASH_SIZE].iter().all(|&b| b == 0xaa), "the package, from the start");
+        assert!(flash.mem[FLASH_SIZE..].iter().all(|&b| b == 0xff), "the rest erased");
+        let sector = vec![0x17u8; SECTOR];
+        m.restore_sectors(&[(0x20_0000, &sector), (0x3f_f000, &sector)]).unwrap();
+        assert_eq!(m.changed_sectors(), [(0x20_0000, sector.clone()), (0x3f_f000, sector.clone())]);
+        assert!(m.restore_sectors(&[(0x40_0000, &sector)]).is_err(), "past the chip");
+        assert!(m.restore_sectors(&[(0x20_0000, &sector), (0x20_0000, &sector)]).is_err(), "twice");
+        let mut m = blank(&Options::default());
+        assert!(m.restore_sectors(&[(0x20_0000, &sector)]).is_err(), "past a 1 MiB chip");
+        assert!(m.restore_sectors(&[(0xff000, &sector)]).is_ok());
+    }
+
     #[test]
     fn the_options_set_the_chip_and_cpu0() {
         let m = Machine::from_image(vec![0; 64], XIP_BASE, &Options::default());
@@ -2615,7 +2639,8 @@ mod machine_tests {
         assert_eq!((m.soc.ram.len(), m.soc.board, m.soc.flash.jedec), (RAM_SIZE, Board::Fm1, FlashPart::P25q80.jedec()));
         // the strict clock: eighths of a cycle and the interpreter only, whatever was asked
         let o = Options { mhz: 120, ram_size: 2 << 20, jit: true, skip_idle: false, user: false, strict: true, lcd_timed: true,
-                          flash_part: FlashPart::Uc25hq80, cpu1_survives: true, flaky_core1: Some((0.5, 7)), sfc: false };
+                          flash_part: FlashPart::Uc25hq80, flash_size: FLASH_SIZE, cpu1_survives: true, flaky_core1: Some((0.5, 7)),
+                          sfc: false };
         let m = Machine::from_image(vec![0; 64], XIP_BASE, &o);
         assert_eq!((m.soc.periph.hz, m.soc.periph.cycle_ticks, m.soc.periph.skip_idle), (960_000_000, 8, false));
         assert!(!m.cpu.jit_on && m.cpu.cost_model && m.soc.strict_align && m.soc.xip_cache.is_some() && !m.soc.loop_skip.enabled);
