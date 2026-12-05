@@ -143,6 +143,10 @@ Locally, `SIGN_IDENTITY="Developer ID Application: …" tools/build_plugin.sh` t
 - **MIDI** from the host goes to the MIDI IN jack. **MIDI channel** moves channel messages to one
   channel; M-VAVE's own firmware listens on 2.
 - **Master** is the panel's MASTER pot, and a host parameter you can automate.
+- **Theme** is the FM-1 panel's colours in the window: the seven of the page's Theme menu and
+  fm1-live's `--theme`. It is saved with the project and is not a host parameter: a preset or an
+  undo that carries another theme changes it, and a host may not offer to save a project in
+  which only the theme was changed. The SMK-37's panel has one look.
 - **CPU clock** is the emulated chip's clock: 240 MHz by default (the chip's nominal clock),
   or 120, 160, 320 or 400. Most of a firmware's cost grows with the clock, so a lower one lets a
   heavy firmware keep up on a slower computer (CS-1 and FM-106 run about 1.3x as fast at 160 MHz
