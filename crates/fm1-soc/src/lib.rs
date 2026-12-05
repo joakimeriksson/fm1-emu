@@ -670,6 +670,7 @@ impl Soc {
         }
         self.sfc_reread();
         self.loop_skip.next_try = 0;
+        self.loop_skip.passed = None;
         self.boot = Some(boot);
     }
 
