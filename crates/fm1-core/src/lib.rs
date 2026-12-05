@@ -99,6 +99,12 @@ pub trait Bus {
     }
     /// `idle` on `core`: it waits for an interrupt (a bus with a clock may skip ahead).
     fn idle(&mut self, _core: u32) {}
+    /// `core` ran a word an FM-1 raises the illegal-instruction exception on (fm1-isa's
+    /// `illegal` classes). True: the bus raised it, and the word did nothing else. False (a bus
+    /// with no exception to raise): the run halts on the word, as on one with no class.
+    fn illegal(&mut self, _core: u32) -> bool {
+        false
+    }
     /// Interrupts may have just been unmasked (`sti`, `icfg = R`): with one pending, the run
     /// loop must look before the next instruction, as it does after a slow-path instruction.
     fn irq_window(&mut self) {}
@@ -2835,6 +2841,12 @@ impl Cpu {
             "trigger" => {}
             // the core halts until an interrupt: the bus may let time pass
             "idle" => bus.idle(self.core_id),
+            // a word the chip traps on: the bus raises the exception, or the run halts here
+            "illegal" => {
+                if !bus.illegal(self.core_id) {
+                    return Ok(None);
+                }
+            }
             "sti" => self.ie = true,
             "cli" => self.ie = false,
             "R = R" => { let d = r(self, 0)?; self.regs[d] = self.regs[r(self, 1)?]; }
@@ -5091,6 +5103,52 @@ mod tests {
             Err(CoreError::Unsupported { name, .. }) => {
                 assert_eq!(name, "swi_i");
             }
+            other => panic!("expected Unsupported, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_word_the_chip_traps_on_is_the_buses_to_raise_or_the_runs_halt() {
+        // `00 e8 01 1e`: a float compare-branch's bytes with second-word bits 11..10 = 11, the
+        // illegal-instruction exception on an FM-1. A bus that raises it: the word does nothing
+        // else and the run goes on after it. A bus that does not (FlatRam): a halt, by its class.
+        struct Raises { mem: Vec<u8>, raised: Vec<u32> }
+        impl Bus for Raises {
+            fn read8(&mut self, a: u32) -> u8 { *self.mem.get(a as usize).unwrap_or(&0) }
+            fn read16(&mut self, a: u32) -> u16 { u16::from_le_bytes([self.read8(a), self.read8(a + 1)]) }
+            fn read32(&mut self, a: u32) -> u32 { u32::from_le_bytes([self.read8(a), self.read8(a + 1), self.read8(a + 2), self.read8(a + 3)]) }
+            fn write8(&mut self, _: u32, _: u8) {}
+            fn write16(&mut self, _: u32, _: u16) {}
+            fn write32(&mut self, _: u32, _: u32) {}
+            fn illegal(&mut self, core: u32) -> bool { self.raised.push(core); true }
+        }
+        let code = vec![0x00, 0xe8, 0x01, 0x1e, 0x20, 0x00, 0, 0, 0, 0];
+        let mut bus = Raises { mem: code.clone(), raised: vec![] };
+        let mut cpu = Cpu::new(0);
+        cpu.regs = std::array::from_fn(|i| 0x1000 + i as u32);
+        let before = (cpu.regs, cpu.flags, cpu.sp);
+        cpu.step(&mut bus).unwrap();
+        assert_eq!((cpu.pc, bus.raised.as_slice(), (cpu.regs, cpu.flags, cpu.sp)), (4, [0].as_slice(), before));
+        cpu.step(&mut bus).unwrap();
+        assert_eq!(cpu.pc, 6, "the next instruction runs");
+        // through the block loop too, compiled or not
+        for jit in [false, true] {
+            let mut bus = Raises { mem: code.clone(), raised: vec![] };
+            let mut cpu = Cpu::new(0);
+            cpu.jit_on = jit;
+            let mut ran = 0;
+            while cpu.pc < 6 && ran < 8 {
+                ran += match cpu.run_fast(&mut bus, 4).unwrap() {
+                    (0, _) => { cpu.step(&mut bus).unwrap(); 1 }
+                    (k, _) => k,
+                };
+            }
+            assert_eq!((cpu.pc, bus.raised.len()), (6, 1), "jit {jit}");
+        }
+        let mut ram = FlatRam::new(code);
+        let mut cpu = Cpu::new(0);
+        match cpu.step(&mut ram) {
+            Err(CoreError::Unsupported { name, .. }) => assert_eq!(name, "iff_pair_eq_ill"),
             other => panic!("expected Unsupported, got {other:?}"),
         }
     }

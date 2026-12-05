@@ -276,7 +276,8 @@ pub struct Soc {
     /// bit 18, as the SDK's `debug_msg_clear()` does (pi32v2-isa hw/fm1-2026-11-15-excprobe, groups 6 and 8 to 11: a fresh address, rewritten limits,
     /// windows opened and narrowed again, DBG_CON bit 17 alone: all quiet).
     pub pc_guard_spent: bool,
-    /// EMU_MSG's causes (0x1EEF0D4, write 1 to clear): bit 0 a misaligned access (`strict_align`)
+    /// EMU_MSG's causes (0x1EEF0D4, write 1 to clear): bit 0 a misaligned access (`strict_align`),
+    /// bit 1 an illegal instruction (`Bus::illegal`)
     pub emu_cause: u32,
     /// The FM-1's LCD transfers take their time on the wire, as the SMK-37's (SPI1 at 60 MHz /
     /// (BAUD + 1): Felucca's and Dinghy's BAUD 4 is 12 MHz, a whole 240 x 240 frame ~77 ms). A
@@ -1146,6 +1147,20 @@ impl Bus for Soc {
     }
     fn service(&mut self) {
         self.periph.next_due = 0;
+    }
+
+    /// A word an FM-1 raises the illegal-instruction exception on (fm1-isa's `illegal` classes:
+    /// pi32v2-isa hw/fm1-2026-11-15-excprobe, group 14): EMU_MSG bit 1 and the CPU exception, as
+    /// for a misaligned access (`misaligned`). Not modelled: how late the chip takes it (a
+    /// misaligned access's comes some 7 instructions on), and what a firmware that has not
+    /// enabled the exception sees (here the cause is set and the run goes on).
+    fn illegal(&mut self, _core: u32) -> bool {
+        if std::env::var_os("FM1_STRICT_LOG").is_some() {
+            eprintln!("illegal instruction");
+        }
+        self.emu_cause |= 2;
+        self.raise_exception();
+        true
     }
 
     fn idle(&mut self, core: u32) {
