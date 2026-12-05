@@ -216,11 +216,18 @@ impl std::fmt::Debug for DecodeError {
 /// Classes whose corpus-mined mask is wider than the instructions it stands for: the words they
 /// really cover. The rest of the mask decodes as nothing in the vendor objdump (20260730.1, -mcpu=r3)
 /// and in pi32v2-isa's table, and on an FM-1 (pi32v2-isa hw/fm1-2026-11-15-excprobe, group 14) runs as something else.
+///
+/// This narrowing is here alone: `isa/fm1.yaml` (which `tools/build_isa.py` makes `generated_isa.rs`
+/// from) still has the mined mask, so `tools/check_isa.py`, `tools/disasm.py` and
+/// `tools/audit_decode.py` show these words as the wide class does. An entry there is one mask
+/// and match, and the words covered are two patterns.
 fn covers(e: &IsaEntry, win: u64) -> bool {
     match e.name {
         // `R = #i`: `rN = 0..255` for r0..r7 (`001i iiii 01jj jrrr`) and `rN = 0` for r8..r15
-        // (`0001 0100 1100 0rrr`). The other words of c040/0040, e.g. `45 00`..`48 00`, change nothing
-        // on an FM-1: `decode_win` gives them the nop class.
+        // (`0001 0100 1100 0rrr`). The other 521 words of c040/0040 `decode_win` gives the nop
+        // class. Measured on an FM-1: `45 00`..`48 00`, which change nothing (4 of 4). The other
+        // 517 are taken to do the same, not measured: the record has undecoded words that trap
+        // and one that writes a register, so one of these may yet turn out to do more.
         "r_mov_i_l2" => win & 0xe0c0 == 0x2040 || win & 0xfff8 == 0x14c0,
         _ => true,
     }
@@ -346,6 +353,21 @@ mod tests {
         }
         // `45 20` (r5 = 0) is still the constant
         assert_eq!(le("4520").unwrap().entry.name, "r_mov_i_l2");
+    }
+
+    #[test]
+    fn the_float_compare_branches_are_the_words_with_second_word_bits_11_10_at_10() {
+        // (`00 e8 01 1a`: bits 27..26 = 10, a branch; `.. 01 1e`: 11, the five an FM-1 trapped on)
+        for (lo, name) in [("00e8", "iff_r_eq_r_goto_i"), ("00e9", "iff_r_uge_r_goto_i"), ("00ec", "iff_r_ugt_r_goto_i"),
+                           ("00ed", "iff_r_ge_r_goto_i"), ("00ee", "iff_r_gt_r_goto_i")] {
+            let branch = le(&format!("{lo}011a")).unwrap();
+            assert_eq!((branch.entry.name, branch.entry.len), (name, 4), "{lo} 01 1a");
+            let trap = le(&format!("{lo}011e")).unwrap();
+            assert_eq!((trap.syntax(), trap.entry.len), ("illegal", 4), "{lo} 01 1e");
+            assert!(trap.entry.name.ends_with("_ill"), "{}", trap.entry.name);
+        }
+        // (bit 27 clear: not these classes at all, as before)
+        assert!(le("00e80112").map_or(true, |i| !i.entry.name.starts_with("iff_")));
     }
 
     #[test]

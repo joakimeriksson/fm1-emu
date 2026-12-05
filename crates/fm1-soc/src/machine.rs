@@ -143,6 +143,10 @@ impl Bus for Core1Bus<'_> {
         self.soc.cpu1_idle = true;
         self.budget = self.budget.min(1);
     }
+    fn illegal(&mut self, core: u32) -> bool {
+        self.budget = self.budget.min(1); // (the exception is cpu0's to take: back to it)
+        self.soc.illegal(core)
+    }
     fn next_tick_due(&self) -> bool {
         self.budget <= 1
     }
@@ -203,6 +207,9 @@ impl Bus for Core1Loads<'_> {
     }
     fn idle(&mut self, core: u32) {
         self.0.idle(core)
+    }
+    fn illegal(&mut self, core: u32) -> bool {
+        self.0.illegal(core)
     }
     fn irq_window(&mut self) {
         self.0.irq_window()
@@ -428,6 +435,10 @@ impl Bus for ProbeBus<'_> {
     }
     fn service(&mut self) {
         self.bad = true; // (an rti: not a polling round)
+    }
+    fn illegal(&mut self, _core: u32) -> bool {
+        self.bad = true; // (the exception: not a polling round)
+        true
     }
 }
 
@@ -1334,6 +1345,31 @@ mod tests {
         // DBG_MSG: a console word written there is not read back as causes
         soc.write32(0x1eee244, 0x4142_4344);
         assert_eq!(soc.read32(0x1eee244), 0);
+    }
+
+    #[test]
+    fn a_word_an_fm1_traps_on_raises_the_illegal_instruction_exception() {
+        // `00 e8 01 1e` (pi32v2-isa hw/fm1-2026-11-15-excprobe, group 14), then csync: EMU_MSG bit 1, the
+        // CPU exception pending where the firmware has it enabled, and the run goes on (the
+        // emulator halted on the word, having no class for it; before that it branched on it)
+        let code = [[0x00u8, 0xe8, 0x01, 0x1e].as_slice(), &[0x20, 0x00].repeat(8)].concat();
+        for (enabled, jit) in [(true, false), (true, true), (false, false)] {
+            let (mut cpu, mut soc) = machine(&code, &[], false);
+            cpu.jit_on = jit;
+            if enabled {
+                soc.write32(0x1eef100, 0xf << 4); // IRQ 1 enabled, priority 7 (as fm1_irq.h)
+            }
+            let mut t = false;
+            run_blocks(&mut cpu, &mut soc, 1, &mut t).unwrap();
+            assert_eq!((soc.read32(0x1eef0d4), soc.periph.exc_pending), (2, enabled), "enabled {enabled}, jit {jit}");
+            if !enabled {
+                assert_eq!(cpu.pc, XIP_BASE + 4);
+                run_blocks(&mut cpu, &mut soc, 3, &mut t).unwrap();
+                assert_eq!(cpu.pc, XIP_BASE + 10, "the run goes on");
+            }
+            soc.write32(0x1eef0d4, 2);
+            assert_eq!(soc.read32(0x1eef0d4), 0);
+        }
     }
 
     #[test]
