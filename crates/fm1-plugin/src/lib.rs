@@ -68,8 +68,12 @@ pub struct Fm1Params {
     #[persist = "controller"]
     pub controller: Mutex<map::Controller>,
     /// The FM-1 panel's colours in the window: a name of panel::THEMES (the window's Theme menu).
-    /// A project saved before the menu has none and keeps the grey panel it had; a name this
-    /// build does not know draws grey too (Theme::by_name).
+    /// A state saved before the menu has none, and loading it leaves the theme as it is: grey in
+    /// an instance just made (a project opened), the one showing where a host loads such a state
+    /// into a running instance (an old preset, undo). A name this build does not know draws grey
+    /// (Theme::by_name). Being in the state, it changes with a preset or an undo that carries
+    /// another, and the host is not told when the menu changes it: a host may not count that
+    /// alone as a change to save.
     #[persist = "theme"]
     pub theme: Mutex<String>,
     /// What the machine's thread tells the window about the controller (not saved).

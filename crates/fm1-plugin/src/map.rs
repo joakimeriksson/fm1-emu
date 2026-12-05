@@ -107,10 +107,11 @@ mod tests {
     use crate::Fm1;
     use nih_plug::prelude::{Plugin, PluginState};
 
-    /// The window's theme is the project's: saved and read back with the other fields; a project
-    /// saved before the Theme menu has none and keeps the grey panel; a name no build knows draws grey.
+    /// The window's theme is in the state: saved and read back with the other fields. A state
+    /// saved before the Theme menu has none, and loading it changes nothing: a new instance stays
+    /// grey, one with another theme showing keeps it. A name no build knows draws grey.
     #[test]
-    fn the_theme_is_kept_with_the_project_and_one_without_it_stays_grey() {
+    fn the_theme_is_in_the_state_and_a_state_without_one_leaves_it_as_it_is() {
         use nih_plug::prelude::Params;
         use crate::panel::{Theme, THEMES};
         let p = crate::Fm1Params::default();
@@ -125,6 +126,14 @@ mod tests {
         let old = crate::Fm1Params::default();
         old.deserialize_fields(&before);
         assert_eq!(*old.theme.lock().unwrap(), THEMES[0].0);
+        // (into an instance that shows another: as the host's state call does, through filter_state)
+        let showing = crate::Fm1Params::default();
+        *showing.theme.lock().unwrap() = THEMES[3].0.to_string();
+        let mut state = PluginState { version: "0.5.1".into(), params: Default::default(), fields: before.clone() };
+        Fm1::filter_state(&mut state);
+        assert!(!state.fields.contains_key("theme"));
+        showing.deserialize_fields(&state.fields);
+        assert_eq!(*showing.theme.lock().unwrap(), THEMES[3].0);
         // (what the window draws for a name: its theme, and grey for one this build does not know)
         assert_eq!(Theme::by_name(THEMES[3].0).body_top, THEMES[3].2.body_top);
         assert_ne!(THEMES[3].2.body_top, THEMES[0].2.body_top);
