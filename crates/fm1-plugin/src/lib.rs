@@ -343,8 +343,11 @@ impl Plugin for Fm1 {
     /// one that was chosen and is none, so it plays its MIDI as it did, whatever profile this
     /// instance had and whenever the host loads the state (before or after `initialize`, which
     /// nih-plug runs again after a state is loaded).
+    ///
+    /// Likewise one saved without "hostsync" gets it off, so its firmware keeps its own tempo.
     fn filter_state(state: &mut PluginState) {
         state.fields.entry("controller".into()).or_insert_with(|| map::Controller::before_profiles().to_json());
+        state.params.entry("hostsync".into()).or_insert(nih_plug::wrapper::state::ParamValue::Bool(false));
     }
 
     fn initialize(&mut self, _layout: &AudioIOLayout, cfg: &BufferConfig, ctx: &mut impl InitContext<Self>) -> bool {
@@ -373,6 +376,10 @@ impl Plugin for Fm1 {
         true
     }
 
+    fn reset(&mut self) {
+        self.clock.reset();
+    }
+
     fn process(&mut self, buffer: &mut Buffer, _aux: &mut AuxiliaryBuffers, ctx: &mut impl ProcessContext<Self>) -> ProcessStatus {
         // a new lead: the machine's thread reads the parameter itself; the host hears of the
         // latency here (through nih-plug a restart request, which the AU wrapper does not act on:
@@ -385,13 +392,8 @@ impl Plugin for Fm1 {
         }
         let start = self.taken;
         let t = ctx.transport();
-        let clock = if self.params.host_sync.value() {
-            self.clock.block(t.playing, t.tempo, t.pos_beats(), t.sample_rate as f64, buffer.samples())
-        } else {
-            // off: nothing is sent, and turned on again it starts as with a new host
-            self.clock = clock::Clock::default();
-            clock::Block::default()
-        };
+        let on = self.params.host_sync.value();
+        let clock = self.clock.block(on, t.playing, t.tempo, t.pos_beats(), t.sample_rate as f64, buffer.samples());
         let mut clock = clock.as_slice().iter().copied().peekable();
         // a message `at` samples into the block, to the machine
         let (ratio, lead) = (self.ratio, self.lead as u64);
@@ -497,6 +499,18 @@ mod tests {
         assert!(Clock::ALL.windows(2).all(|w| w[0].mhz() < w[1].mhz()));
         let ids = Clock::ids().unwrap();
         assert!(Clock::ALL.iter().all(|c| ids[c.to_index()] == c.mhz().to_string()));
+    }
+
+    #[test]
+    fn a_state_saved_without_host_sync_loads_with_it_off() {
+        let load = |params: &str| {
+            let json = format!(r#"{{"version":"0.0.0","params":{{{params}}},"fields":{{}}}}"#);
+            let mut state: PluginState = serde_json::from_str(&json).unwrap();
+            Fm1::filter_state(&mut state);
+            serde_json::to_value(&state).unwrap()["params"]["hostsync"]["bool"].as_bool()
+        };
+        assert_eq!(load(""), Some(false));
+        assert_eq!(load(r#""hostsync":{"bool":true}"#), Some(true), "a saved choice is kept");
     }
 
     #[test]
