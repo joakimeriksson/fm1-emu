@@ -591,6 +591,11 @@ impl Soc {
         soc.sfr_set(PLL0_CON1, PLL0_BOOT.1);
         // Both PC limit windows as an FM-1 starts them, 0..0x07FFFFFF (pi32v2-isa
         // hw/fm1-2026-11-15-excprobe, group 6, read from a RAM app the ROM started)
+        // Core 1 as either loader hands it over, M-VAVE's and m-bootloader's alike: held in reset,
+        // C1_CON (0x1EEE004) bit 1 set and bit 3 (run) clear. A firmware that checks the core is
+        // held before it touches its stack (JamesOS 1.0: `(C1_CON & 0xA) == 2`, else it stops)
+        // read 0 here and never started. `take_boot` keeps it for a reset.
+        soc.sfr_set(0x1eee004, 2);
         soc.sfr_set(0x1eee380, 0x07ff_ffff);
         soc.sfr_set(0x1eee388, 0x07ff_ffff);
         soc
@@ -1750,6 +1755,23 @@ pub fn write_boot_info(soc: &mut Soc, at: u32, flash: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn core_1_starts_held_and_timer4_keeps_its_period() {
+        // what JamesOS 1.0 checks before anything else: core 1 held in reset (C1_CON bit 1, not
+        // bit 3), and later TIMER4 as it set it, `T4_CON & 0xff == 9` and T4_PRD 0xFFFFFFFF
+        let mut soc = Soc::new(1 << 20, vec![0; 0x1000]);
+        assert_eq!(soc.read32(0x1eee004) & 0xa, 2, "core 1 held at start");
+        // a pause and a resume of core 1 (bits 2 and 3 as pulses) leave the held bit as written
+        soc.write32(0x1eee004, 2 | 4);
+        assert_eq!(soc.read32(0x1eee004) & 0x12, 0x12, "paused, still held");
+        soc.write32(0x10800, 0);
+        soc.write32(0x10808, 0xffff_ffff);
+        soc.write32(0x10804, 0);
+        soc.write32(0x10800, (2 << 2) | 1 | (1 << 14));
+        assert_eq!(soc.read32(0x10800) & 0xff, 9);
+        assert_eq!(soc.read32(0x10808), 0xffff_ffff, "the period reads back");
+    }
 
     #[test]
     fn core_1_polling_timer4_does_not_move_the_clock() {

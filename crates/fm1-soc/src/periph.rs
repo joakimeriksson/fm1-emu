@@ -209,6 +209,8 @@ pub struct Periph {
     pub skipped: u64,
     // TIMER4
     t4_con: u32,
+    /// TIMER4's period word (0x10808): kept so it reads back; the count runs free whatever it is
+    t4_prd: u32,
     t4_base: u64,
     // TIMER5
     t5_con: u32,
@@ -393,6 +395,7 @@ impl Default for Periph {
             skipped: 0,
             room_cap: u64::MAX,
             t4_con: 0,
+            t4_prd: 0,
             t4_base: 0,
             t5_con: 0,
             t5_prd: 0,
@@ -994,6 +997,7 @@ impl Periph {
     pub fn read(&mut self, addr: u32) -> Option<u32> {
         Some(match addr {
             0x10800 => self.t4_con,
+            0x10808 => self.t4_prd,
             0x10804 => self.read_t4_count(),
             0x10400 | 0x10500 | 0x10600 | 0x10700 => {
                 let t = &self.tmr[((addr - 0x10400) >> 8) as usize];
@@ -1086,7 +1090,7 @@ impl Periph {
                 self.t4_con = v & !0x4000;
             }
             0x10804 => self.t4_base = self.cycles,
-            0x10808 => {}
+            0x10808 => self.t4_prd = v,
             0x10900 => {
                 if v & 0x4000 != 0 {
                     self.t5_pending = false;
