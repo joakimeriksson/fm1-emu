@@ -344,6 +344,8 @@ pub struct Soc {
     /// until the runner starts cpu1, as firmwares hold the bit only while they wait for core 1
     /// to report in.
     pub cpu1_release: bool,
+    /// TRIAL (`FM1_TRIAL_JAMESOS`): the stand-ins in `read32_slow` / `write32_slow`
+    trial_jamesos: bool,
     /// core 1 was released once: a later run on 0x1EEE004 is the stock IPC's resume after a
     /// pause, not a release, and a later 0 -> 1 of 0x10008 bit 3 latches nothing (core 1 runs on).
     cpu1_released_once: bool,
@@ -558,6 +560,7 @@ impl Soc {
             crc: 0,
             rand: 0x9e37_79b9_7f4a_7c15,
             cpu1_release: false,
+            trial_jamesos: false,
             cpu1_released_once: false,
             cpu1_idle: false,
             cpu1_survives: false,
@@ -596,6 +599,21 @@ impl Soc {
         // held before it touches its stack (JamesOS 1.0: `(C1_CON & 0xA) == 2`, else it stops)
         // read 0 here and never started. `take_boot` keeps it for a reset.
         soc.sfr_set(0x1eee004, 2);
+        if std::env::var_os("FM1_TRIAL_JAMESOS").is_some() {
+            // TRIAL, not for merging as it is: what JamesOS 1.0 compares before it starts.
+            // The clock words as m-bootloader 3.0 leaves them (360 MHz; JamesOS's
+            // fm1_mboot_clock_is_360), PLL0 being set above already
+            soc.sfr_set(0x10008, 0x0001_0200); // SYS_DIV
+            soc.sfr_set(0x1000c, 0x0000_01c1); // CLK_CON0
+            soc.sfr_set(0x10014, 0x6);         // CLK_CON2 low byte: the source
+            soc.sfr_set(0x119a8, 0x0940_022b); // PLL1_CON0
+            soc.sfr_set(0x119ac, 0x0750_310c); // PLL1_CON1
+            // the supply registers as an FM-1 on m-bootloader 3.0 has them when the firmware starts
+            for (a, v) in [(0x00, 0x77), (0x01, 0x60), (0x02, 0x18), (0x05, 0x47), (0x06, 0x0f), (0x09, 0x1f), (0x11, 0x05), (0x17, 0x20)] {
+                soc.p33.set_reg(a, v);
+            }
+            soc.trial_jamesos = true;
+        }
         soc.sfr_set(0x1eee380, 0x07ff_ffff);
         soc.sfr_set(0x1eee388, 0x07ff_ffff);
         soc
@@ -1358,6 +1376,19 @@ impl Bus for Soc {
 impl Soc {
     #[inline(never)]
     fn read32_slow(&mut self, addr: u32) -> u32 {
+        if self.trial_jamesos {
+            // TRIAL stand-ins. SFC_BAUD (0x40204) as m-bootloader leaves it. GPCNT (0x11100 CON,
+            // 0x11104 NUM), the gated counter JamesOS measures its clock with: done at once, with
+            // the count an FM-1 gives for LSB = sys / 6 over 32 << 12 crystal cycles, 360 MHz
+            // before JamesOS's own switch to source 7 and 396 MHz after. A real one would count
+            // from the emulated clock.
+            match addr {
+                0x40204 => return 1,
+                0x11100 => { let v = self.sfr_get(addr); return if v & 1 != 0 { v | 0x80 } else { v }; }
+                0x11104 => return if self.sfr_get(0x10014) & 0xff == 7 { 360_448 } else { 327_680 },
+                _ => {}
+            }
+        }
         match self.region(addr) {
             Region::Xip => {
                 let o = (addr - XIP_BASE) as usize;
@@ -1488,6 +1519,7 @@ impl Soc {
 
     #[inline(never)]
     fn write32_slow(&mut self, addr: u32, value: u32) {
+        if self.trial_jamesos && addr == 0x11100 { self.sfr_set(addr, value & !0xc0); return; }
         match self.region(addr) {
             Region::Xip | Region::XipFlash => self.log_unknown(addr, 4, true, value), // flash writes go via the ROM
             Region::Ram => self.ram.write32_end(addr - RAM_BASE, value),
