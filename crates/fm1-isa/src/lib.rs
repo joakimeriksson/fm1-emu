@@ -237,7 +237,7 @@ fn covers(e: &IsaEntry, win: u64) -> bool {
 pub fn decode_win(win: u64, addr: u32) -> Result<Instruction, DecodeError> {
     // the FPU first: its encodings never appear in the objdump corpora, and the float
     // compares are the integer ones plus a flag bit the corpus masks may not pin down
-    for e in fpu::FPU {
+    for e in fpu::FPU.iter().chain(fpu::FLAG_BRANCH) {
         if (win & e.mask) == e.match_ {
             return Ok(Instruction { addr, raw: win, entry: e });
         }
