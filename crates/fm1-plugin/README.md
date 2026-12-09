@@ -144,8 +144,11 @@ Locally, `SIGN_IDENTITY="Developer ID Application: …" tools/build_plugin.sh` t
   channel; M-VAVE's own firmware listens on 2.
 - **Host sync** (on for a new instance, off for a project saved without it): the host's tempo goes
   to the same jack as MIDI clock (24 ticks a quarter), for firmwares that follow an external clock.
-  When the host begins to play, start is sent at the next beat; stop when it stops, or when Host
-  sync is turned off. A host already playing when the plugin is loaded gets ticks only. Not
+  When the host begins to play, start is sent at the next quarter note of the host's position
+  (which is not every meter's beat: in 6/8 it can fall inside one); stop when it stops, or when
+  Host sync is turned off. A host already playing when the plugin is loaded gets ticks only, and
+  so does one that is playing when Host sync is turned on again: start comes with the next time
+  the host begins to play. Not
   followed: the position within a bar (no Song Position), resuming where it paused (no Continue,
   so a firmware starts its pattern over), and a locate or loop that is not a whole number of
   quarters, after which the firmware stays off the beat. A loop with no beat inside it, entered
