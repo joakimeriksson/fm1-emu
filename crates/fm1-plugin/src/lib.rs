@@ -67,6 +67,15 @@ pub struct Fm1Params {
     /// The MIDI controller profile (crates/fm1-map), with what was learned in it.
     #[persist = "controller"]
     pub controller: Mutex<map::Controller>,
+    /// The FM-1 panel's colours in the window: a name of panel::THEMES (the window's Theme menu).
+    /// A state saved before the menu has none, and loading it leaves the theme as it is: grey in
+    /// an instance just made (a project opened), the one showing where a host loads such a state
+    /// into a running instance (an old preset, undo). A name this build does not know draws grey
+    /// (Theme::by_name). Being in the state, it changes with a preset or an undo that carries
+    /// another, and the host is not told when the menu changes it: a host may not count that
+    /// alone as a change to save.
+    #[persist = "theme"]
+    pub theme: Mutex<String>,
     /// What the machine's thread tells the window about the controller (not saved).
     pub map: Mutex<map::MapView>,
     /// Why the firmware loaded does not run, as the machine's thread tells the window (not saved):
@@ -176,6 +185,7 @@ impl Default for Fm1Params {
             flash: Mutex::new(Vec::new()),
             rec: Mutex::new(RecView::default()),
             controller: Mutex::new(map::Controller::default()),
+            theme: Mutex::new(panel::THEMES[0].0.to_string()),
             map: Mutex::new(map::MapView::default()),
             halt: Mutex::new(None),
             master: FloatParam::new("Master", 900.0 / 1023.0, FloatRange::Linear { min: 0.0, max: 1.0 })

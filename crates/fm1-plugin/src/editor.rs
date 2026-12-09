@@ -25,6 +25,8 @@ struct Ui {
     buf: Vec<u32>,
     rgba: Vec<u8>,
     tex: Option<egui::TextureHandle>,
+    /// the theme `base` was drawn in (Fm1Params::theme, as last seen)
+    theme: String,
     down: [bool; 64],
     enc_clicks: [i32; 8],
     turning: [u32; 9],
@@ -59,6 +61,7 @@ impl Default for Ui {
             buf: Vec::new(),
             rgba: Vec::new(),
             tex: None,
+            theme: String::new(),
             down: [false; 64],
             enc_clicks: [0; 8],
             turning: [0; 9],
@@ -93,9 +96,11 @@ pub fn create(params: Arc<Fm1Params>, link: Arc<Link>) -> Option<Box<dyn Editor>
             let v = link.shared.view.lock().unwrap();
             (v.lcd.clone(), v.leds, v.pads, v.board, v.booted, v.halted, v.speed, v.late)
         };
-        if board != ui.board || ui.base.is_empty() {
+        let theme = params.theme.lock().unwrap().clone();
+        if board != ui.board || ui.base.is_empty() || theme != ui.theme {
             ui.board = board;
-            ui.base = if board == Board::Smk37 { panel_smk::base() } else { panel::base(panel::Theme::by_name("default")) };
+            ui.theme = theme;
+            ui.base = if board == Board::Smk37 { panel_smk::base() } else { panel::base(panel::Theme::by_name(&ui.theme)) };
             ui.buf = vec![0; ui.base.len()];
         }
         let smk = board == Board::Smk37;
@@ -141,6 +146,19 @@ pub fn create(params: Arc<Fm1Params>, link: Arc<Link>) -> Option<Box<dyn Editor>
                 enum_menu(bar, setter, "clock", &params.clock, &Clock::ALL, 90.0, Clock::name);
                 bar.label("Lead").on_hover_text("How far ahead of the host the firmware runs, beyond one host block: a note you play waits this long, plus the host's own buffers, before it sounds. 23 ms is room for any firmware; try less, and go back up if \"frames late\" appear in the status bar. An AU host learns the new latency when the plugin is loaded again");
                 enum_menu(bar, setter, "lead", &params.lead, &Lead::ALL, 70.0, Lead::name);
+                // the FM-1 panel's colours, as the page's Theme menu and fm1-live's --theme (the
+                // SMK-37's panel has one look). Kept with the project, like the controller.
+                if !smk {
+                    bar.label("Theme").on_hover_text("The FM-1 panel's colours. Saved with the project.");
+                    let shown = panel::THEMES.iter().find(|t| t.0 == ui.theme).unwrap_or(&panel::THEMES[0]);
+                    egui::ComboBox::from_id_salt("theme").width(170.0).selected_text(shown.1).show_ui(bar, |menu| {
+                        for t in panel::THEMES {
+                            if menu.selectable_label(t.0 == shown.0, t.1).clicked() {
+                                *params.theme.lock().unwrap() = t.0.to_string();
+                            }
+                        }
+                    });
+                }
                 bar.separator();
                 // the recorder: a WAV of the output, as the machine's thread reports it
                 let (file, said) = {
@@ -405,7 +423,7 @@ pub fn create(params: Arc<Fm1Params>, link: Arc<Link>) -> Option<Box<dyn Editor>
                     leds: &leds,
                     turning: &std::array::from_fn(|i| ui.turning[i]),
                 };
-                panel::draw(&mut ui.buf, &ui.base, &st, panel::Theme::by_name("default"));
+                panel::draw(&mut ui.buf, &ui.base, &st, panel::Theme::by_name(&ui.theme));
                 if ui.labels {
                     if let Some(p) = &ui.map_profile {
                         crate::labels::draw(&mut ui.buf, p, learning);
