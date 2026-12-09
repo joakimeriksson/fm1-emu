@@ -3383,10 +3383,10 @@ impl Cpu {
                 }
             }
             24 => {
-                // `ifeq/ifne goto #off` (40/41 e8): off = 2*sext16(bits(16,31)); eq is psr's Z
+                // `ifeq/ifne goto #off` (40 e8 / c0 e8): off = 2*sext16(bits(16,31)); eq is psr's Z
                 let raw = insn.raw;
                 let off = 2 * ((raw >> 16) as u16 as i16 as i64);
-                let want = raw & 1 == 0;
+                let want = raw & 0x80 == 0;
                 if (self.flags & F_Z != 0) == want {
                     jumped = Some((next_pc as i64 + off) as u32);
                 }
@@ -6351,6 +6351,25 @@ mod tests {
         let mut c = c;
         c.step(&mut m).unwrap();
         assert_eq!(c.pc, 0, "ifeq goto back: Z set");
+        // forward, with an even offset, as pi32v2-llvm emits it after a testset (JamesOS 1.0):
+        // `b1 00; 40 e8 02 00` skips 4 bytes when the old byte's bit 2 was set (Z), else falls through
+        let (c, mut m) = run1(&[0xb1, 0x00, 0x40, 0xe8, 0x02, 0x00], &[(0x1100, 0x0000_0004)]);
+        let mut c = c;
+        c.step(&mut m).unwrap();
+        assert_eq!(c.pc, 10, "ifeq goto 4: Z set");
+        let (c, mut m) = run1(&[0xb1, 0x00, 0x40, 0xe8, 0x02, 0x00], &[(0x1100, 0x0000_0000)]);
+        let mut c = c;
+        c.step(&mut m).unwrap();
+        assert_eq!(c.pc, 6, "ifeq goto 4: Z clear");
+        // `c0 e8` ifne goto: taken when Z is clear
+        let (c, mut m) = run1(&[0xb1, 0x00, 0xc0, 0xe8, 0x02, 0x00], &[(0x1100, 0x0000_0000)]);
+        let mut c = c;
+        c.step(&mut m).unwrap();
+        assert_eq!(c.pc, 10, "ifne goto 4: Z clear");
+        let (c, mut m) = run1(&[0xb1, 0x00, 0xc0, 0xe8, 0x02, 0x00], &[(0x1100, 0x0000_0004)]);
+        let mut c = c;
+        c.step(&mut m).unwrap();
+        assert_eq!(c.pc, 6, "ifne goto 4: Z set");
         // `01 14` cc = 1 sets the carry alone
         let (c, _) = run1(&[0x01, 0x14], &[]);
         assert_eq!(c.flags, F_C);

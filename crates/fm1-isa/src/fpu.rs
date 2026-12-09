@@ -108,6 +108,17 @@ pub static FPU: &[IsaEntry] = &[
 /// corpus samples do not cover every bit pattern. `5x ec` is the 64-bit register-pair access in
 /// all its modes (fm1-core `decode_pair_mem`); the mined classes have few `58..5f` samples, and
 /// Melodee 1.0.1 / ChoralRoot 0.15 use `d[r3+r4] = r1_r0` and `d[r1++=8] = r9_r8` beyond them.
+/// The flag branches in full (pi32v2-isa `bc.eq` / `bc.ne`: first word `e840` / `e8c0`, then a
+/// signed 16-bit offset in halfwords from the instruction's end). JieLi's compiler never emits
+/// them, so the corpora hold the SDK spin lock's few (`40 e8 fd ff`) and the mined masks take
+/// only the offsets seen there: a forward `ifeq goto` with an even offset, or any forward `ifne
+/// goto`, did not decode. pi32v2-llvm emits them (JamesOS 1.0: `testset b[r13]; ifeq goto 4`).
+/// Decoded before the mined classes, under the names the core already runs.
+pub static FLAG_BRANCH: &[IsaEntry] = &[
+    IsaEntry { name: "ifeq_goto_i", syntax: "ifeq goto #i", len: 4, count: 0, mask: 0xffff, match_: 0xe840, group: "branch", alt: &[], samples: &[], slots: &[] },
+    IsaEntry { name: "ifne_goto_i", syntax: "ifne goto #i", len: 4, count: 0, mask: 0xffff, match_: 0xe8c0, group: "branch", alt: &[], samples: &[], slots: &[] },
+];
+
 pub static FALLBACK: &[IsaEntry] = &[
     e!("pair_mem_any", "d[R] (pair) = R", 0x0000_fff0, 0x0000_ec50),
 ];
