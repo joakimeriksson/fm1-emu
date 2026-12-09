@@ -160,9 +160,45 @@ mod tests {
     fn twenty_four_a_quarter_through_a_tempo_change() {
         for with_pos in [true, false] {
             let (mut c, mut beats) = (Clock::default(), 0.0);
-            // 32 s: 3000 blocks exactly. 120 BPM is 48 ticks a second, 90 BPM 36
-            assert!(ticks(&mut c, 120.0, &mut beats, 32, with_pos).abs_diff(32 * 48) <= 1);
-            assert!(ticks(&mut c, 90.0, &mut beats, 32, with_pos).abs_diff(32 * 36) <= 1);
+            // 32 s: 3000 blocks exactly. 120 BPM is 48 ticks a second, 90 BPM 36: every one of
+            // them, none twice
+            assert_eq!(ticks(&mut c, 120.0, &mut beats, 32, with_pos), 32 * 48, "with a position: {with_pos}");
+            assert_eq!(ticks(&mut c, 90.0, &mut beats, 32, with_pos), 32 * 36, "with a position: {with_pos}");
+        }
+    }
+
+    /// Through changes of tempo each tick is at its sample: none lost or sent twice where the
+    /// tempo changes, in blocks of any size, the change falling on a block's start (a host
+    /// gives one tempo a block).
+    #[test]
+    fn ticks_keep_their_samples_through_tempo_changes() {
+        for with_pos in [true, false] {
+            let rate = 48000.0;
+            let (mut c, mut start, mut beats, mut at, mut due) = (Clock::default(), 0usize, 0.0f64, Vec::new(), Vec::new());
+            let mut sizes = [1usize, 7, 512, 64, 4096, 333].into_iter().cycle();
+            // (the sample each tick is due at: where the position passes a 24th of a quarter)
+            let mut next_tick = 0.0f64;
+            for tempo in [120.0, 90.0, 174.0, 33.5, 240.0, 120.0] {
+                for _ in 0..400 {
+                    let n = sizes.next().unwrap();
+                    let out = c.block(true, true, Some(tempo), with_pos.then_some(beats), rate, n);
+                    at.extend(out.as_slice().iter().filter(|m| m.1 == TICK).map(|m| start + m.0 as usize));
+                    let per_sample = tempo * PPQ / (60.0 * rate);
+                    let end = beats * PPQ + n as f64 * per_sample;
+                    while next_tick < end - 1e-9 {
+                        due.push(start as f64 + (next_tick - beats * PPQ) / per_sample);
+                        next_tick += 1.0;
+                    }
+                    start += n;
+                    beats += n as f64 * tempo / (60.0 * rate);
+                }
+            }
+            assert!(due.len() > 2000);
+            // (the last one due may be the next block's to send: a tick in a block's last sample waits)
+            assert!(at.len() == due.len() || at.len() + 1 == due.len(), "{} ticks sent, {} due (with a position: {with_pos})", at.len(), due.len());
+            for (k, (at, due)) in at.iter().zip(&due).enumerate() {
+                assert!((*at as f64 - due).abs() <= 1.5, "tick {k} at {at}, due {due:.2} (with a position: {with_pos})");
+            }
         }
     }
 
