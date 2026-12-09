@@ -14,6 +14,7 @@ use nih_plug_egui::EguiState;
 use serde::{Deserialize, Serialize};
 use std::sync::{mpsc, Arc, Mutex};
 
+mod clock;
 mod editor;
 pub mod engine;
 pub mod savefile;
@@ -86,6 +87,9 @@ pub struct Fm1Params {
     /// note hears. Changing it changes the latency the plugin reports.
     #[id = "lead"]
     pub lead: EnumParam<Lead>,
+    /// Whether the host's tempo and transport go to the machine as MIDI clock, start and stop.
+    #[id = "hostsync"]
+    pub host_sync: BoolParam,
 }
 
 /// The emulated clock. The emulator runs one instruction a cycle at the chip's nominal 240 MHz,
@@ -186,6 +190,7 @@ impl Default for Fm1Params {
                 .with_value_to_string(Arc::new(|v| if v == 0 { "as sent".into() } else { v.to_string() })),
             clock: EnumParam::new("CPU clock", Clock::Mhz240).non_automatable(),
             lead: EnumParam::new("Lead", Lead::Safe).non_automatable(),
+            host_sync: BoolParam::new("Host sync", true).non_automatable(),
         }
     }
 }
@@ -224,6 +229,8 @@ pub struct Fm1 {
     frac: f64,
     cur: [f32; 2],
     next: [f32; 2],
+    /// MIDI clock from the host's transport
+    clock: clock::Clock,
 }
 
 impl Default for Fm1 {
@@ -242,6 +249,7 @@ impl Default for Fm1 {
             frac: 0.0,
             cur: [0.0; 2],
             next: [0.0; 2],
+            clock: clock::Clock::default(),
         }
     }
 }
@@ -335,8 +343,11 @@ impl Plugin for Fm1 {
     /// one that was chosen and is none, so it plays its MIDI as it did, whatever profile this
     /// instance had and whenever the host loads the state (before or after `initialize`, which
     /// nih-plug runs again after a state is loaded).
+    ///
+    /// Likewise one saved without "hostsync" gets it off, so its firmware keeps its own tempo.
     fn filter_state(state: &mut PluginState) {
         state.fields.entry("controller".into()).or_insert_with(|| map::Controller::before_profiles().to_json());
+        state.params.entry("hostsync".into()).or_insert(nih_plug::wrapper::state::ParamValue::Bool(false));
     }
 
     fn initialize(&mut self, _layout: &AudioIOLayout, cfg: &BufferConfig, ctx: &mut impl InitContext<Self>) -> bool {
@@ -365,6 +376,10 @@ impl Plugin for Fm1 {
         true
     }
 
+    fn reset(&mut self) {
+        self.clock.reset();
+    }
+
     fn process(&mut self, buffer: &mut Buffer, _aux: &mut AuxiliaryBuffers, ctx: &mut impl ProcessContext<Self>) -> ProcessStatus {
         // a new lead: the machine's thread reads the parameter itself; the host hears of the
         // latency here (through nih-plug a restart request, which the AU wrapper does not act on:
@@ -376,8 +391,21 @@ impl Plugin for Fm1 {
             ctx.set_latency_samples((self.lead as f64 / self.ratio).round() as u32);
         }
         let start = self.taken;
+        let t = ctx.transport();
+        let on = self.params.host_sync.value();
+        let clock = self.clock.block(on, t.playing, t.tempo, t.pos_beats(), t.sample_rate as f64, buffer.samples());
+        let mut clock = clock.as_slice().iter().copied().peekable();
+        // a message `at` samples into the block, to the machine
+        let (ratio, lead) = (self.ratio, self.lead as u64);
+        let frame_of = |at: u32| start + (at as f64 * ratio) as u64 + lead;
         while let Some(ev) = ctx.next_event() {
             let at = ev.timing();
+            // (the machine takes its messages in order: the clock's up to here go first)
+            while let Some((t, b)) = clock.next_if(|c| c.0 <= at) {
+                if let Some(m) = self.midi.as_mut() {
+                    let _ = m.push(Midi { frame: frame_of(t), bytes: [b, 0, 0], len: 1 });
+                }
+            }
             let Some(MidiResult::Basic(b)) = ev.as_midi() else { continue };
             let len = midi_len(b[0]);
             if len == 0 {
@@ -385,9 +413,14 @@ impl Plugin for Fm1 {
             }
             // (the machine's thread moves the channel when the message is due, with or without
             // a profile, so a profile switched on or off meanwhile routes it the new way)
-            let frame = start + (at as f64 * self.ratio) as u64 + self.lead as u64;
+            let frame = frame_of(at);
             if let Some(m) = self.midi.as_mut() {
                 let _ = m.push(Midi { frame, bytes: b, len });
+            }
+        }
+        for (t, b) in clock {
+            if let Some(m) = self.midi.as_mut() {
+                let _ = m.push(Midi { frame: frame_of(t), bytes: [b, 0, 0], len: 1 });
             }
         }
         let Some(rx) = self.audio.as_mut() else { return ProcessStatus::Normal };
@@ -466,6 +499,18 @@ mod tests {
         assert!(Clock::ALL.windows(2).all(|w| w[0].mhz() < w[1].mhz()));
         let ids = Clock::ids().unwrap();
         assert!(Clock::ALL.iter().all(|c| ids[c.to_index()] == c.mhz().to_string()));
+    }
+
+    #[test]
+    fn a_state_saved_without_host_sync_loads_with_it_off() {
+        let load = |params: &str| {
+            let json = format!(r#"{{"version":"0.0.0","params":{{{params}}},"fields":{{}}}}"#);
+            let mut state: PluginState = serde_json::from_str(&json).unwrap();
+            Fm1::filter_state(&mut state);
+            serde_json::to_value(&state).unwrap()["params"]["hostsync"]["bool"].as_bool()
+        };
+        assert_eq!(load(""), Some(false));
+        assert_eq!(load(r#""hostsync":{"bool":true}"#), Some(true), "a saved choice is kept");
     }
 
     #[test]
