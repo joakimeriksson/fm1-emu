@@ -7150,7 +7150,36 @@ fn has(h: &str, n: &str) -> bool {
 fn trace_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("FM1_TRACE").is_ok()) || RX_TRACE_TRIGGERED.load(std::sync::atomic::Ordering::Relaxed)
+        || pc_trace_check()
 }
+
+/// Temporary, general-purpose: FM1_TRACE_AT_PC=<hex> arms a full per-instruction trace
+/// retroactively the moment execution reaches that address, skipping however many boring (and,
+/// cycle-accurately, far too numerous to ever print through in real time once simulated seconds
+/// start piling up) instructions come before it. Checked from `fetch_at`, which both the fast and
+/// slow paths call for every instruction regardless of batching -- unlike `finish()`, which the
+/// fast path's simple micro-ops can bypass.
+fn pc_trace_check() -> bool {
+    static TARGET: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    static HIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let target = *TARGET.get_or_init(|| {
+        std::env::var("FM1_TRACE_AT_PC").ok().and_then(|s| {
+            u32::from_str_radix(s.trim_start_matches("0x"), 16).ok()
+        })
+    });
+    if HIT.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
+    if let Some(t) = target {
+        if LAST_FETCH_PC.load(std::sync::atomic::Ordering::Relaxed) == t {
+            HIT.store(true, std::sync::atomic::Ordering::Relaxed);
+            return true;
+        }
+    }
+    false
+}
+
+static LAST_FETCH_PC: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
 
 static RX_TRACE_TRIGGERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
