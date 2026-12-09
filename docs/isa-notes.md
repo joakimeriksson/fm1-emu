@@ -561,7 +561,11 @@ Where they disagree with notes above, these win.
   pair loads and stores (words the current vendor objdump does not decode).
 - **Undecoded words**: `iff (rA_rB op rC_rD) goto` (the vendor objdump shows it only with `-mcpu=r4`) raises
   the illegal-instruction exception (EMU_MSG bit 1); words such as `45 00`..`48 00`, which the `R = #i` class
-  takes, do nothing. (The emulator's decoder still takes both, the first as a float compare-branch
-  and the second as `R = #i`: narrowing it is #201.)
+  takes, do nothing. The emulator follows both: the first raises the exception (`Bus::illegal`: EMU_MSG bit 1
+  and the CPU exception, where the firmware has it enabled; when the chip takes it is not modelled), the
+  second runs as a nop. Measured were one word of each `iff` family and `45 00`..`48 00`; the other words
+  the two narrowings take (the rest of those families with second-word bits 11..10 = 11, and 517 more of
+  `R = #i`'s mask) are taken to do the same. The narrowing of `R = #i` is in `fm1-isa`'s `covers()` alone:
+  `isa/fm1.yaml` and the tools that read it still show those words as the constant.
 - **Boot**: there is a mask ROM (7056 bytes at 0x01E00000); the app is entered with r0 = 0x01C7FE08 (the boot
   object), r1 = the entry, icfg = 0x02050500, at 360 MHz, by both M-VAVE's loader and m-bootloader.

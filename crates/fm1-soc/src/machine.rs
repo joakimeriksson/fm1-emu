@@ -20,7 +20,7 @@
 
 use crate::flaky::FlakyCore1;
 use crate::fwsc::{self, UsrLayout};
-use crate::{p33, stock_boot, stock_from_package, FlashPart, Soc, Stock, Wait, XipCache, FLASH_SIZE, RAM_BASE, VEC_BASE};
+use crate::{p33, stock_boot, stock_from_package, FlashPart, Region, Soc, Stock, Wait, XipCache, FLASH_SIZE, RAM_BASE, VEC_BASE};
 use fm1_core::{Bus, Cpu, PlainState};
 
 /// cpu0 runs in slices of this many instructions once cpu1 is running, cpu1 after each.
@@ -143,6 +143,10 @@ impl Bus for Core1Bus<'_> {
         self.soc.cpu1_idle = true;
         self.budget = self.budget.min(1);
     }
+    fn illegal(&mut self, core: u32) -> bool {
+        self.budget = self.budget.min(1); // (the exception is cpu0's to take: back to it)
+        self.soc.illegal(core)
+    }
     fn next_tick_due(&self) -> bool {
         self.budget <= 1
     }
@@ -204,6 +208,9 @@ impl Bus for Core1Loads<'_> {
     fn idle(&mut self, core: u32) {
         self.0.idle(core)
     }
+    fn illegal(&mut self, core: u32) -> bool {
+        self.0.illegal(core)
+    }
     fn irq_window(&mut self) {
         self.0.irq_window()
     }
@@ -241,6 +248,23 @@ impl Bus for Core1Loads<'_> {
 /// they skip (an instruction compiled code would have run is worth 1/16 of a step, an
 /// interpreted one 1/4) and slowly with time (1/2048 a cycle), so loops that show up later
 /// are still found.
+///
+/// With core 1 running, cpu0 runs in slices of `SLICE` instructions, and a skip that stays inside
+/// one holds a round or two after the probe's own: it never pays (Adrift's and Orrery's main
+/// loops: found by 964 of 1002 probes, 0.1% of the cycles skipped). A skip may go past the slice
+/// when core 1 does nothing meanwhile, which `core1_quiet` establishes before a whole slice:
+/// asleep (it wakes with an interrupt of its own bank, and a skip ends before the next timed
+/// event), held or stopped, or polling in a round that returns to the state it began in, reads
+/// only RAM and the flash window, and leaves every word it stores as it was. Its runs in the
+/// slices skipped would each be that round again so long as it is still asleep, held or polling
+/// as it was and the words its round reads or stores hold what they held. cpu0 runs between the
+/// look and the probe (an interrupt handler may, and return to the loop), so the probe that
+/// skips checks both again, that cpu0 has not been held meanwhile, and that cpu0's own rounds
+/// store to none of those words (a word a round changes
+/// and puts back is another word at a slice's end, in the middle of a round). cpu0 then runs on
+/// to the end of the slice the skip ended in, so the slices are where they would be, and core 1
+/// runs for that last slice (`run_dual`). Not with a core 1 that misreads (`Soc::flaky_core1`):
+/// its skipped rounds would have drawn from the generator.
 pub struct LoopSkip {
     /// FM1_NO_LOOPSKIP: off (for A/B runs; the result is the same)
     pub enabled: bool,
@@ -254,6 +278,28 @@ pub struct LoopSkip {
     pub skipped: u64,
     pub probes: u64,
     pub hits: u64,
+    /// the last round found was cut short by the slice's end, not by an event: worth a look at
+    /// core 1 (`run_dual`)
+    cut: bool,
+    /// Instructions past the slice that a skip may take (`run_dual`, before a slice of cpu0 that
+    /// begins with core 1 quiet; 0: none); core 1 as it was found (held, stopped by a fault,
+    /// asleep); the RAM words its round read or stored, with what they held; and the
+    /// instructions of that round (0: it does not run).
+    pub(crate) beyond: u32,
+    c1_was: (bool, bool, bool),
+    c1_words: Vec<(u32, u32)>,
+    /// the words its round read through the flash window (addresses), with what they read
+    c1_flash: Vec<(u32, u32)>,
+    c1_round: u32,
+    /// no look at core 1 before this cycle (after one that no skip past the slice followed),
+    /// and the wait, doubled each time
+    c1_next: u64,
+    c1_backoff: u64,
+    /// A skip went past its slice: the cycle the last slice it reached began at, the slices
+    /// before that one, whose runs of core 1 were not made, and what cpu0 left of that last slice
+    /// (0 unless its run ended early there: a lock core 1 holds, a release). `run_dual` takes
+    /// it, or drops it where the chip reset in that slice.
+    pub(crate) passed: Option<(u64, u32, u32)>,
     // (buffers kept between probes)
     log: Vec<(u32, u32)>,
     seen: Vec<Visit>,
@@ -282,6 +328,15 @@ impl LoopSkip {
             skipped: 0,
             probes: 0,
             hits: 0,
+            cut: false,
+            beyond: 0,
+            c1_was: (false, false, false),
+            c1_words: Vec::new(),
+            c1_flash: Vec::new(),
+            c1_round: 0,
+            c1_next: 0,
+            c1_backoff: 0,
+            passed: None,
             log: Vec::new(),
             seen: Vec::new(),
             scratch: Vec::new(),
@@ -429,12 +484,213 @@ impl Bus for ProbeBus<'_> {
     fn service(&mut self) {
         self.bad = true; // (an rti: not a polling round)
     }
+    fn illegal(&mut self, _core: u32) -> bool {
+        self.bad = true; // (the exception: not a polling round)
+        true
+    }
+}
+
+/// The longest round of core 1's that counts as polling here: well inside what a run of it
+/// spends looking for its way back (`run_cpu1_in`'s 512).
+const QUIET_MAX: u32 = 256;
+
+/// Core 1 as `core1_quiet` sees the SoC: loads from RAM (noted, with what they read) and from
+/// the code in flash, stores to RAM (logged, with what was there); anything else is not polling.
+struct QuietBus<'a, 'b> {
+    bus: Core1Bus<'a>,
+    bad: bool,
+    /// RAM words (offsets) stored to, with what they held before
+    log: &'b mut Vec<(u32, u32)>,
+    /// RAM words read or stored to, with what they held when the round first touched them
+    words: &'b mut Vec<(u32, u32)>,
+    /// words read through the flash window (addresses), with what they read: flash is written
+    /// over SPI and the window follows it (and SFCENC), so they are not for ever what they were
+    flash: &'b mut Vec<(u32, u32)>,
+}
+
+impl QuietBus<'_, '_> {
+    fn load(&mut self, a: u32, width: u32) -> bool {
+        if self.bad {
+            return false;
+        }
+        let o = a.wrapping_sub(RAM_BASE);
+        if (o as usize) < self.bus.soc.ram.len() {
+            let mut w = o & !3;
+            while w < o + width && (w as usize) < self.bus.soc.ram.len() {
+                self.note(w);
+                w += 4;
+            }
+            return true;
+        }
+        if matches!(self.bus.soc.region(a), Region::Xip | Region::XipFlash) {
+            let mut w = a & !3;
+            while w < a + width {
+                if !self.flash.iter().any(|e| e.0 == w) {
+                    let v = self.bus.soc.read32(w);
+                    self.flash.push((w, v));
+                }
+                w += 4;
+            }
+            return true;
+        }
+        self.bad = true;
+        false
+    }
+
+    /// (a word the round stores without a look at it is one too: with another value in it,
+    /// the round would change it)
+    fn note(&mut self, w: u32) {
+        if !self.words.iter().any(|e| e.0 == w) {
+            self.words.push((w, self.bus.soc.ram.read32(w)));
+        }
+    }
+
+    fn store(&mut self, a: u32, width: u32) -> bool {
+        if self.bad {
+            return false;
+        }
+        let o = a.wrapping_sub(RAM_BASE);
+        if (o as usize) >= self.bus.soc.ram.len() || o as usize + width as usize > self.bus.soc.ram.len() || self.bus.soc.ram.is_code(o) {
+            self.bad = true;
+            return false;
+        }
+        let w = o & !3;
+        self.note(w);
+        self.log.push((w, self.bus.soc.ram.read32(w)));
+        if (o & 3) + width > 4 {
+            self.note(w + 4);
+            self.log.push((w + 4, self.bus.soc.ram.read32(w + 4)));
+        }
+        true
+    }
+}
+
+impl Bus for QuietBus<'_, '_> {
+    fn read8(&mut self, a: u32) -> u8 {
+        if self.load(a, 1) { self.bus.read8(a) } else { 0 }
+    }
+    fn read16(&mut self, a: u32) -> u16 {
+        if self.load(a, 2) { self.bus.read16(a) } else { 0 }
+    }
+    fn read32(&mut self, a: u32) -> u32 {
+        if self.load(a, 4) { self.bus.read32(a) } else { 0 }
+    }
+    fn fetch32(&mut self, a: u32) -> u32 {
+        if self.load(a, 4) { self.bus.fetch32(a) } else { 0 }
+    }
+    fn write8(&mut self, a: u32, v: u8) {
+        if self.store(a, 1) {
+            self.bus.write8(a, v)
+        }
+    }
+    fn write16(&mut self, a: u32, v: u16) {
+        if self.store(a, 2) {
+            self.bus.write16(a, v)
+        }
+    }
+    fn write32(&mut self, a: u32, v: u32) {
+        if self.store(a, 4) {
+            self.bus.write32(a, v)
+        }
+    }
+    fn irq_pending(&self) -> bool {
+        self.bus.soc.periph.any_pending()
+    }
+    fn hw_lock(&mut self, _core: u32, _set: bool) -> bool {
+        self.bad = true;
+        true
+    }
+    fn spin(&mut self, _core: u32, _addr: u32) {
+        self.bad = true;
+    }
+    fn idle(&mut self, _core: u32) {
+        self.bad = true;
+    }
+    fn irq_window(&mut self) {
+        self.bad = true;
+    }
+    fn service(&mut self) {
+        self.bad = true;
+    }
+    fn illegal(&mut self, _core: u32) -> bool {
+        self.bad = true;
+        true
+    }
+}
+
+/// Would core 1's runs do nothing, slice after slice, while cpu0 goes round a polling loop
+/// (`LoopSkip`)? Then a skip that begins in cpu0's next slice may take `beyond` instructions past
+/// it. Held, stopped by a fault or asleep, it does not run. Awake, its next run is tried here and
+/// undone: stepped from where it stands until it is back there with the registers it had, which
+/// is where a run of it with a whole slice's cycles ends (`run_cpu1_in`: "polling with nothing to
+/// do"); quiet if that comes within `QUIET_MAX` instructions with the whole core as it was,
+/// nothing read but RAM and the flash window, and every word stored to holding what it held. A
+/// run of it from this state does the same while it is held, stopped or asleep as it is now and
+/// the words its round read or stored hold the same: both noted here for the probe that skips,
+/// which checks them again (cpu0 runs in between). A core 1 that misreads its loads
+/// (`Soc::flaky_core1`) is never quiet awake: a round of it draws from the generator, which
+/// the rounds skipped would not.
+fn core1_quiet(c1: &mut Cpu, soc: &mut Soc, beyond: u32) {
+    let mut ls = std::mem::replace(&mut soc.loop_skip, LoopSkip::new(true));
+    ls.c1_words.clear();
+    ls.c1_flash.clear();
+    ls.c1_round = 0;
+    ls.c1_was = core1_stands(soc);
+    let quiet = if ls.c1_was != (false, false, false) {
+        true
+    } else if soc.periph.any_pending() || c1.cost_model || soc.flaky_core1.is_some() {
+        false
+    } else if let Some(start) = c1.plain_state() {
+        let (pc0, regs0, sp0, insns0, syntax0) = (c1.pc, c1.regs, c1.sp, c1.insn_count, c1.cur_syntax);
+        ls.scratch.clear();
+        let mut round = 0;
+        for i in 1..=QUIET_MAX {
+            let core = Core1Bus { soc: &mut *soc, budget: u64::MAX, until: None, spent: 0 };
+            let mut bus = QuietBus { bus: core, bad: false, log: &mut ls.scratch, words: &mut ls.c1_words, flash: &mut ls.c1_flash };
+            let ok = c1.step(&mut bus).is_ok() && !bus.bad;
+            if !ok || soc.periph.any_pending() || soc.reset_due() {
+                break;
+            }
+            if c1.pc == pc0 && c1.sp == sp0 && c1.regs == regs0 {
+                // (where its run ends: the round is one only if all of the core is back, and
+                // every word it touched holds what it held: `words` has each as first met)
+                if c1.plain_state() == Some(start) && ls.c1_words.iter().all(|&(w, v)| soc.ram.read32(w) == v) {
+                    round = i;
+                }
+                break;
+            }
+        }
+        // undone, found or not: core 1 has not run
+        for &(w, old) in ls.scratch.iter().rev() {
+            soc.ram.restore32(w, old);
+        }
+        c1.set_plain_state(&start);
+        c1.insn_count = insns0;
+        c1.cur_syntax = syntax0;
+        ls.c1_round = round;
+        round > 0
+    } else {
+        false
+    };
+    if quiet {
+        ls.beyond = beyond;
+    } else {
+        ls.c1_words.clear();
+        ls.c1_flash.clear();
+    }
+    soc.loop_skip = ls;
+}
+
+/// Core 1 as a look finds it and a skip must find it still: held, stopped by a fault, asleep.
+fn core1_stands(soc: &Soc) -> (bool, bool, bool) {
+    (soc.core_paused(1), soc.cpu1_fault.is_some(), soc.cpu1_idle)
 }
 
 /// Look for a polling loop at cpu0's pc (see `LoopSkip`), with the tick of the instruction there
 /// paid. Returns the instructions run, skipped rounds included (at most `budget`; the next
 /// one's tick unpaid), or 0: no loop, and nothing changed.
-fn probe_loop(cpu: &mut Cpu, soc: &mut Soc, budget: u32) -> u32 {
+fn probe_loop(cpu: &mut Cpu, soc: &mut Soc, slice: u32, beyond: u32) -> u32 {
+    let budget = slice.saturating_add(beyond);
     let Some(start) = cpu.plain_state() else { return 0 };
     let pc0 = start.pc();
     let (cycles0, due0, adc0, insns0) = (soc.periph.cycles, soc.periph.next_due, soc.periph.adc_state(), cpu.insn_count);
@@ -494,6 +750,18 @@ fn probe_loop(cpu: &mut Cpu, soc: &mut Soc, budget: u32) -> u32 {
         }
         i += 1;
     };
+    // Past the slice only with core 1 still quiet (cpu0 has run since the look: a handler may
+    // have resumed or held it, or stored to a word of its round): held, stopped or asleep as it
+    // was, the words its round read or stored holding what they held (those read through the
+    // flash window too), and the rounds found here storing to none of them. And not with cpu0
+    // held since the look (C0_CON, which `run_dual` acts on at a slice's start: from the next
+    // slice on cpu0 stands still, it does not go round). (A probe that ran past the slice itself
+    // and finds it not so found nothing: undone, as any other.)
+    let quiet = beyond > 0 && found.is_ok() && core1_stands(soc) == ls.c1_was && !soc.core_paused(0)
+        && ls.c1_flash.iter().all(|&(a, v)| soc.read32(a) == v)
+        && ls.c1_words.iter().all(|&(w, v)| soc.ram.read32(w) == v && !ls.log.iter().any(|e| e.0 == w));
+    let found = if !quiet && i > slice { Err(false) } else { found };
+    let budget = if quiet { budget } else { slice };
     let ran = match found {
         Ok(l) => {
             // whole rounds whose ticks all fall before the next due one (cycles + k * l stays
@@ -507,6 +775,8 @@ fn probe_loop(cpu: &mut Cpu, soc: &mut Soc, budget: u32) -> u32 {
             let by_event = due.saturating_sub(c + 1) / l;
             let by_budget = (budget - i) as u64 / l;
             let k = by_event.min(by_budget);
+            // (cut short by the slice: `run_dual` looks at core 1 before the next one)
+            ls.cut = (slice.saturating_sub(i) as u64 / l) < by_event;
             soc.periph.cycles += k * l;
             cpu.insn_count += k * l;
             let worth = if cpu.jit_on { 16 } else { 4 };
@@ -541,6 +811,7 @@ fn probe_loop(cpu: &mut Cpu, soc: &mut Soc, budget: u32) -> u32 {
             cpu.insn_count = insns0;
             cpu.cur_syntax = syntax0;
             ls.credit -= i as i64;
+            ls.cut = false;
             if event {
                 ls.next_try = due0; // look again after it
             } else {
@@ -599,6 +870,8 @@ pub fn cpu0_step(cpu: &mut Cpu, soc: &mut Soc) -> Result<(), String> {
 /// there; after a reset `soc.resets` has counted up, and cpu0 is back at its start), or when
 /// it found a lock core 1 holds (`Soc::waits`, with core 1 running: `run_dual` hands over).
 pub fn run_blocks(cpu: &mut Cpu, soc: &mut Soc, n: u32, pending_tick: &mut bool) -> Result<u32, String> {
+    // (more than asked, to the end of a later slice, where a loop skip went past this one: `LoopSkip`)
+    let mut n = n;
     soc.take_boot(cpu);
     if soc.reset_due() {
         // (one that came due while cpu0 was held, or in cpu1's run: `run_dual`; n may be 0)
@@ -625,13 +898,27 @@ pub fn run_blocks(cpu: &mut Cpu, soc: &mut Soc, n: u32, pending_tick: &mut bool)
         // charge its misses, and a misaligned access raised in a probe that is then undone would
         // stay raised
         let exact = soc.xip_cache.is_none() && !soc.strict_align && !cpu.cost_model;
-        if soc.loop_skip.enabled && exact && !soc.cpu1_release && n - done >= PROBE_MIN && !soc.periph.any_pending() && soc.loop_skip.may_probe(now) {
+        let beyond = soc.loop_skip.beyond;
+        if soc.loop_skip.enabled && exact && !soc.cpu1_release && (n - done).saturating_add(beyond) >= PROBE_MIN && !soc.periph.any_pending() && soc.loop_skip.may_probe(now) {
             if soc.periph.next_due < soc.periph.cycles + PROBE_MIN as u64 {
                 soc.loop_skip.next_try = soc.periph.next_due; // too close to the next event
             } else {
-                let k = probe_loop(cpu, soc, n - done);
+                let k = probe_loop(cpu, soc, n - done, beyond);
                 if k > 0 {
                     done += k;
+                    if done > n {
+                        // Past the slice (core 1 quiet): on to the end of the slice this one
+                        // ended in, so the next begins where it would have. That last slice
+                        // began `rem` cycles ago (a skipped instruction is a cycle), or is the
+                        // whole one just skipped; core 1's runs after the ones before it were
+                        // not made.
+                        let over = done - n;
+                        let (full, rem) = (over / SLICE, over % SLICE);
+                        let (back, before) = if rem > 0 { (rem, full + 1) } else { (SLICE, full) };
+                        soc.loop_skip.passed = Some((soc.periph.cycles - back as u64, before, 0));
+                        n = (n + over.div_ceil(SLICE) * SLICE).min(n + beyond);
+                        soc.loop_skip.beyond = 0;
+                    }
                     continue; // (the next instruction's tick unpaid)
                 }
             }
@@ -668,6 +955,9 @@ pub fn run_blocks(cpu: &mut Cpu, soc: &mut Soc, n: u32, pending_tick: &mut bool)
         if soc.waits[0].is_some() {
             break; // spinning on a lock core 1 holds: core 1 runs now (run_dual)
         }
+    }
+    if let Some(passed) = soc.loop_skip.passed.as_mut() {
+        passed.2 = n.saturating_sub(done);
     }
     // the next instruction's tick may already have happened: carry it
     *pending_tick = ticked;
@@ -912,14 +1202,52 @@ fn run_dual_from(
                 }
                 k
             } else {
-                run0(soc, k)?
+                // A round of cpu0's that the slice cut short: may its skip go past the slice?
+                // (`LoopSkip`.) Only before a whole slice (what is left of one after a lock's
+                // hand-over gives core 1 less than a round's cycles: its run then ends in the
+                // middle of one), and only where a probe may follow at once: the look steps core
+                // 1 through a round, and one that no skip past the slice follows is paid for
+                // nothing, so the next waits, twice as long each time.
+                let beyond = n - done - k;
+                let ls = &soc.loop_skip;
+                let look = beyond > 0 && k == SLICE && ls.cut && ls.enabled && ls.credit > 0 && c0 >= ls.next_try && c0 >= ls.c1_next
+                    && !soc.periph.any_pending() && soc.periph.next_due >= c0 + PROBE_MIN as u64;
+                if look {
+                    core1_quiet(c1, soc, beyond);
+                }
+                let ran = run0(soc, k);
+                let ls = &mut soc.loop_skip;
+                ls.beyond = 0;
+                if look && ls.passed.is_some() {
+                    ls.c1_backoff = 0;
+                } else if look {
+                    ls.c1_backoff = (ls.c1_backoff * 2).clamp(1 << 13, 1 << 22);
+                    ls.c1_next = c0 + ls.c1_backoff;
+                }
+                ran?
             };
             if soc.resets != resets {
+                // (a skip past the slice whose last slice the chip reset in: core 1 is held again,
+                // and what was kept for its run is not for the one after its next release)
+                soc.loop_skip.passed = None;
                 return Ok(done + ran);
             }
             done += ran;
-            k -= ran;
-            let dt = soc.periph.cycles - c0;
+            // core 1 for the slice's cycles: the last slice's, where a skip passed some, whose
+            // runs of core 1 (its round each time) count as run; and what is left of the slice
+            // is that last slice's
+            let from = match soc.loop_skip.passed.take() {
+                Some((from, before, left)) => {
+                    c1.insn_count += before as u64 * soc.loop_skip.c1_round as u64;
+                    k = left;
+                    from
+                }
+                None => {
+                    k -= ran;
+                    c0
+                }
+            };
+            let dt = soc.periph.cycles - from;
             run_cpu1_on(c1, soc, dt, None)?;
             // (a denial at the slice's last instruction: taken, and the next slice's try sets it again or not)
             let wait = soc.waits[0].take();
@@ -1334,6 +1662,31 @@ mod tests {
         // DBG_MSG: a console word written there is not read back as causes
         soc.write32(0x1eee244, 0x4142_4344);
         assert_eq!(soc.read32(0x1eee244), 0);
+    }
+
+    #[test]
+    fn a_word_an_fm1_traps_on_raises_the_illegal_instruction_exception() {
+        // `00 e8 01 1e` (pi32v2-isa hw/fm1-2026-11-15-excprobe, group 14), then csync: EMU_MSG bit 1, the
+        // CPU exception pending where the firmware has it enabled, and the run goes on (the
+        // emulator halted on the word, having no class for it; before that it branched on it)
+        let code = [[0x00u8, 0xe8, 0x01, 0x1e].as_slice(), &[0x20, 0x00].repeat(8)].concat();
+        for (enabled, jit) in [(true, false), (true, true), (false, false)] {
+            let (mut cpu, mut soc) = machine(&code, &[], false);
+            cpu.jit_on = jit;
+            if enabled {
+                soc.write32(0x1eef100, 0xf << 4); // IRQ 1 enabled, priority 7 (as fm1_irq.h)
+            }
+            let mut t = false;
+            run_blocks(&mut cpu, &mut soc, 1, &mut t).unwrap();
+            assert_eq!((soc.read32(0x1eef0d4), soc.periph.exc_pending), (2, enabled), "enabled {enabled}, jit {jit}");
+            if !enabled {
+                assert_eq!(cpu.pc, XIP_BASE + 4);
+                run_blocks(&mut cpu, &mut soc, 3, &mut t).unwrap();
+                assert_eq!(cpu.pc, XIP_BASE + 10, "the run goes on");
+            }
+            soc.write32(0x1eef0d4, 2);
+            assert_eq!(soc.read32(0x1eef0d4), 0);
+        }
     }
 
     #[test]
@@ -1994,7 +2347,7 @@ mod tests {
         for to in [crate::p33::P33::CON, RAM_BASE + 0x1000] {
             let (mut cpu, mut soc) = machine(&code, &[(1, 0x1080c + 544), (5, to + 128), (3, 0x11)], true);
             let before = (cpu.plain_state(), cpu.insn_count, soc.periph.cycles, soc.p33.snap(), soc.ram.read32(0x1000));
-            assert_eq!(probe_loop(&mut cpu, &mut soc, 5000), 0);
+            assert_eq!(probe_loop(&mut cpu, &mut soc, 5000, 0), 0);
             assert_eq!(before, (cpu.plain_state(), cpu.insn_count, soc.periph.cycles, soc.p33.snap(), soc.ram.read32(0x1000)));
             assert_eq!((soc.loop_skip.probes, soc.loop_skip.hits, soc.ticks), (1, 0, 0));
         }
@@ -2277,7 +2630,7 @@ mod tests {
         let (mut cpu, mut soc) = machine(&code, &[(1, 0x1080c + 544), (5, 0x13100 + 128), (3, 0x50)], true);
         soc.periph.next_due = soc.periph.cycles + 100_000;
         let before = (soc.periph.adc_state(), soc.periph.next_due, soc.periph.cycles, cpu.plain_state());
-        assert_eq!(probe_loop(&mut cpu, &mut soc, 5000), 0);
+        assert_eq!(probe_loop(&mut cpu, &mut soc, 5000, 0), 0);
         assert_eq!(before, (soc.periph.adc_state(), soc.periph.next_due, soc.periph.cycles, cpu.plain_state()));
     }
 
@@ -2321,6 +2674,1231 @@ mod tests {
             assert_eq!(sa.periph.cycles, sb.periph.cycles, "call {i}");
         }
         assert!(sa.loop_skip.hits > 0);
+    }
+
+    /// cpu0 in a polling round too long to pay inside a slice (a store that leaves its word as it
+    /// was, 300 loads, back), core 1 polling a word of its own, the pot moving at uneven times:
+    /// with the skip and without, both cores and the clock the same after every run. Core 1
+    /// quiet, the skip goes past the slices and takes most of the cycles; core 1 reading the
+    /// word cpu0's round stores, it does not, and the runs are the same still.
+    #[test]
+    fn a_skip_goes_past_the_slice_only_while_core_1_polls_what_cpu0_leaves_alone() {
+        const W: u32 = RAM_BASE + 0x2000;
+        const MINE: u32 = RAM_BASE + 0x3000;
+        let mut code = STORE.to_vec();
+        for _ in 0..300 {
+            code.extend_from_slice(&LOAD);
+        }
+        let back = (-(code.len() as i32 + 6) / 2) as u16;
+        code.extend_from_slice(&[0x60, 0xff, 0x00, 0x20, back as u8, (back >> 8) as u8]);
+        let c1_at = code.len() as u32;
+        code.extend_from_slice(&[LOAD.as_slice(), &[0x60, 0xff, 0x00, 0x20, 0xfb, 0xff]].concat());
+        for (c1_reads, past) in [(MINE, true), (W, false)] {
+            let both = |skip: bool| {
+                // cpu0: [W] = r3 (what it holds), and its loads from a word of its own
+                let (mut cpu, mut soc) = machine(&code, &[(1, RAM_BASE + 0x1000 + 544), (5, W + 128), (3, 0x20)], skip);
+                soc.write32(W, 0x20);
+                for i in 0..40u64 {
+                    soc.periph.script.push_back((20_011 + i * 41_113 + i * i * 7, Action::Adc { ch: 0, value: (i * 53 % 1024) as u16 }));
+                }
+                cpu.jit_on = true;
+                let mut c1 = Cpu::new(XIP_BASE + c1_at);
+                c1.core_id = 1;
+                c1.jit_on = true;
+                c1.regs[1] = c1_reads + 544;
+                (cpu, soc, Some(c1))
+            };
+            let (mut a, mut sa, mut a1) = both(true);
+            let (mut b, mut sb, mut b1) = both(false);
+            let (mut ta, mut tb) = (false, false);
+            for i in 0..200u32 {
+                let n = 3000 + (i * 977) % 9000;
+                run_dual(&mut a1, &mut sa, n, 1 << 20, true, |s, k| run_blocks(&mut a, s, k, &mut ta)).unwrap();
+                run_dual(&mut b1, &mut sb, n, 1 << 20, true, |s, k| run_blocks(&mut b, s, k, &mut tb)).unwrap();
+                assert_eq!((a.pc, a.regs, a.insn_count, a.plain_state()), (b.pc, b.regs, b.insn_count, b.plain_state()), "past {past}, call {i}");
+                let (x, y) = (a1.as_ref().unwrap(), b1.as_ref().unwrap());
+                assert_eq!((x.pc, x.regs, x.insn_count, x.plain_state()), (y.pc, y.regs, y.insn_count, y.plain_state()), "past {past}: cpu1, call {i}");
+                assert_eq!((sa.periph.cycles, sa.periph.adc_state()), (sb.periph.cycles, sb.periph.adc_state()), "past {past}, call {i}");
+                assert_eq!(sa.read32(W), sb.read32(W));
+            }
+            assert_eq!(sb.loop_skip.probes, 0);
+            let share = sa.loop_skip.skipped as f64 / sa.periph.cycles as f64;
+            if past {
+                assert!(share > 0.8, "core 1 quiet: {:.0}% of the cycles skipped", share * 100.0);
+            } else {
+                assert!(sa.loop_skip.hits > 0 && share < 0.5, "core 1 reads what cpu0 stores: {:.0}% skipped", share * 100.0);
+            }
+        }
+    }
+
+    /// Both cores of two machines, one with the loop skip, run in step: the same after every run.
+    fn two_cores_with_the_skip_and_without(mut both: impl FnMut(bool) -> (Cpu, Soc, Option<Cpu>), calls: u32, why: &str) -> (Soc, Cpu) {
+        let (mut a, mut sa, mut a1) = both(true);
+        let (mut b, mut sb, mut b1) = both(false);
+        let (mut ta, mut tb) = (false, false);
+        for i in 0..calls {
+            let n = 3000 + (i * 977) % 9000;
+            run_dual(&mut a1, &mut sa, n, 1 << 20, true, |s, k| run_blocks(&mut a, s, k, &mut ta)).unwrap();
+            run_dual(&mut b1, &mut sb, n, 1 << 20, true, |s, k| run_blocks(&mut b, s, k, &mut tb)).unwrap();
+            assert_eq!((a.pc, a.regs, a.insn_count, a.plain_state()), (b.pc, b.regs, b.insn_count, b.plain_state()), "{why}, call {i}");
+            let (x, y) = (a1.as_ref().unwrap(), b1.as_ref().unwrap());
+            assert_eq!((x.pc, x.regs, x.insn_count, x.plain_state()), (y.pc, y.regs, y.insn_count, y.plain_state()), "{why}: cpu1, call {i}");
+            assert_eq!((sa.periph.cycles, sa.periph.adc_state()), (sb.periph.cycles, sb.periph.adc_state()), "{why}, call {i}");
+            let ram = |s: &Soc| (0..s.ram.len() as u32).step_by(4).fold(0u64, |h, w| (h ^ s.ram.read32(w) as u64).wrapping_mul(0x100_0000_01b3));
+            assert_eq!(ram(&sa), ram(&sb), "{why}: the RAM, call {i}");
+        }
+        assert_eq!(sb.loop_skip.probes, 0);
+        (sa, a1.unwrap())
+    }
+
+    /// A skip past the slices ends before the event that ends cpu0's polling, and core 1 then
+    /// runs for the last slice's cycles, not for all that were skipped: cpu0 polls the MASTER pot
+    /// (a conversion, 300 reads of it) while its bit 5 is set, then sets the word core 1 polls,
+    /// and core 1 goes to work (4000 loads). Core 1 is where it is without the skip after every
+    /// run; with the whole span's cycles it would be thousands of loads further.
+    #[test]
+    fn after_a_skip_past_the_slices_core_1_runs_for_the_last_slice_alone() {
+        const Z: u32 = RAM_BASE + 0x3000;
+        let mut code = STORE.to_vec();
+        for _ in 0..300 {
+            code.extend_from_slice(&LOAD);
+        }
+        code.extend_from_slice(&while_set(code.len() as u32));
+        // r5 = Z + 128; [r5-128] = r3; spin
+        code.extend_from_slice(&[0xc5, 0xff]);
+        code.extend_from_slice(&(Z + 128).to_le_bytes());
+        code.extend_from_slice(&STORE);
+        code.extend_from_slice(&[0x60, 0xff, 0x00, 0x20, 0xfd, 0xff]);
+        let c1_at = code.len() as u32;
+        // core 1: r2 = [Z]; while ((r2 & 0x10) == 0) again; then 4000 loads and a spin
+        code.extend_from_slice(&[LOAD.as_slice(), &[0x60, 0xff, 0x10, 0x20, 0xfb, 0xff]].concat());
+        let work_at = code.len() as u32;
+        for _ in 0..4000 {
+            code.extend_from_slice(&LOAD);
+        }
+        code.extend_from_slice(&[0x60, 0xff, 0x00, 0x20, 0xfd, 0xff]);
+        for moves_at in [250_013u64, 300_500, 377_777] {
+            let both = |skip: bool| {
+                // cpu0: [0x13100] = 0x450 (a conversion of channel 4, the MASTER pot), r2 = [0x13104]
+                let (mut cpu, mut soc) = machine(&code, &[(1, 0x13104 + 544), (5, 0x13100 + 128), (3, 0x450)], skip);
+                soc.periph.apply(&Action::Adc { ch: 4, value: 0x30 });
+                soc.periph.script.push_back((moves_at, Action::Adc { ch: 4, value: 0x50 }));
+                cpu.jit_on = true;
+                let mut c1 = Cpu::new(XIP_BASE + c1_at);
+                c1.core_id = 1;
+                c1.jit_on = true;
+                c1.regs[1] = Z + 544;
+                (cpu, soc, Some(c1))
+            };
+            let (soc, c1) = two_cores_with_the_skip_and_without(both, 60, "the pot moves");
+            assert!(soc.loop_skip.skipped as u64 > moves_at / 2, "{} of the {moves_at} cycles before the move skipped", soc.loop_skip.skipped);
+            assert!(c1.pc >= XIP_BASE + work_at, "core 1 went to work");
+        }
+    }
+
+    /// Core 1 busy, then polling, then busy again, with cpu0 in a long polling round before and
+    /// after: cpu0 polls W (300 loads) until core 1 sets it, then sets the word core 1 polls and
+    /// goes round another 300 loads; core 1 works first (so many loads), sets W, polls its word,
+    /// and works again once it is set. With core 1's first stretch of every length here (so that
+    /// the looks at core 1 fall differently against cpu0 leaving its first loop), both cores are
+    /// where they are without the skip after every run. (That a word of core 1's changed after
+    /// it was found quiet keeps the skip in the slice is the probe's test, below.)
+    #[test]
+    fn core_1_from_work_to_polling_and_back_with_cpu0_polling_is_the_same_with_the_skip() {
+        const W: u32 = RAM_BASE + 0x2000;
+        const MINE: u32 = RAM_BASE + 0x3000;
+        for first in (2000..9000).step_by(173) {
+            let mut code = Vec::new();
+            for _ in 0..300 {
+                code.extend_from_slice(&LOAD);
+            }
+            // while ((r2 & 0x20) == 0) back to 0; r5 = MINE + 128; [MINE] = r3; 300 loads, round again
+            let back = (-(code.len() as i32 + 6) / 2) as u16;
+            code.extend_from_slice(&[0x60, 0xff, 0x20, 0x20, back as u8, (back >> 8) as u8]);
+            code.extend_from_slice(&[0xc5, 0xff]);
+            code.extend_from_slice(&(MINE + 128).to_le_bytes());
+            code.extend_from_slice(&STORE);
+            for _ in 0..300 {
+                code.extend_from_slice(&LOAD);
+            }
+            let back = (-(300 * 4 + 6) / 2i32) as u16;
+            code.extend_from_slice(&[0x60, 0xff, 0x00, 0x20, back as u8, (back >> 8) as u8]);
+            let c1_at = code.len() as u32;
+            // core 1: `first` loads; [W] = r3; r2 = [MINE] while its bit 5 is clear; 4000 loads; spin
+            for _ in 0..first {
+                code.extend_from_slice(&LOAD);
+            }
+            code.extend_from_slice(&STORE);
+            code.extend_from_slice(&[LOAD.as_slice(), &[0x60, 0xff, 0x20, 0x20, 0xfb, 0xff]].concat());
+            let work_at = code.len() as u32;
+            for _ in 0..4000 {
+                code.extend_from_slice(&LOAD);
+            }
+            code.extend_from_slice(&[0x60, 0xff, 0x00, 0x20, 0xfd, 0xff]);
+            let both = |skip: bool| {
+                let (mut cpu, soc) = machine(&code, &[(1, W + 544), (5, 0), (3, 0x20)], skip);
+                cpu.jit_on = true;
+                let mut c1 = Cpu::new(XIP_BASE + c1_at);
+                c1.core_id = 1;
+                c1.jit_on = true;
+                c1.regs[1] = MINE + 544;
+                c1.regs[5] = W + 128;
+                c1.regs[3] = 0x20;
+                (cpu, soc, Some(c1))
+            };
+            let (soc, c1) = two_cores_with_the_skip_and_without(both, 12, "core 1's word set");
+            assert!(soc.loop_skip.hits > 0 && c1.pc >= XIP_BASE + work_at, "first {first}");
+        }
+    }
+
+    /// What counts as core 1 quiet (`core1_quiet`), and that the look leaves core 1 and the RAM as
+    /// they were: a round that polls a RAM word is, with the word noted; one that stores what the
+    /// word held is; one that stores something else, reads a peripheral, does not come round in
+    /// time, or comes round with its flags changed is not.
+    #[test]
+    fn core_1_is_quiet_in_a_round_that_leaves_everything_as_it_was() {
+        const W: u32 = RAM_BASE + 0x2000;
+        const MINE: u32 = RAM_BASE + 0x3000;
+        let again = |len: usize| {
+            let o = (-((len + 6) as i32) / 2) as u16;
+            [0x60, 0xff, 0x00, 0x20, o as u8, (o >> 8) as u8]
+        };
+        let round = |body: &[&[u8]]| {
+            let mut code = body.concat();
+            code.extend_from_slice(&again(code.len()));
+            code
+        };
+        let long: Vec<&[u8]> = (0..300).map(|_| LOAD.as_slice()).collect();
+        // (r0 = r4 + 1 with r4 = r0 - 1: the registers as they were, the flags the sum's)
+        let cases: [(&str, Vec<u8>, u32, u32, u32, bool); 7] = [
+            ("polls a word", round(&[&LOAD]), MINE, 0x20, 0, true),
+            ("stores what the word holds", round(&[&LOAD, &STORE]), MINE, 0x20, 0, true),
+            ("stores something else", round(&[&LOAD, &STORE]), MINE, 0x21, 0, false),
+            ("reads a peripheral", round(&[&LOAD]), 0x13104, 0x20, 0, false),
+            ("stores to a peripheral", round(&[&LOAD, &STORE]), MINE, 0x20, 0x13100 + 128, false),
+            ("300 loads a round", round(&long), MINE, 0x20, 0, false),
+            ("comes round with other flags", round(&[&LOAD, &[0x48, 0x81]]), MINE, 0x20, 0, false),
+        ];
+        for (what, code, reads, r3, r5, quiet) in cases {
+            let (_, mut soc) = machine(&code, &[], true);
+            soc.write32(W, 0x20);
+            soc.write32(MINE, 7);
+            let mut c1 = Cpu::new(XIP_BASE);
+            c1.core_id = 1;
+            (c1.regs[1], c1.regs[3], c1.regs[5]) = (reads + 544, r3, if r5 == 0 { W + 128 } else { r5 });
+            // (r2 as a round leaves it: a first run of the loop has been)
+            (c1.regs[0], c1.regs[2], c1.regs[4]) = (10, soc.read32(reads), 9);
+            c1.flags = 0xf;
+            let before = (c1.plain_state(), c1.insn_count, soc.read32(W), soc.read32(MINE), soc.periph.adc_state(), soc.periph.cycles);
+            core1_quiet(&mut c1, &mut soc, 5000);
+            assert_eq!((c1.plain_state(), c1.insn_count, soc.read32(W), soc.read32(MINE), soc.periph.adc_state(), soc.periph.cycles), before, "{what}: undone");
+            let ls = &soc.loop_skip;
+            assert_eq!(ls.beyond > 0, quiet, "{what}");
+            if quiet {
+                // (its instructions: the 4-byte ones and the branch; the words: the one it loads,
+                // and the one it stores, each with what it held)
+                let stores = code.len() > 10;
+                let words: &[(u32, u32)] = if stores { &[(MINE - RAM_BASE, 7), (W - RAM_BASE, 0x20)] } else { &[(MINE - RAM_BASE, 7)] };
+                assert_eq!((ls.beyond, ls.c1_round, ls.c1_words.as_slice(), ls.c1_was), (5000, (code.len() as u32 - 6) / 4 + 1, words, (false, false, false)), "{what}");
+            } else {
+                assert!(ls.c1_words.is_empty(), "{what}");
+            }
+        }
+        // asleep: quiet with nothing to read, and no round to count
+        let (_, mut soc) = machine(&round(&[&LOAD]), &[], true);
+        let mut c1 = Cpu::new(XIP_BASE);
+        soc.cpu1_idle = true;
+        core1_quiet(&mut c1, &mut soc, 4000);
+        assert_eq!((soc.loop_skip.beyond, soc.loop_skip.c1_round, soc.loop_skip.c1_words.len(), soc.loop_skip.c1_was), (4000, 0, 0, (false, false, true)));
+        // one that misreads its loads is quiet asleep, and never awake: a round of it draws from
+        // the generator
+        for (asleep, quiet) in [(true, true), (false, false)] {
+            let (_, mut soc) = machine(&round(&[&LOAD]), &[], true);
+            soc.write32(MINE, 7);
+            soc.flaky_core1 = Some(crate::flaky::FlakyCore1::new(0.0, 1));
+            soc.cpu1_idle = asleep;
+            let mut c1 = Cpu::new(XIP_BASE);
+            c1.core_id = 1;
+            (c1.regs[1], c1.regs[2]) = (MINE + 544, 7);
+            core1_quiet(&mut c1, &mut soc, 4000);
+            assert_eq!(soc.loop_skip.beyond > 0, quiet, "misreading, asleep {asleep}");
+        }
+    }
+
+    /// The probe's part of it: a round of cpu0's found with more than the slice allowed is skipped
+    /// past the slice only while the words core 1's round read hold what they held, and cpu0's
+    /// round stores to none of them.
+    #[test]
+    fn a_probe_skips_past_the_slice_only_with_core_1s_words_as_they_were() {
+        const W: u32 = RAM_BASE + 0x2000;
+        const MINE: u32 = RAM_BASE + 0x3000;
+        // cpu0: [W] = r3 (what it holds), 300 loads of another word, round again
+        let mut code = STORE.to_vec();
+        for _ in 0..300 {
+            code.extend_from_slice(&LOAD);
+        }
+        let back = (-(code.len() as i32 + 6) / 2) as u16;
+        code.extend_from_slice(&[0x60, 0xff, 0x00, 0x20, back as u8, (back >> 8) as u8]);
+        let run_as = |reads: &[(u32, u32)], beyond: u32, woken: bool| {
+            let (mut cpu, mut soc) = machine(&code, &[(1, RAM_BASE + 0x1000 + 544), (5, W + 128), (3, 0x20)], true);
+            soc.write32(W, 0x20);
+            soc.write32(MINE, 7);
+            soc.periph.next_due = 1_000_000;
+            soc.loop_skip.c1_words = reads.to_vec();
+            soc.loop_skip.c1_was = core1_stands(&soc);
+            if woken {
+                soc.cpu1_idle = !soc.cpu1_idle; // (since the look)
+            }
+            (probe_loop(&mut cpu, &mut soc, 1024, beyond), soc.loop_skip.cut)
+        };
+        let run = |reads: &[(u32, u32)], beyond: u32| run_as(reads, beyond, false);
+        let l = 302;
+        let in_slice = 1024 / l * l;
+        assert_eq!(run(&[], 0), (in_slice, true), "no word of the slice beyond: the slice's rounds, and cut short");
+        assert_eq!(run(&[(MINE - RAM_BASE, 7)], 50_000).0, (1024 + 50_000) / l * l, "core 1's word as it was");
+        assert_eq!(run(&[], 50_000).0, (1024 + 50_000) / l * l, "core 1 asleep: no word to hold");
+        assert_eq!(run(&[(MINE - RAM_BASE, 8)], 50_000).0, in_slice, "core 1's word has changed");
+        assert_eq!(run(&[(W - RAM_BASE, 0x20)], 50_000).0, in_slice, "core 1 reads the word cpu0's round stores");
+        assert_eq!(run_as(&[], 50_000, true).0, in_slice, "core 1 is not asleep, held or awake as the look found it");
+    }
+
+    // ===== review262 experiments =====
+    fn rv_pot_poll() -> Vec<u8> {
+        let mut code = STORE.to_vec();
+        for _ in 0..300 {
+            code.extend_from_slice(&LOAD);
+        }
+        code.extend_from_slice(&while_set(code.len() as u32));
+        code
+    }
+
+    /// T1: core 1's round stores a word blindly (the value it held at the look); cpu0 changes the
+    /// word after the look and then polls it.
+    #[test]
+    fn core_1_storing_a_word_it_does_not_read_and_the_word_changed_in_line() {
+        const W: u32 = RAM_BASE + 0x2000;
+        let mut code = rv_pot_poll();
+        code.extend_from_slice(&imm32(5, W + 128));
+        code.extend_from_slice(&STORE);
+        code.extend_from_slice(&imm32(1, W + 544));
+        code.extend_from_slice(&[LOAD.as_slice(), &[0x60, 0xff, 0x20, 0x20, 0xfb, 0xff]].concat());
+        code.extend_from_slice(&[0x60, 0xff, 0x00, 0x20, 0xfd, 0xff]);
+        let c1_at = code.len() as u32;
+        code.extend_from_slice(&[STORE.as_slice(), &[0x60, 0xff, 0x00, 0x20, 0xfb, 0xff]].concat());
+        let mut bad = vec![];
+        for j in 0..80u64 {
+            let moves_at = 250_013 + j * 29;
+            let both = |skip: bool| {
+                let (mut cpu, mut soc) = machine(&code, &[(1, 0x13104 + 544), (5, 0x13100 + 128), (3, 0x450)], skip);
+                soc.periph.apply(&Action::Adc { ch: 4, value: 0x30 });
+                soc.periph.script.push_back((moves_at, Action::Adc { ch: 4, value: 0x50 }));
+                soc.write32(W, 0x20);
+                cpu.jit_on = true;
+                let mut c1 = Cpu::new(XIP_BASE + c1_at);
+                c1.core_id = 1;
+                c1.jit_on = true;
+                c1.regs[5] = W + 128;
+                c1.regs[3] = 0x20;
+                (cpu, soc, Some(c1))
+            };
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| two_cores_with_the_skip_and_without(both, 60, "blind store")));
+            if r.is_err() {
+                bad.push(moves_at);
+            }
+        }
+        assert!(bad.is_empty(), "differs for {} of 80 event times: {bad:?}", bad.len());
+    }
+
+    /// T2: core 1 paused at the look; cpu0 resumes it after the look and then polls.
+    #[test]
+    fn core_1_resumed_in_line_after_a_look_that_found_it_held() {
+        const MINE: u32 = RAM_BASE + 0x3000;
+        let mut code = rv_pot_poll();
+        code.extend_from_slice(&imm32(3, 8));
+        code.extend_from_slice(&imm32(5, 0x1eee004 + 128));
+        code.extend_from_slice(&STORE);
+        for _ in 0..300 {
+            code.extend_from_slice(&LOAD);
+        }
+        let back = (-(300 * 4 + 6) / 2i32) as u16;
+        code.extend_from_slice(&[0x60, 0xff, 0x00, 0x20, back as u8, (back >> 8) as u8]);
+        let c1_at = code.len() as u32;
+        for _ in 0..60000 {
+            code.extend_from_slice(&LOAD);
+        }
+        code.extend_from_slice(&[0x60, 0xff, 0x00, 0x20, 0xfd, 0xff]);
+        let mut bad = vec![];
+        for j in 0..80u64 {
+            let moves_at = 250_013 + j * 29;
+            let both = |skip: bool| {
+                let (mut cpu, mut soc) = machine(&code, &[(1, 0x13104 + 544), (5, 0x13100 + 128), (3, 0x450)], skip);
+                soc.periph.apply(&Action::Adc { ch: 4, value: 0x30 });
+                soc.periph.script.push_back((moves_at, Action::Adc { ch: 4, value: 0x50 }));
+                soc.paused[1] = true;
+                soc.cpu1_released_once = true;
+                cpu.jit_on = true;
+                let mut c1 = Cpu::new(XIP_BASE + c1_at);
+                c1.core_id = 1;
+                c1.jit_on = true;
+                c1.regs[1] = MINE + 544;
+                (cpu, soc, Some(c1))
+            };
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| two_cores_with_the_skip_and_without(both, 60, "resumed")));
+            if r.is_err() {
+                bad.push(moves_at);
+            }
+        }
+        assert!(bad.is_empty(), "differs for {} of 80 event times: {bad:?}", bad.len());
+    }
+
+    /// T3: the PR's quiet case with a flaky core 1.
+    #[test]
+    fn a_misreading_core_1_draws_from_its_generator_as_without_the_skip() {
+        const W: u32 = RAM_BASE + 0x2000;
+        const MINE: u32 = RAM_BASE + 0x3000;
+        let mut code = STORE.to_vec();
+        for _ in 0..300 {
+            code.extend_from_slice(&LOAD);
+        }
+        let back = (-(code.len() as i32 + 6) / 2) as u16;
+        code.extend_from_slice(&[0x60, 0xff, 0x00, 0x20, back as u8, (back >> 8) as u8]);
+        let c1_at = code.len() as u32;
+        code.extend_from_slice(&[LOAD.as_slice(), &[0x60, 0xff, 0x00, 0x20, 0xfb, 0xff]].concat());
+        for rate in [0.0, 0.02] {
+            let mk = |skip: bool| {
+                let (mut cpu, mut soc) = machine(&code, &[(1, RAM_BASE + 0x1000 + 544), (5, W + 128), (3, 0x20)], skip);
+                soc.write32(W, 0x20);
+                soc.flaky_core1 = Some(FlakyCore1::new(rate, 7));
+                cpu.jit_on = true;
+                let mut c1 = Cpu::new(XIP_BASE + c1_at);
+                c1.core_id = 1;
+                c1.jit_on = true;
+                c1.regs[1] = MINE + 544;
+                (cpu, soc, Some(c1))
+            };
+            let (mut a, mut sa, mut a1) = mk(true);
+            let (mut b, mut sb, mut b1) = mk(false);
+            let (mut ta, mut tb) = (false, false);
+            let mut first = None;
+            for i in 0..100u32 {
+                let n = 3000 + (i * 977) % 9000;
+                run_dual(&mut a1, &mut sa, n, 1 << 20, true, |s, k| run_blocks(&mut a, s, k, &mut ta)).unwrap();
+                run_dual(&mut b1, &mut sb, n, 1 << 20, true, |s, k| run_blocks(&mut b, s, k, &mut tb)).unwrap();
+                let (x, y) = (a1.as_ref().unwrap(), b1.as_ref().unwrap());
+                let (fa, fb) = (sa.flaky_core1.as_ref().unwrap(), sb.flaky_core1.as_ref().unwrap());
+                if first.is_none() && ((x.pc, x.regs, x.insn_count) != (y.pc, y.regs, y.insn_count) || (fa.loads, fa.misreads) != (fb.loads, fb.misreads)) {
+                    first = Some((i, x.regs[2], y.regs[2], x.insn_count, y.insn_count, fa.loads, fb.loads, fa.misreads, fb.misreads));
+                }
+            }
+            assert!(first.is_none(), "rate {rate}: skipped {} first difference (call, r2 a/b, insns a/b, loads a/b, misreads a/b) {first:?}", sa.loop_skip.skipped);
+        }
+    }
+
+    /// T4: a watchdog reset in the last slice of a skip past the slices; core 1 released again.
+    #[test]
+    fn a_watchdog_reset_in_the_last_slice_of_a_skip_past_the_slices() {
+        const MINE: u32 = RAM_BASE + 0x3000;
+        // cpu0: 2000 loads, the release, then 300 loads round and round (never feeds)
+        let mut code = vec![];
+        for _ in 0..2000 {
+            code.extend_from_slice(&LOAD);
+        }
+        code.extend_from_slice(&STORE);
+        for _ in 0..300 {
+            code.extend_from_slice(&LOAD);
+        }
+        let back = (-(300 * 4 + 6) / 2i32) as u16;
+        code.extend_from_slice(&[0x60, 0xff, 0x00, 0x20, back as u8, (back >> 8) as u8]);
+        let c1_at = code.len() as u32;
+        code.extend_from_slice(&imm32(1, MINE + 544));
+        for _ in 0..3000 {
+            code.extend_from_slice(&LOAD);
+        }
+        code.extend_from_slice(&[LOAD.as_slice(), &[0x60, 0xff, 0x00, 0x20, 0xfb, 0xff]].concat());
+        let both = |skip: bool| {
+            let (mut cpu, mut soc) = machine(&code, &[(1, RAM_BASE + 0x1000 + 544), (5, 0x10008 + 128), (3, 8)], skip);
+            p33(&mut soc, 0x00, 0x80, 0x40);
+            p33(&mut soc, 0x20, 0x80, 0x10);
+            soc.write32(0x01c7_fff8, XIP_BASE + c1_at);
+            cpu.jit_on = true;
+            (cpu, soc, None)
+        };
+        let (soc, _) = two_cores_with_the_skip_and_without(both, 60, "watchdog reset");
+        assert!(soc.resets >= 1 && soc.loop_skip.skipped > 100_000, "resets {} skipped {}", soc.resets, soc.loop_skip.skipped);
+    }
+
+    /// T6: the PR's untested branch: cpu0 ends its run early (a release latched) in the last
+    /// slice after a skip past the slices.
+    #[test]
+    fn cpu0_releasing_core_1_in_the_last_slice_of_a_skip_past_the_slices() {
+        const MINE: u32 = RAM_BASE + 0x3000;
+        let mut code = rv_pot_poll();
+        code.extend_from_slice(&imm32(3, 8));
+        code.extend_from_slice(&imm32(5, 0x10008 + 128));
+        code.extend_from_slice(&STORE);
+        for _ in 0..5000 {
+            code.extend_from_slice(&LOAD);
+        }
+        code.extend_from_slice(&[0x60, 0xff, 0x00, 0x20, 0xfd, 0xff]);
+        let c1_at = code.len() as u32;
+        code.extend_from_slice(&[LOAD.as_slice(), &[0x60, 0xff, 0x00, 0x20, 0xfb, 0xff]].concat());
+        let mut early = 0;
+        for j in 0..40u64 {
+            let moves_at = 250_013 + j * 53;
+            let both = |skip: bool| {
+                let (mut cpu, mut soc) = machine(&code, &[(1, 0x13104 + 544), (5, 0x13100 + 128), (3, 0x450)], skip);
+                soc.periph.apply(&Action::Adc { ch: 4, value: 0x30 });
+                soc.periph.script.push_back((moves_at, Action::Adc { ch: 4, value: 0x50 }));
+                cpu.jit_on = true;
+                let mut c1 = Cpu::new(XIP_BASE + c1_at);
+                c1.core_id = 1;
+                c1.jit_on = true;
+                c1.regs[1] = MINE + 544;
+                (cpu, soc, Some(c1))
+            };
+            let (soc, _) = two_cores_with_the_skip_and_without(both, 40, "release in the last slice");
+            assert!(soc.cpu1_release);
+            early += (soc.loop_skip.skipped > 200_000) as u32;
+        }
+        assert!(early > 0);
+    }
+
+    /// cpu0 polling (300 loads of the word r1 points at, round again) with a TIMER5 interrupt whose
+    /// handler acknowledges it, stores r3 at [r5-128] and returns.
+    fn rv_isr_machine(code: &[u8], isr_at: u32, prd: u32, regs: &[(usize, u32)], skip: bool) -> (Cpu, Soc) {
+        let mut all = regs.to_vec();
+        all.extend_from_slice(&[(6, 0x10900), (7, 0x4001)]);
+        let (mut cpu, mut soc) = machine(code, &all, skip);
+        soc.write32(0x1eef100 + 7 * 4, 0x3 << 28); // IRQ 63 (TIMER5) enabled, priority 1
+        soc.write32(VEC_BASE + 4 * 63, XIP_BASE + isr_at);
+        soc.write32(0x10908, prd);
+        soc.write32(0x10900, 1);
+        cpu.ie = true;
+        cpu.sreg_store[0] |= 0x100;
+        cpu.jit_on = true;
+        (cpu, soc)
+    }
+    fn rv_isr_code() -> (Vec<u8>, u32) {
+        let mut code = vec![];
+        for _ in 0..300 {
+            code.extend_from_slice(&LOAD);
+        }
+        let back = (-(300 * 4 + 6) / 2i32) as u16;
+        code.extend_from_slice(&[0x60, 0xff, 0x00, 0x20, back as u8, (back >> 8) as u8]);
+        let isr_at = code.len() as u32;
+        code.extend_from_slice(&st(6, 7));
+        code.extend_from_slice(&STORE);
+        code.extend_from_slice(&[0x81, 0x00]);
+        (code, isr_at)
+    }
+
+    /// T1b: core 1's round stores a word blindly; cpu0's interrupt handler stores another value
+    /// there; cpu0's polling round reads the word.
+    #[test]
+    fn a_handler_changing_a_word_core_1_stores_without_reading() {
+        const W: u32 = RAM_BASE + 0x2000;
+        let (mut code, isr_at) = rv_isr_code();
+        let c1_at = code.len() as u32;
+        code.extend_from_slice(&[STORE.as_slice(), &[0x60, 0xff, 0x00, 0x20, 0xfb, 0xff]].concat());
+        let mut bad = vec![];
+        let mut isrs = 0;
+        for prd in (3000..3400).step_by(20) {
+            let both = |skip: bool| {
+                let (cpu, mut soc) = rv_isr_machine(&code, isr_at, prd, &[(1, W + 544), (5, W + 128), (3, 0x450)], skip);
+                soc.write32(W, 0x20);
+                let mut c1 = Cpu::new(XIP_BASE + c1_at);
+                c1.core_id = 1;
+                c1.jit_on = true;
+                c1.regs[5] = W + 128;
+                c1.regs[3] = 0x20;
+                (cpu, soc, Some(c1))
+            };
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| two_cores_with_the_skip_and_without(both, 100, "blind store, isr")));
+            match r {
+                Err(_) => bad.push(prd),
+                Ok((soc, _)) => {
+                    assert!(soc.loop_skip.skipped > 100_000, "skipped {}", soc.loop_skip.skipped);
+                    isrs += 1;
+                }
+            }
+        }
+        assert!(bad.is_empty(), "differs for {} of 20 periods (same for {isrs}): {bad:?}", bad.len());
+    }
+
+    /// T2b: core 1 held at the look; cpu0's interrupt handler resumes it; cpu0 polls on.
+    #[test]
+    fn a_handler_resuming_a_core_1_the_look_found_held() {
+        const MINE: u32 = RAM_BASE + 0x3000;
+        let (mut code, isr_at) = rv_isr_code();
+        let c1_at = code.len() as u32;
+        for _ in 0..200000 {
+            code.extend_from_slice(&LOAD);
+        }
+        code.extend_from_slice(&[0x60, 0xff, 0x00, 0x20, 0xfd, 0xff]);
+        let mut bad = vec![];
+        for prd in (3000..3400).step_by(20) {
+            let both = |skip: bool| {
+                let (cpu, mut soc) = rv_isr_machine(&code, isr_at, prd, &[(1, RAM_BASE + 0x1000 + 544), (5, 0x1eee004 + 128), (3, 8)], skip);
+                soc.paused[1] = true;
+                soc.cpu1_released_once = true;
+                let mut c1 = Cpu::new(XIP_BASE + c1_at);
+                c1.core_id = 1;
+                c1.jit_on = true;
+                c1.regs[1] = MINE + 544;
+                (cpu, soc, Some(c1))
+            };
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| two_cores_with_the_skip_and_without(both, 100, "resumed by isr")));
+            match r {
+                Err(_) => bad.push(prd),
+                Ok((soc, c1)) => assert!(soc.loop_skip.skipped > 10_000 && !soc.core_paused(1) && c1.insn_count > 1000, "skipped {} c1 {}", soc.loop_skip.skipped, c1.insn_count),
+            }
+        }
+        assert!(bad.is_empty(), "differs for {} of 20 periods: {bad:?}", bad.len());
+    }
+
+    /// T5: a short remainder of a slice after a lock hand-over (injected: the runner's closure ends
+    /// cpu0's run 100 instructions short of the slice with `waits[0]` set and the lock free, as
+    /// when core 1 released it in its run), core 1 in a round of 201 instructions.
+    #[test]
+    fn what_is_left_of_a_slice_after_a_lock_wait_gets_no_look() {
+        const MINE: u32 = RAM_BASE + 0x3000;
+        let mut code = vec![];
+        for _ in 0..300 {
+            code.extend_from_slice(&LOAD);
+        }
+        let back = (-(300 * 4 + 6) / 2i32) as u16;
+        code.extend_from_slice(&[0x60, 0xff, 0x00, 0x20, back as u8, (back >> 8) as u8]);
+        let c1_at = code.len() as u32;
+        for _ in 0..200 {
+            code.extend_from_slice(&LOAD);
+        }
+        let back = (-(200 * 4 + 6) / 2i32) as u16;
+        code.extend_from_slice(&[0x60, 0xff, 0x00, 0x20, back as u8, (back >> 8) as u8]);
+        for inject in [false, true] {
+            let mk = |skip: bool| {
+                let (mut cpu, soc) = machine(&code, &[(1, RAM_BASE + 0x1000 + 544)], skip);
+                cpu.jit_on = true;
+                let mut c1 = Cpu::new(XIP_BASE + c1_at);
+                c1.core_id = 1;
+                c1.jit_on = true;
+                c1.regs[1] = MINE + 544;
+                (cpu, soc, Some(c1), false, false)
+            };
+            let mut ms = [mk(true), mk(false)];
+            const X: u64 = 8192 * 5 + 924;
+            let mut first = None;
+            for call in 0..12 {
+                for (cpu, soc, c1, t, fired) in ms.iter_mut() {
+                    run_dual(c1, soc, 8192, 1 << 20, true, |s, k| {
+                        if inject && !*fired && cpu.insn_count + k as u64 > X {
+                            *fired = true;
+                            s.loop_skip.beyond = 0;
+                            let r = run_blocks(cpu, s, (X - cpu.insn_count) as u32, t);
+                            s.waits[0] = Some(Wait::Lock);
+                            // (and a look due at once, were one made before what is left of a slice)
+                            (s.loop_skip.cut, s.loop_skip.next_try, s.loop_skip.c1_next, s.loop_skip.credit) = (true, 0, 0, CREDIT_MAX);
+                            return r;
+                        }
+                        run_blocks(cpu, s, k, t)
+                    })
+                    .unwrap();
+                }
+                let st = |m: &(Cpu, Soc, Option<Cpu>, bool, bool)| {
+                    let c1 = m.2.as_ref().unwrap();
+                    (m.0.pc, m.0.insn_count, m.1.periph.cycles, c1.pc - XIP_BASE - c1_at, c1.insn_count, m.4)
+                };
+                if first.is_none() && st(&ms[0]) != st(&ms[1]) {
+                    first = Some((call, st(&ms[0]), st(&ms[1])));
+                }
+            }
+            eprintln!("inject {inject}: skipped {} of {}; first difference (call, with skip, without: cpu0 pc, insns, cycles, core 1 offset, insns, fired) {first:?}", ms[0].1.loop_skip.skipped, ms[0].1.periph.cycles);
+            assert!(ms[0].1.loop_skip.skipped > 50_000);
+            assert_eq!(first.is_some(), false, "inject {inject}");
+        }
+    }
+
+    /// T7 (the watchdog across skips, one core, not new in this PR): the key that ends the feeding
+    /// loop at every phase of the round; the resets' cycles with the skip and without.
+    #[test]
+    fn the_watchdog_resets_where_it_would_without_the_skip() {
+        let setup = |soc: &mut Soc| {
+            p33(soc, 0x00, 0x80, 0x40);
+            p33(soc, 0x20, 0x80, 0x10);
+        };
+        let mut bad = vec![];
+        for key_at in 2_000_003u64..2_000_043 {
+            let mut resets = vec![];
+            for (jit, skip) in [(false, false), (false, true), (true, false), (true, true)] {
+                let (mut cpu, mut soc) = machine(&FEED, &[], skip);
+                cpu.jit_on = jit;
+                setup(&mut soc);
+                soc.periph.script.push_back((key_at, Action::Key { id: KEY, down: true }));
+                let (mut ticked, mut at) = (false, vec![]);
+                while soc.periph.cycles < 3_000_000 {
+                    run_blocks(&mut cpu, &mut soc, 7919, &mut ticked).unwrap();
+                    if soc.resets as usize > at.len() {
+                        at.push(soc.periph.cycles / 7919);
+                    }
+                }
+                resets.push((at, soc.resets));
+            }
+            if resets.iter().any(|r| *r != resets[0]) {
+                bad.push((key_at, resets));
+            }
+        }
+        assert!(bad.is_empty(), "{} of 40: {:?}", bad.len(), &bad[..bad.len().min(3)]);
+    }
+
+    /// T9: random two-core machines: cpu0 polling with a TIMER5 handler that stores one word;
+    /// core 1 in a random round of loads and stores over the same few words; random call lengths.
+    #[test]
+    fn six_hundred_random_two_core_machines_with_a_handler_are_the_same_with_the_skip() {
+        let mut seed = 0x1234_5678_9abc_def1u64;
+        let mut rnd = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let word = |i: u64| RAM_BASE + 0x2000 + 0x100 * i as u32;
+        let (mut same, mut explained, mut other) = (0, 0, vec![]);
+        for case in 0..600 {
+            let (a, b, c, x, y) = (rnd(4), rnd(4), rnd(4), rnd(4), rnd(4));
+            let (bv, cv, xv) = (0x20 + rnd(2) as u32, 0x20 + rnd(2) as u32, 0x20 + rnd(2) as u32);
+            let init: Vec<u32> = (0..4).map(|_| 0x20 + rnd(2) as u32).collect();
+            let prd = 2000 + rnd(3000) as u32;
+            let ops: Vec<u64> = (0..1 + rnd(5)).map(|_| rnd(3)).collect();
+            let pad = rnd(40);
+            let (mut code, isr_at) = rv_isr_code();
+            let c1_at = code.len() as u32;
+            let mut c1_code = vec![];
+            for &op in &ops {
+                match op {
+                    0 => c1_code.extend_from_slice(&LOAD),
+                    1 => c1_code.extend_from_slice(&STORE),
+                    _ => c1_code.extend_from_slice(&st(6, 7)),
+                }
+            }
+            for _ in 0..pad {
+                c1_code.extend_from_slice(&LOAD);
+            }
+            let back = (-(c1_code.len() as i32 + 6) / 2) as u16;
+            c1_code.extend_from_slice(&[0x60, 0xff, 0x00, 0x20, back as u8, (back >> 8) as u8]);
+            code.extend_from_slice(&c1_code);
+            let lens: Vec<u32> = (0..80).map(|_| 1 + rnd(30_000) as u32).collect();
+            let mk = |skip: bool| {
+                let (cpu, mut soc) = rv_isr_machine(&code, isr_at, prd, &[(1, word(y) + 544), (5, word(x) + 128), (3, xv)], skip);
+                for i in 0..4 {
+                    soc.write32(word(i), init[i as usize]);
+                }
+                let mut c1 = Cpu::new(XIP_BASE + c1_at);
+                c1.core_id = 1;
+                c1.jit_on = true;
+                (c1.regs[1], c1.regs[5], c1.regs[3], c1.regs[6], c1.regs[7]) = (word(a) + 544, word(b) + 128, bv, word(c), cv);
+                (cpu, soc, Some(c1), false)
+            };
+            let mut ms = [mk(true), mk(false)];
+            let mut differs = false;
+            for &n in &lens {
+                for (cpu, soc, c1, t) in ms.iter_mut() {
+                    run_dual(c1, soc, n, 1 << 20, true, |s, k| run_blocks(cpu, s, k, t)).unwrap();
+                }
+                let st = |m: &(Cpu, Soc, Option<Cpu>, bool)| {
+                    let c1 = m.2.as_ref().unwrap();
+                    (m.0.pc, m.0.regs, m.0.insn_count, m.0.plain_state(), c1.pc, c1.regs, c1.insn_count, c1.plain_state(), m.1.periph.cycles, (0..4).map(|i| m.1.ram.read32(word(i) - RAM_BASE)).collect::<Vec<_>>())
+                };
+                if st(&ms[0]) != st(&ms[1]) {
+                    differs = true;
+                    break;
+                }
+            }
+            // what B1 predicts: the handler stores another value to a word core 1's round stores
+            // before it reads it (or never reads)
+            let mut blind = vec![];
+            let mut read = vec![];
+            for &op in &ops {
+                match op {
+                    0 => read.push(a),
+                    1 if !read.contains(&b) => blind.push((b, bv)),
+                    2 if !read.contains(&c) => blind.push((c, cv)),
+                    _ => {}
+                }
+            }
+            if pad > 0 {
+                read.push(a);
+            }
+            let b1 = blind.iter().any(|&(w, v)| w == x && v != xv);
+            if !differs {
+                same += 1;
+            } else if b1 {
+                explained += 1;
+            } else {
+                other.push(case);
+            }
+        }
+        assert!(explained == 0 && other.is_empty(), "{same} the same; {explained} differ where core 1 stores a word it does not read; others: {other:?}");
+    }
+
+    /// T10: core 1 asleep (or polling) with a TIMER5 interrupt of its own bank; cpu0 polling.
+    #[test]
+    fn core_1_woken_by_its_own_interrupt_after_skips_past_the_slices() {
+        const MINE: u32 = RAM_BASE + 0x3000;
+        for asleep in [true, false] {
+            let mut code = vec![];
+            for _ in 0..300 {
+                code.extend_from_slice(&LOAD);
+            }
+            let back = (-(300 * 4 + 6) / 2i32) as u16;
+            code.extend_from_slice(&[0x60, 0xff, 0x00, 0x20, back as u8, (back >> 8) as u8]);
+            let c1_at = code.len() as u32;
+            if asleep {
+                code.extend_from_slice(&[0x01, 0x00, 0x60, 0xff, 0x00, 0x20, 0xfc, 0xff]);
+            } else {
+                code.extend_from_slice(&[LOAD.as_slice(), &[0x60, 0xff, 0x00, 0x20, 0xfb, 0xff]].concat());
+            }
+            let isr_at = code.len() as u32;
+            code.extend_from_slice(&st(6, 7));
+            code.extend_from_slice(&add1(4));
+            code.extend_from_slice(&[0x81, 0x00]);
+            let mut total = 0;
+            for prd in (1500..2500).step_by(37) {
+                let both = |skip: bool| {
+                    let (mut cpu, mut soc) = machine(&code, &[(1, RAM_BASE + 0x1000 + 544)], skip);
+                    soc.write32(0x1eef300 + 7 * 4, 0x3 << 28); // TIMER5 in core 1's bank only
+                    soc.write32(VEC_BASE + 4 * 63, XIP_BASE + isr_at);
+                    soc.write32(0x10908, prd);
+                    soc.write32(0x10900, 1);
+                    cpu.jit_on = true;
+                    let mut c1 = Cpu::new(XIP_BASE + c1_at);
+                    c1.core_id = 1;
+                    c1.jit_on = true;
+                    c1.ie = true;
+                    c1.sreg_store[0] |= 0x100;
+                    (c1.regs[1], c1.regs[6], c1.regs[7]) = (MINE + 544, 0x10900, 0x4001);
+                    (cpu, soc, Some(c1))
+                };
+                let (soc, c1) = two_cores_with_the_skip_and_without(both, 100, "core 1's interrupt");
+                assert!(c1.regs[4] > 3 && soc.loop_skip.skipped * 2 > soc.periph.cycles, "asleep {asleep}: {} interrupts, {} of {} skipped", c1.regs[4], soc.loop_skip.skipped, soc.periph.cycles);
+                assert_eq!(soc.cpu1_idle, asleep);
+                total += c1.regs[4];
+            }
+            eprintln!("asleep {asleep}: the same over 28 periods, {total} interrupts taken by core 1");
+        }
+    }
+
+    /// A chip reset drops what a skip past the slice kept for core 1's run: core 1 is held
+    /// again, and its first run after the next release is not that slice's.
+    #[test]
+    fn a_chip_reset_drops_what_a_skip_past_the_slice_kept_for_core_1() {
+        let (mut cpu, mut soc) = machine(&[0x20, 0x00].repeat(8), &[], true);
+        let mut t = false;
+        run_blocks(&mut cpu, &mut soc, 1, &mut t).unwrap(); // (the boot state taken)
+        soc.loop_skip.passed = Some((1234, 3, 100));
+        soc.reset_req = Some(crate::p33::P33::RST_SOFT);
+        run_blocks(&mut cpu, &mut soc, 4, &mut t).unwrap();
+        assert_eq!((soc.resets, soc.loop_skip.passed), (1, None));
+    }
+
+
+    // ===== review262b: the second reading of the fixes =====
+
+    /// `if ((r2 & 0) == 0) goto` back over `len` bytes of body: round again, always.
+    fn again(len: usize) -> [u8; 6] {
+        let o = (-((len + 6) as i32) / 2) as u16;
+        [0x60, 0xff, 0x00, 0x20, o as u8, (o >> 8) as u8]
+    }
+
+    /// cpu0 polling (`loads` loads of the word r1 points at, round again) with a TIMER5 handler that
+    /// acknowledges, runs `pad` loads, then `body`, and returns. A handler of some hundred
+    /// instructions is cut by a slice's end often: the look before the next slice is then made with
+    /// cpu0 inside the handler, and the probe that follows it in that slice comes after `body`.
+    fn isr_code(loads: usize, pad: usize, body: &[u8]) -> (Vec<u8>, u32) {
+        let mut code = vec![];
+        for _ in 0..loads {
+            code.extend_from_slice(&LOAD);
+        }
+        code.extend_from_slice(&again(loads * 4));
+        let isr_at = code.len() as u32;
+        code.extend_from_slice(&st(6, 7));
+        for _ in 0..pad {
+            code.extend_from_slice(&LOAD);
+        }
+        code.extend_from_slice(body);
+        code.extend_from_slice(&[0x81, 0x00]);
+        (code, isr_at)
+    }
+
+    /// Both machines run in step (as `two_cores_with_the_skip_and_without`), a difference reported
+    /// instead of asserted; Ok: the machine with the skip.
+    fn same(mut both: impl FnMut(bool) -> (Cpu, Soc, Option<Cpu>), lens: &[u32]) -> Result<Soc, String> {
+        let (mut a, mut sa, mut a1) = both(true);
+        let (mut b, mut sb, mut b1) = both(false);
+        let (mut ta, mut tb) = (false, false);
+        for (i, &n) in lens.iter().enumerate() {
+            run_dual(&mut a1, &mut sa, n, 1 << 20, true, |s, k| run_blocks(&mut a, s, k, &mut ta)).unwrap();
+            run_dual(&mut b1, &mut sb, n, 1 << 20, true, |s, k| run_blocks(&mut b, s, k, &mut tb)).unwrap();
+            let st = |c: &Cpu, c1: &Option<Cpu>, s: &Soc| {
+                let c1 = c1.as_ref().map(|x| (x.pc, x.regs, x.insn_count, x.plain_state()));
+                let ram = (0..s.ram.len() as u32).step_by(4).fold(0u64, |h, w| (h ^ s.ram.read32(w) as u64).wrapping_mul(0x100_0000_01b3));
+                (c.pc, c.regs, c.insn_count, c.plain_state(), c1, s.periph.cycles, s.paused, s.cpu1_idle, s.lock_owner, s.resets, ram)
+            };
+            let (x, y) = (st(&a, &a1, &sa), st(&b, &b1, &sb));
+            if x != y {
+                let c1 = |v: &Option<(u32, [u32; 16], u64, Option<PlainState>)>| v.map(|v| (v.0, v.2));
+                return Err(format!("call {i}: cpu0 pc/insns {:#x}/{} vs {:#x}/{}, core 1 pc/insns {:x?} vs {:x?}, cycles {} vs {}, ram same {}", x.0, x.2, y.0, y.2, c1(&x.4), c1(&y.4), x.5, y.5, x.10 == y.10));
+            }
+        }
+        assert_eq!(sb.loop_skip.probes, 0);
+        Ok(sa)
+    }
+    fn lens(calls: u32) -> Vec<u32> {
+        (0..calls).map(|i| 3000 + (i * 977) % 9000).collect()
+    }
+
+    /// Fix 1, end to end (kills: `QuietBus::store` not noting the word). Core 1's round stores a
+    /// word without loading it (the value it holds); cpu0's handler, 400 loads long, stores another
+    /// value there at its end; cpu0's round polls the word. Where a slice ends inside the handler,
+    /// the look comes before the handler's store and the probe after it.
+    #[test]
+    fn a_long_handler_changing_a_word_core_1_stores_blindly() {
+        const W: u32 = RAM_BASE + 0x2000;
+        let (mut code, isr_at) = isr_code(300, 400, &STORE);
+        let c1_at = code.len() as u32;
+        code.extend_from_slice(&[STORE.as_slice(), &[0x60, 0xff, 0x00, 0x20, 0xfb, 0xff]].concat());
+        let (mut bad, mut skipped) = (vec![], 0);
+        for prd in (3000..3400).step_by(20) {
+            let both = |skip: bool| {
+                let (cpu, mut soc) = rv_isr_machine(&code, isr_at, prd, &[(1, W + 544), (5, W + 128), (3, 0x450)], skip);
+                soc.write32(W, 0x20);
+                let mut c1 = Cpu::new(XIP_BASE + c1_at);
+                c1.core_id = 1;
+                c1.jit_on = true;
+                c1.regs[5] = W + 128;
+                c1.regs[3] = 0x20;
+                (cpu, soc, Some(c1))
+            };
+            match same(both, &lens(100)) {
+                Err(e) => bad.push((prd, e)),
+                Ok(soc) => skipped += soc.loop_skip.skipped,
+            }
+        }
+        assert!(bad.is_empty(), "differs for {} of 20 periods: {:?}", bad.len(), &bad[..bad.len().min(2)]);
+        assert!(skipped > 1_000_000, "skipped {skipped}");
+    }
+
+    /// Fix 2, end to end, both ways (kills: `core1_stands(soc) == ls.c1_was` taken out of the
+    /// probe). Core 1 held at the look and resumed by the handler's last instructions; and core 1
+    /// polling at the look and held by them.
+    #[test]
+    fn a_long_handler_resuming_or_holding_core_1_after_the_look() {
+        const MINE: u32 = RAM_BASE + 0x3000;
+        for resume in [true, false] {
+            let body = [imm32(4, if resume { 8 } else { 4 }), st(0, 4).to_vec()].concat();
+            let (mut code, isr_at) = isr_code(300, 400, &body);
+            let c1_at = code.len() as u32;
+            if resume {
+                for _ in 0..200000 {
+                    code.extend_from_slice(&LOAD);
+                }
+                code.extend_from_slice(&[0x60, 0xff, 0x00, 0x20, 0xfd, 0xff]);
+            } else {
+                code.extend_from_slice(&[LOAD.as_slice(), &[0x60, 0xff, 0x00, 0x20, 0xfb, 0xff]].concat());
+            }
+            let mut bad = vec![];
+            for prd in (3000..3400).step_by(20) {
+                let both = |skip: bool| {
+                    let (cpu, mut soc) = rv_isr_machine(&code, isr_at, prd, &[(1, RAM_BASE + 0x1000 + 544), (0, 0x1eee004)], skip);
+                    soc.paused[1] = resume;
+                    soc.cpu1_released_once = true;
+                    let mut c1 = Cpu::new(XIP_BASE + c1_at);
+                    c1.core_id = 1;
+                    c1.jit_on = true;
+                    c1.regs[1] = MINE + 544;
+                    (cpu, soc, Some(c1))
+                };
+                match same(both, &lens(100)) {
+                    Err(e) => bad.push((prd, e)),
+                    Ok(soc) => assert!(soc.loop_skip.skipped > 10_000 && soc.core_paused(1) != resume, "skipped {}", soc.loop_skip.skipped),
+                }
+            }
+            assert!(bad.is_empty(), "resume {resume}: differs for {} of 20 periods: {:?}", bad.len(), &bad[..bad.len().min(2)]);
+        }
+    }
+
+    /// Fix 5, without injection (kills: `k == SLICE` taken out of the look's condition). Core 1
+    /// holds the hardware lock through `work` instructions, releases it and polls in a round of 201;
+    /// cpu0 polls in a round of 51 (its skips inside a slice pay, so its probes do not back off) and
+    /// its TIMER5 handler takes the lock. The first interrupt (cycle 9600, in the slice that begins
+    /// when the first look's wait is over, so no look is made before that slice) finds the lock
+    /// held: core 1 runs to its `lockclr`, and what is left of the slice is cpu0's, with core 1
+    /// polling. Where that is less than core 1's round, its run after it ends inside the round.
+    #[test]
+    fn what_is_left_of_a_slice_after_a_real_lock_wait_gets_no_look() {
+        const MINE: u32 = RAM_BASE + 0x3000;
+        let body = [LOCKSET, LOCKCLR].concat();
+        let (code0, isr_at) = isr_code(50, 0, &body);
+        let (mut bad, mut waited, mut short) = (vec![], 0, 0);
+        for work in (9650..10300).step_by(13) {
+            let mut code = code0.clone();
+            let c1_at = code.len() as u32;
+            for _ in 0..work {
+                code.extend_from_slice(&NOP);
+            }
+            code.extend_from_slice(&LOCKCLR);
+            let poll_at = code.len() as u32;
+            for _ in 0..200 {
+                code.extend_from_slice(&LOAD);
+            }
+            code.extend_from_slice(&again(800));
+            let both = |skip: bool| {
+                let (cpu, mut soc) = rv_isr_machine(&code, isr_at, 240, &[(1, RAM_BASE + 0x1000 + 544)], skip);
+                soc.lock_owner = Some(1);
+                let mut c1 = Cpu::new(XIP_BASE + c1_at);
+                c1.core_id = 1;
+                c1.jit_on = true;
+                c1.regs[1] = MINE + 544;
+                (cpu, soc, Some(c1))
+            };
+            // (the scenario is the one meant: without the skip, core 1 gets the lock's hand-over in
+            // the slice of the first interrupt and is polling at that call's end)
+            let (mut b, mut sb, mut b1) = both(false);
+            let mut tb = false;
+            run_dual(&mut b1, &mut sb, 8192, 1 << 20, true, |s, k| run_blocks(&mut b, s, k, &mut tb)).unwrap();
+            assert!(sb.lock_owner == Some(1), "work {work}: the lock still held after 8192");
+            let mut ks = vec![];
+            run_dual(&mut b1, &mut sb, 8192, 1 << 20, true, |s, k| {
+                ks.push(k);
+                run_blocks(&mut b, s, k, &mut tb)
+            })
+            .unwrap();
+            let left = ks.iter().copied().filter(|&k| k != SLICE).min();
+            waited += left.is_some() as u32;
+            short += left.is_some_and(|k| k < 201) as u32;
+            assert!(sb.lock_owner.is_none() && b1.as_ref().unwrap().pc >= XIP_BASE + poll_at, "work {work}: core 1 polls after the hand-over");
+            if let Err(e) = same(both, &[8192; 6]) {
+                bad.push((work, left, e));
+            }
+        }
+        assert!(waited >= 20 && short >= 5, "{waited} machines with a hand-over inside a slice, {short} with less than core 1's round left of it");
+        assert!(bad.is_empty(), "differs for {} of 50: {:?}", bad.len(), &bad[..bad.len().min(3)]);
+    }
+
+    /// The probe's rule that cpu0's rounds store to none of core 1's words, end to end (kills:
+    /// `!ls.log.iter().any(..)` taken out). Both cores take and free the same byte lock in their
+    /// rounds (`testset; ifeq goto` back; the word cleared). Each round leaves the byte as it was,
+    /// and a look made while cpu0 does not hold it finds core 1 quiet; but a slice that ends with
+    /// cpu0 holding it has core 1 spin instead of going round.
+    #[test]
+    fn both_cores_taking_one_byte_lock_in_their_rounds() {
+        let cpu0 = [&testset(2)[..], &IFEQ_BACK, &[NOP; 30].concat(), &st(1, 0), &[NOP; 60].concat(), &goto_r(6)].concat();
+        let c1_at = cpu0.len() as u32;
+        let code = [&cpu0[..], &testset(2), &IFEQ_BACK, &[NOP; 20].concat(), &st(1, 0), &goto_r(6)].concat();
+        let both = |skip: bool| {
+            let (mut cpu, soc) = machine(&code, &[(1, WORD), (2, WORD), (6, XIP_BASE)], skip);
+            cpu.jit_on = true;
+            let mut c1 = Cpu::new(XIP_BASE + c1_at);
+            c1.core_id = 1;
+            c1.jit_on = true;
+            (c1.regs[1], c1.regs[2], c1.regs[6]) = (WORD, WORD, XIP_BASE + c1_at);
+            (cpu, soc, Some(c1))
+        };
+        let soc = same(both, &lens(200)).unwrap();
+        assert!(soc.loop_skip.hits > 10, "cpu0's round found {} times", soc.loop_skip.hits);
+    }
+
+    const RB_CASES: u32 = 100;
+
+    /// Random two-core machines with a handler long enough to be cut by a slice's end, whose last
+    /// instructions store to the words core 1's round uses, hold core 1 or resume it; core 1 in a
+    /// random round, asleep, busy first, or held from the start.
+    #[test]
+    fn random_two_core_machines_with_long_handlers() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let word = |i: u64| RAM_BASE + 0x2000 + 0x100 * i as u32;
+        let (mut bad, mut skipped, mut past) = (vec![], 0u64, 0);
+        for case in 0..RB_CASES {
+            let (a, b, c, y) = (rnd(4), rnd(4), rnd(4), rnd(4));
+            let (bv, cv) = (0x20 + rnd(2) as u32, 0x20 + rnd(2) as u32);
+            let init: Vec<u32> = (0..4).map(|_| 0x20 + rnd(2) as u32).collect();
+            let prd = 150 + rnd(900) as u32;
+            let mut body = vec![];
+            for _ in 0..rnd(4) {
+                match rnd(5) {
+                    0 | 1 => body.extend_from_slice(&[imm32(5, word(rnd(4)) + 128), imm32(3, 0x20 + rnd(2) as u32), STORE.to_vec()].concat()),
+                    2 => body.extend_from_slice(&[imm32(4, 4), st(0, 4).to_vec()].concat()),
+                    3 => body.extend_from_slice(&[imm32(4, 8), st(0, 4).to_vec()].concat()),
+                    _ => body.extend_from_slice(&LOAD),
+                }
+            }
+            let (mut code, isr_at) = isr_code(20 + rnd(300) as usize, rnd(600) as usize, &body);
+            let shape = rnd(6);
+            let c1_at = code.len() as u32;
+            if shape == 2 {
+                for _ in 0..rnd(40_000) {
+                    code.extend_from_slice(&NOP);
+                }
+            }
+            let mut c1_code = vec![];
+            if shape == 1 {
+                c1_code.extend_from_slice(&[0x01, 0x00]);
+            }
+            for _ in 0..1 + rnd(5) {
+                match rnd(3) {
+                    0 => c1_code.extend_from_slice(&LOAD),
+                    1 => c1_code.extend_from_slice(&STORE),
+                    _ => c1_code.extend_from_slice(&st(6, 7)),
+                }
+            }
+            for _ in 0..rnd(3) * rnd(120) {
+                c1_code.extend_from_slice(&LOAD);
+            }
+            c1_code.extend_from_slice(&again(c1_code.len()));
+            code.extend_from_slice(&c1_code);
+            let lens: Vec<u32> = (0..60).map(|_| 1 + rnd(30_000) as u32).collect();
+            let both = |skip: bool| {
+                let (cpu, mut soc) = rv_isr_machine(&code, isr_at, prd, &[(1, word(y) + 544), (0, 0x1eee004)], skip);
+                for i in 0..4 {
+                    soc.write32(word(i), init[i as usize]);
+                }
+                soc.paused[1] = shape == 3;
+                soc.cpu1_released_once = true;
+                let mut c1 = Cpu::new(XIP_BASE + c1_at);
+                c1.core_id = 1;
+                c1.jit_on = true;
+                (c1.regs[1], c1.regs[5], c1.regs[3], c1.regs[6], c1.regs[7]) = (word(a) + 544, word(b) + 128, bv, word(c), cv);
+                (cpu, soc, Some(c1))
+            };
+            match same(both, &lens) {
+                Err(e) => bad.push((case, shape, e)),
+                Ok(soc) => {
+                    skipped += soc.loop_skip.skipped;
+                    past += (soc.loop_skip.skipped * 2 > soc.periph.cycles) as u32;
+                }
+            }
+        }
+        eprintln!("rb random: {} differ of {RB_CASES}; {past} machines with more than half their cycles skipped; {skipped} cycles skipped in all", bad.len());
+        assert!(bad.is_empty(), "{} differ: {:?}", bad.len(), &bad[..bad.len().min(3)]);
+        assert!(past > RB_CASES / 15);
+    }
+
+    /// Rules of the look that no scenario here reaches (kills: `idle` or `hw_lock` not ending the
+    /// dry run in `QuietBus`; the second word of an unaligned store not noted): core 1 standing
+    /// before an `idle` (it would sleep) or a `lockset` is not quiet, and a word store at +2 notes
+    /// both words it reaches into.
+    #[test]
+    fn core_1_before_an_idle_or_a_lock_is_not_quiet_and_an_unaligned_store_notes_both_words() {
+        const W: u32 = RAM_BASE + 0x2000;
+        let look = |body: &[u8], r5: u32| {
+            let code = [body, &again(body.len())].concat();
+            let (_, mut soc) = machine(&code, &[], true);
+            let mut c1 = Cpu::new(XIP_BASE);
+            c1.core_id = 1;
+            (c1.regs[5], c1.regs[3]) = (r5, 0);
+            core1_quiet(&mut c1, &mut soc, 5000);
+            assert!(!soc.cpu1_idle && soc.lock_owner.is_none() && c1.pc == XIP_BASE, "undone");
+            (soc.loop_skip.beyond > 0, soc.loop_skip.c1_words.clone())
+        };
+        assert!(!look(&[0x01, 0x00], 0).0, "before an idle");
+        assert!(!look(&[LOCKSET, LOCKCLR].concat(), 0).0, "before a lockset");
+        assert_eq!(look(&STORE, W + 2 + 128), (true, vec![(W - RAM_BASE, 0), (W + 4 - RAM_BASE, 0)]), "a word stored at +2");
+    }
+
+
+    // (these two use the helpers of tests_passing_at_33120ac.rs: again, isr_code, same, lens)
+
+    /// NOT a rule of the PR at 33120ac (fails there): cpu0 held (C0_CON bit 2) after the look. Its
+    /// handler holds cpu0 itself; the hold is acted on at the next slice (`run_dual`), so cpu0 runs
+    /// the slice out, back in its polling round, and a skip past the slice runs it through slices
+    /// in which it would have stood still.
+    #[test]
+    fn cpu0_held_after_the_look() {
+        const MINE: u32 = RAM_BASE + 0x3000;
+        let body = [imm32(4, 4), st(0, 4).to_vec()].concat();
+        let (mut code, isr_at) = isr_code(300, 400, &body);
+        let c1_at = code.len() as u32;
+        code.extend_from_slice(&[LOAD.as_slice(), &[0x60, 0xff, 0x00, 0x20, 0xfb, 0xff]].concat());
+        let mut bad = vec![];
+        for prd in (3000..3400).step_by(20) {
+            let both = |skip: bool| {
+                let (cpu, mut soc) = rv_isr_machine(&code, isr_at, prd, &[(1, RAM_BASE + 0x1000 + 544), (0, 0x1eee000)], skip);
+                soc.cpu1_released_once = true;
+                let mut c1 = Cpu::new(XIP_BASE + c1_at);
+                c1.core_id = 1;
+                c1.jit_on = true;
+                c1.regs[1] = MINE + 544;
+                (cpu, soc, Some(c1))
+            };
+            match same(both, &lens(100)) {
+                Err(e) => bad.push((prd, e)),
+                Ok(soc) => assert!(soc.core_paused(0)),
+            }
+        }
+        assert!(bad.is_empty(), "differs for {} of 20 periods: {:?}", bad.len(), &bad[..bad.len().min(2)]);
+    }
+
+
+    /// NOT a rule of the PR at 33120ac (fails there): a word core 1's round loads through the XIP
+    /// window is not checked again at the skip. Injected: the word is changed between the look and
+    /// the probe (the runner's closure, at the first slice of a call, in both machines; on the chip,
+    /// cpu0 programming the flash in the part of a slice it runs before its probe: inside a handler
+    /// or a `rep` the slice's end cut, which is where `rb_a_long_handler_*` reach the look).
+    #[test]
+    fn a_flash_word_core_1_polls_changed_between_the_look_and_the_probe() {
+        let mut code = vec![];
+        for _ in 0..300 {
+            code.extend_from_slice(&LOAD);
+        }
+        code.extend_from_slice(&again(1200));
+        let c1_at = code.len() as u32;
+        // core 1: r2 = [flash word]; while ((r2 & 0x20) == 0) again; then 4000 loads and a spin
+        code.extend_from_slice(&[LOAD.as_slice(), &[0x60, 0xff, 0x20, 0x20, 0xfb, 0xff]].concat());
+        for _ in 0..4000 {
+            code.extend_from_slice(&LOAD);
+        }
+        code.extend_from_slice(&[0x60, 0xff, 0x00, 0x20, 0xfd, 0xff]);
+        while code.len() % 4 != 0 {
+            code.push(0);
+        }
+        let data_at = code.len();
+        code.extend_from_slice(&[0; 8]);
+        let mk = |skip: bool| {
+            let (mut cpu, soc) = machine(&code, &[(1, RAM_BASE + 0x1000 + 544)], skip);
+            cpu.jit_on = true;
+            let mut c1 = Cpu::new(XIP_BASE + c1_at);
+            c1.core_id = 1;
+            c1.jit_on = true;
+            c1.regs[1] = XIP_BASE + data_at as u32 + 544;
+            (cpu, soc, Some(c1), false)
+        };
+        let mut ms = [mk(true), mk(false)];
+        let mut first = None;
+        for call in 0..8 {
+            for (cpu, soc, c1, t) in ms.iter_mut() {
+                let mut inject = call == 4;
+                run_dual(c1, soc, 8192, 1 << 20, true, |s, k| {
+                    if std::mem::take(&mut inject) {
+                        s.xip[data_at] = 0x20;
+                    }
+                    run_blocks(cpu, s, k, t)
+                })
+                .unwrap();
+            }
+            let st = |m: &(Cpu, Soc, Option<Cpu>, bool)| {
+                let c1 = m.2.as_ref().unwrap();
+                (m.0.pc, m.0.insn_count, m.1.periph.cycles, c1.pc - XIP_BASE - c1_at, c1.insn_count)
+            };
+            if first.is_none() && st(&ms[0]) != st(&ms[1]) {
+                first = Some((call, st(&ms[0]), st(&ms[1])));
+            }
+        }
+        assert!(ms[0].1.loop_skip.skipped > 30_000);
+        assert!(first.is_none(), "first difference (call; with the skip, without: cpu0 pc, insns, cycles, core 1 offset, insns) {first:?}");
     }
 
     #[test]

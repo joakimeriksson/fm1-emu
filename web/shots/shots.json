@@ -11,6 +11,9 @@
 "adrift": {
 "v": "e550d094"
 },
+"affine": {
+"v": "42dc2b8b"
+},
 "afterimages": {
 "v": "93e3d524"
 },
@@ -18,7 +21,7 @@
 "v": "562c5f66"
 },
 "aisling": {
-"v": "0c1b3b04"
+"v": "55698a1b"
 },
 "aislingfx1": {
 "v": "f2bfabfb"
@@ -45,22 +48,22 @@
 "v": "11a340d3"
 },
 "araminta": {
-"v": "8f2b203f"
+"v": "6520304f"
 },
 "arctic": {
-"v": "bebe0cf3"
+"v": "f678b986"
 },
 "arcturus": {
 "v": "7b1b0988"
 },
 "argo": {
-"v": "6e14f6f7"
+"v": "6097887d"
 },
 "arpattack": {
 "v": "ca0dd4b7"
 },
 "arpwav09": {
-"v": "3f9b3203"
+"v": "8d2a9c9c"
 },
 "artihive": {
 "v": "be9e7b1d"
@@ -101,11 +104,17 @@
 "baile": {
 "v": "0ec8b1bf"
 },
+"barkep": {
+"v": "63c5fe90"
+},
 "basssomething2": {
 "v": "05d3aa1b"
 },
 "bb1": {
 "v": "39b54835"
+},
+"bbbob": {
+"v": "28e1a5f8"
 },
 "bbljambox": {
 "v": "1d8a42ef"
@@ -127,6 +136,15 @@
 },
 "bigorna": {
 "v": "9fd7c878"
+},
+"bigscreenbirdsoftheworld": {
+"v": "8c5b1491"
+},
+"bigscreenclassical": {
+"v": "6ace1b37"
+},
+"bigscreensfx": {
+"v": "57182cfb"
 },
 "blop": {
 "v": "2414bb87"
@@ -165,7 +183,7 @@
 "v": "10d181b5"
 },
 "caravel": {
-"v": "b189b3e4"
+"v": "acb28568"
 },
 "carnac": {
 "v": "b17d7c93",
@@ -207,10 +225,22 @@
 "v": "817f5813"
 },
 "coastline": {
-"v": "d7412924"
+"v": "6e16c0c2"
+},
+"coldcase": {
+"v": "2d107510"
 },
 "collapse": {
 "v": "1efb60f4"
+},
+"comeandplay": {
+"v": "c434f79b"
+},
+"compas": {
+"v": "0f0c1d23"
+},
+"composer": {
+"v": "c362f1d9"
 },
 "conductor": {
 "v": "1fec1bce"
@@ -219,13 +249,16 @@
 "v": "109f238e"
 },
 "coralflower": {
-"v": "c7fecd33"
+"v": "a11af333"
 },
 "cord": {
 "v": "005a3cac"
 },
 "cozyfm1games": {
 "v": "d731922a"
+},
+"crescent": {
+"v": "de19db9c"
 },
 "cs1": {
 "v": "11bb31bd"
@@ -257,6 +290,9 @@
 "daurade": {
 "v": "841cde9d"
 },
+"davidschoirs": {
+"v": "2321a6a7"
+},
 "dayvx": {
 "v": "4ba13b5e"
 },
@@ -281,8 +317,11 @@
 "dinghy": {
 "v": "5e222e90"
 },
+"doublerainbow": {
+"v": "8316dd61"
+},
 "dp3oyb": {
-"v": "44c7783f"
+"v": "015349c0"
 },
 "dream": {
 "v": "2ffb083d"
@@ -294,16 +333,16 @@
 "v": "31805f77"
 },
 "dub": {
-"v": "7971ee83"
+"v": "174c5b88"
 },
 "dubbox": {
 "v": "aad3646f"
 },
 "dubplate": {
-"v": "94b0bcf6"
+"v": "074256bd"
 },
 "duell": {
-"v": "5558d1ef"
+"v": "1ea7ac33"
 },
 "dungeontracker": {
 "v": "88d5f552"
@@ -320,11 +359,17 @@
 "emb": {
 "v": "de48d10a"
 },
+"emeraldym": {
+"v": "cf20afb5"
+},
 "estampie": {
 "v": "d91d039a"
 },
 "etch": {
 "v": "3577dbe1"
+},
+"evenkeelfm1": {
+"v": "c6a28356"
 },
 "evilgenius": {
 "v": "e3b0e6b3"
@@ -342,10 +387,13 @@
 "v": "de6d767b"
 },
 "felucca8": {
-"v": "6e14f6f7"
+"v": "6097887d"
 },
 "fernbedienung": {
 "v": "81d9d09e"
+},
+"fiendbox": {
+"v": "a0285ea0"
 },
 "fikhs": {
 "v": "34dd6e73"
@@ -357,7 +405,7 @@
 "v": "e54357d4"
 },
 "flat20": {
-"v": "35f7d20a"
+"v": "44c1cc0d"
 },
 "flyfish": {
 "v": "2c5e34b8"
@@ -412,7 +460,7 @@
 "v": "7fdcd66a"
 },
 "fm1tonic": {
-"v": "d8975f60"
+"v": "6304a9e3"
 },
 "fm1trax": {
 "v": "2a5664bd"
@@ -445,6 +493,9 @@
 "fmkick": {
 "v": "9828e1fd"
 },
+"fmlab": {
+"v": "9e7fe900"
+},
 "fmlarynx": {
 "v": "bdc89148"
 },
@@ -458,7 +509,7 @@
 "v": "06f41894"
 },
 "frasil": {
-"v": "a0939f6b"
+"v": "2c6e9082"
 },
 "freitakt": {
 "v": "10327c8e"
@@ -493,6 +544,9 @@
 "glyphboxfm1pocket": {
 "v": "d8180ea0"
 },
+"gm1": {
+"v": "f2cc495f"
+},
 "golana": {
 "v": "039a67df"
 },
@@ -512,7 +566,7 @@
 "v": "51101dbd"
 },
 "guru600": {
-"v": "0260cfde"
+"v": "5fca54f1"
 },
 "gwaan1": {
 "v": "689266ce"
@@ -524,7 +578,7 @@
 "v": "0d2aada6"
 },
 "hawkchua": {
-"v": "23572c7f"
+"v": "b014d1ea"
 },
 "hera": {
 "v": "4f8cfd22"
@@ -538,8 +592,11 @@
 "hungrytravis": {
 "v": "63bcc5a3"
 },
+"hv30390saciddreambox": {
+"v": "499dd238"
+},
 "hyp1": {
-"v": "dde7854c"
+"v": "4c3eb265"
 },
 "insertcoin": {
 "v": "5ded4ecf"
@@ -559,8 +616,11 @@
 "jangada": {
 "v": "8fbd3ff5"
 },
+"jekyllhyde": {
+"v": "abd0c2f1"
+},
 "jiant": {
-"v": "ceecf102"
+"v": "45b047c8"
 },
 "jp8103fp": {
 "v": "c0af30a0"
@@ -578,7 +638,7 @@
 "v": "26d8487b"
 },
 "kicksidesidekick": {
-"v": "9697ac24"
+"v": "aabff4bb"
 },
 "kitten": {
 "v": "c782835d"
@@ -589,11 +649,14 @@
 "klpdarkvave": {
 "v": "a43c63dc"
 },
+"klpmusicbank": {
+"v": "9541f898"
+},
 "kriechstrom": {
 "v": "457e4699"
 },
 "krisjangle": {
-"v": "d0d8a33c"
+"v": "1450e842"
 },
 "kubyzbreaker": {
 "v": "1f077566"
@@ -602,16 +665,16 @@
 "v": "18bb6708"
 },
 "kwasub": {
-"v": "a3d2ed99"
+"v": "a2076f47"
 },
 "loafbreaker": {
-"v": "47ed546e"
+"v": "f3fe4ad5"
 },
 "lofm1": {
-"v": "322891cf"
+"v": "d86e2c26"
 },
 "loom": {
-"v": "31672218"
+"v": "18d221ce"
 },
 "loomfm1": {
 "v": "5e225cc4"
@@ -623,7 +686,7 @@
 "v": "c795500a"
 },
 "lrry": {
-"v": "fa20ff90"
+"v": "b399283f"
 },
 "lumen": {
 "v": "782c8afe"
@@ -638,13 +701,13 @@
 "v": "b040e64f"
 },
 "manifold": {
-"v": "776b5c64"
+"v": "0604af87"
 },
 "manta": {
 "v": "f57dcbdc"
 },
 "matryoshka": {
-"v": "0e665ba5"
+"v": "9e8faf3e"
 },
 "mb1": {
 "v": "8c800251"
@@ -694,6 +757,9 @@
 },
 "modelar": {
 "v": "e71daea2"
+},
+"modular1": {
+"v": "d8200464"
 },
 "modularcompagnonfm1": {
 "v": "9e2bc2b3"
@@ -750,16 +816,13 @@
 "v": "c059f544"
 },
 "mvaneyard": {
-"v": "58abe917"
+"v": "1d4698d6"
 },
 "mvave-v15": {
 "v": "933e6464"
 },
 "mvsynth2": {
 "v": "a78045d5"
-},
-"mworm": {
-"v": "78112c3c"
 },
 "nachtfahrt": {
 "v": "641c2e2c"
@@ -783,7 +846,7 @@
 "v": "b8e259d9"
 },
 "noeulim": {
-"v": "2a02c250"
+"v": "f41e8154"
 },
 "noizdemons": {
 "v": "980ecb50"
@@ -792,10 +855,10 @@
 "v": "ef63fb2b"
 },
 "nyma": {
-"v": "9997b6d0"
+"v": "d2264fa7"
 },
 "obervave": {
-"v": "f1124ccc"
+"v": "9ef514ae"
 },
 "obscuraline": {
 "v": "4a47f15f"
@@ -816,16 +879,25 @@
 "v": "cce7ead3"
 },
 "openvalive": {
-"v": "142fdc49"
+"v": "de3f99de"
+},
+"oplbendtracker": {
+"v": "5895e009"
 },
 "opn1": {
 "v": "36cae6bc"
+},
+"optimist": {
+"v": "6b2baae3"
 },
 "orbit": {
 "v": "25a5c602"
 },
 "orbita": {
 "v": "543ad737"
+},
+"organvave": {
+"v": "5bf3670a"
 },
 "orgigs": {
 "v": "68510824"
@@ -845,6 +917,9 @@
 "perf1": {
 "v": "d5c01d9c"
 },
+"perilcrosser": {
+"v": "1af4b1ec"
+},
 "petal": {
 "v": "034a7c7e"
 },
@@ -859,6 +934,9 @@
 },
 "playa": {
 "v": "228a3a89"
+},
+"playloopfm": {
+"v": "55945af4"
 },
 "plissken": {
 "v": "699ef046"
@@ -889,7 +967,7 @@
 "v": "2160198b"
 },
 "quantumgammawave": {
-"v": "56c6bd51"
+"v": "3a9f2d61"
 },
 "quartet": {
 "v": "57e06531"
@@ -899,6 +977,9 @@
 },
 "quest": {
 "v": "dcb08e12"
+},
+"r10groove": {
+"v": "67580a06"
 },
 "rainbow": {
 "v": "4b4e3920"
@@ -925,10 +1006,10 @@
 "v": "38b7c0a2"
 },
 "remotefm1": {
-"v": "2fd5a41f"
+"v": "3d0bd8b4"
 },
 "rhinotiger": {
-"v": "85c2d6d7"
+"v": "1cca7c0f"
 },
 "rhythmer": {
 "v": "a02812c1"
@@ -936,11 +1017,20 @@
 "rhytmsec1": {
 "v": "63bf8a5d"
 },
+"rickwright": {
+"v": "f15689df"
+},
+"roboseq": {
+"v": "dd0674d3"
+},
+"roosterbb1": {
+"v": "34ace4d9"
+},
 "ruido": {
-"v": "c9e41349"
+"v": "07a5423d"
 },
 "rupture": {
-"v": "62823a9a"
+"v": "f5496786"
 },
 "s1vave": {
 "v": "723a3779"
@@ -958,7 +1048,7 @@
 "v": "fdacf278"
 },
 "seamonsterchoir": {
-"v": "a9c8f395"
+"v": "4f2ef350"
 },
 "sebastian": {
 "v": "54364484"
@@ -1015,13 +1105,16 @@
 "v": "020dd738"
 },
 "sm87": {
-"v": "9c80b33e"
+"v": "34f54cc9"
 },
 "smileyface": {
 "v": "cb729bf5"
 },
 "somewhereelse": {
 "v": "a69c47f1"
+},
+"soundplant": {
+"v": "aee72fed"
 },
 "spampy": {
 "v": "07bb7e62"
@@ -1041,8 +1134,14 @@
 "stallion": {
 "v": "f9e18815"
 },
+"stardistroyer": {
+"v": "ec9305eb"
+},
+"starfish": {
+"v": "b26db9af"
+},
 "strangersynth": {
-"v": "905ab7ce"
+"v": "57c94bab"
 },
 "sy1": {
 "v": "03028526"
@@ -1069,10 +1168,16 @@
 "v": "ad05bb70"
 },
 "textura": {
-"v": "a685449f"
+"v": "dfdbe26c"
+},
+"tomba1": {
+"v": "f800e2ed"
 },
 "tonitor": {
 "v": "1dd503f7"
+},
+"tono": {
+"v": "c71af0d9"
 },
 "trapstationos": {
 "v": "3e3b16ec"
@@ -1086,6 +1191,9 @@
 "tuna": {
 "v": "cf2022f9"
 },
+"twirl": {
+"v": "de63db20"
+},
 "u0u": {
 "v": "c0d37d64"
 },
@@ -1095,6 +1203,9 @@
 "valle": {
 "v": "311263b8"
 },
+"vavehero": {
+"v": "80a7b571"
+},
 "vector37": {
 "v": "3cd1712e"
 },
@@ -1103,6 +1214,9 @@
 },
 "vesper": {
 "v": "c521f0fe"
+},
+"vibemachinebeatedition": {
+"v": "957937e0"
 },
 "viber": {
 "v": "0d01385e"
@@ -1124,6 +1238,9 @@
 },
 "wanderer": {
 "v": "15288a24"
+},
+"wavegraphfm1": {
+"v": "af006952"
 },
 "waveloop": {
 "v": "fdfc6c17"

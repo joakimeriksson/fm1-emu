@@ -375,9 +375,11 @@ pub struct State<'a> {
     pub turning: &'a [u32; 8],
 }
 
-/// LED fraction -> brightness: a fully lit LED is on ~1 tick in 11.
+/// LED fraction -> brightness: a fully lit LED is on ~1 tick in 11. As the eye sees it (about the square root of the
+/// light), so the firmware's glow, a lit LED's ~1/24 (fm1_input.h FM1_GLOW_NS), shows as the dim light it is on the
+/// panel instead of nothing.
 fn bright(f: f32) -> f32 {
-    (f / 0.08).clamp(0.0, 1.0)
+    (f / 0.08).clamp(0.0, 1.0).sqrt()
 }
 
 pub fn draw(buf: &mut [u32], base: &[u32], st: &State, theme: &Theme) {

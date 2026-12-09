@@ -142,6 +142,16 @@ Locally, `SIGN_IDENTITY="Developer ID Application: …" tools/build_plugin.sh` t
   back when the project reopens. Exporting a file also refreshes this project-state copy.
 - **MIDI** from the host goes to the MIDI IN jack. **MIDI channel** moves channel messages to one
   channel; M-VAVE's own firmware listens on 2.
+- **Host sync** (on for a new instance, off for a project saved without it): the host's tempo goes
+  to the same jack as MIDI clock (24 ticks a quarter), for firmwares that follow an external clock.
+  When the host begins to play, start is sent at the next beat; stop when it stops, or when Host
+  sync is turned off. A host already playing when the plugin is loaded gets ticks only. Not
+  followed: the position within a bar (no Song Position), resuming where it paused (no Continue,
+  so a firmware starts its pattern over), and a locate or loop that is not a whole number of
+  quarters, after which the firmware stays off the beat. A loop with no beat inside it, entered
+  before start was sent, never sends it. Nothing is sent while a host does not process the plugin
+  (bypass, or suspending it): if it resets the plugin on coming back, the firmware gets stop (and
+  start again if the host is playing); if it does not, a stop and start made meanwhile are missed.
 - **Master** is the panel's MASTER pot, and a host parameter you can automate.
 - **CPU clock** is the emulated chip's clock: 240 MHz by default (the chip's nominal clock),
   or 120, 160, 320 or 400. Most of a firmware's cost grows with the clock, so a lower one lets a
