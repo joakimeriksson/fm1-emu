@@ -22,7 +22,7 @@
 <header class="site">
   <div class="wrap">
     <a class="brand" href="./"><span class="logo" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M2 11C4 3 6 3 8 8s4 5 6-3"/></svg></span><span class="wordmark"><b>fm1-emu</b><small>the M-VAVE FM-1 and SMK-37, emulated</small></span></a>
-    <!-- release:pill --><a class="ver" href="https://github.com/joakimeriksson/fm1-emu/releases/tag/v0.5.1" title="Release notes and downloads for 0.5.1">v0.5.1</a><!-- /release:pill -->
+    <!-- release:pill --><a class="ver" href="https://github.com/joakimeriksson/fm1-emu/releases/tag/v0.6.0" title="Release notes and downloads for 0.6.0">v0.6.0</a><!-- /release:pill -->
     <nav class="devices" aria-label="Device"><span aria-current="page">FM-1</span><a href="smk37/">SMK-37</a></nav>
     <nav class="sitenav" aria-label="Site">
       <a href="#firmwares">Firmwares</a><a href="#guide">Guide</a><a href="#plugin">DAW plugin</a><a href="dev/">Developers</a>
@@ -134,69 +134,75 @@
   <section id="release" class="release" aria-labelledby="h-release"><!-- release:section -->
   <div class="rel-top">
     <div>
-      <p class="eyebrow">Latest release · <a href="https://github.com/joakimeriksson/fm1-emu/releases/tag/v0.5.1">v0.5.1</a></p>
-      <h2 id="h-release">What's new in 0.5.1</h2>
-      <p class="rel-lead"><b>fm1-live comes for Windows</b>, <b>Polly's band and Melodee's factory sounds</b> play from their packages alone, the emulator can be <b>the newer FM-1 with its other flash chip</b>, and the page lists <b>202 firmwares</b>, refreshed from the Hub.</p>
+      <p class="eyebrow">Latest release · <a href="https://github.com/joakimeriksson/fm1-emu/releases/tag/v0.6.0">v0.6.0</a></p>
+      <h2 id="h-release">What's new in 0.6.0</h2>
+      <p class="rel-lead"><b>Any MIDI controller can be the FM-1's panel</b>, the macOS downloads run on <b>Intel Macs</b> too, the panel comes in <b>the FM-1's colours</b>, and the page lists <b>425 firmwares</b>, with pictures of their screens.</p>
     </div>
     <div class="rel-acts">
       <button type="button" class="copy" data-copy="rel-text">Copy announcement</button>
-      <a href="https://github.com/joakimeriksson/fm1-emu/releases/tag/v0.5.1">Full release notes ↗</a>
+      <a href="https://github.com/joakimeriksson/fm1-emu/releases/tag/v0.6.0">Full release notes ↗</a>
     </div>
   </div>
   <div class="rel-body">
     <div class="rel-news">
       <ul class="rel-list">
-        <li><b>fm1-live for Windows</b>: double-click it and pick a firmware; F4 opens another.</li>
-        <li><b>Lower latency</b>: 12 ms on Windows, with WASAPI exclusive mode.</li>
-        <li><b>Packages install whole</b>: Polly's band plays, and Melodee boots with its factory sounds.</li>
-        <li><b>The newer FM-1's flash chip</b>: <code>?chip=uc25hq80</code> shows which firmwares save on it.</li>
-        <li><b>202 firmwares on the page</b>, refreshed from the FM-1 Firmware Hub.</li>
-        <li><b>A faster panel</b>, drawn three to four times cheaper.</li>
-        <li><b>The FM-1 Sampler over USB</b> in <code>fm1-live --usb</code>.</li>
+        <li><b>A MIDI controller as the panel</b>, in fm1-live and the plugin: pads, knobs and keys, with MIDI learn.</li>
+        <li><b>Intel Macs</b>: the macOS plugin and fm1-live are one build for Apple silicon and Intel.</li>
+        <li><b>The FM-1's colours</b>: its six, and the emulator's grey, on the page and in fm1-live.</li>
+        <li><b>425 firmwares on the page</b>, with pictures of their screens, and a search.</li>
+        <li><b>M-VAVE's own V15</b> plays from its card.</li>
+        <li><b>A clock each firmware can keep</b>: on the page, one that needs more than the picked clock starts at its measured minimum.</li>
+        <li><b>A 3D view</b> of the synth on the page.</li>
+        <li><b>The host's tempo as MIDI clock</b> in the plugin, for firmwares that follow one.</li>
+        <li><b>Remote control</b>: another program plays and reads fm1-live over a socket.</li>
+        <li><b>Closer to the hardware</b>: core fixes measured on an FM-1.</li>
       </ul>
-      <p class="rel-thanks">Thanks to bask209, eubide and pcace.</p>
+      <p class="rel-thanks">Thanks to aarongrando, bask209, DimmKirr, eubide, jvitkauskas, osleg and zecarodil-debug.</p>
     </div>
     <div class="rel-side">
-    <!-- the release film: none yet (a YouTube link in docs/releases/v0.5.1.md shows it here) -->
+    <!-- the release film: none yet (a YouTube link in docs/releases/v0.6.0.md shows it here) -->
     <div class="dl">
       <h3>Downloads</h3>
       <div class="dl-group">
         <p><b>DAW plugin</b> <span>AU, VST3 and CLAP</span></p>
         <div class="dl-links">
-          <a class="dl-btn" href="https://github.com/joakimeriksson/fm1-emu/releases/download/v0.5.1/fm1-plugin-0.5.1-macos-arm64.zip" title="fm1-plugin-0.5.1-macos-arm64.zip"><span>macOS</span><small>Apple silicon</small></a>
-          <a class="dl-btn" href="https://github.com/joakimeriksson/fm1-emu/releases/download/v0.5.1/fm1-plugin-0.5.1-windows-x86_64.zip" title="fm1-plugin-0.5.1-windows-x86_64.zip"><span>Windows</span><small>x86-64</small></a>
+          <a class="dl-btn" href="https://github.com/joakimeriksson/fm1-emu/releases/download/v0.6.0/fm1-plugin-0.6.0-macos-universal.zip" title="fm1-plugin-0.6.0-macos-universal.zip"><span>macOS</span><small>Apple silicon and Intel</small></a>
+          <a class="dl-btn" href="https://github.com/joakimeriksson/fm1-emu/releases/download/v0.6.0/fm1-plugin-0.6.0-windows-x86_64.zip" title="fm1-plugin-0.6.0-windows-x86_64.zip"><span>Windows</span><small>x86-64</small></a>
         </div>
       </div>
       <div class="dl-group">
         <p><b>fm1-live, standalone</b> <span>a firmware in a window, with audio and MIDI in</span></p>
         <div class="dl-links">
-          <a class="dl-btn" href="https://github.com/joakimeriksson/fm1-emu/releases/download/v0.5.1/fm1-emu-0.5.1-windows-x86_64.zip" title="fm1-emu-0.5.1-windows-x86_64.zip"><span>Windows</span><small>x86-64</small><em>new</em></a>
-          <a class="dl-btn" href="https://github.com/joakimeriksson/fm1-emu/releases/download/v0.5.1/fm1-emu-0.5.1-macos-arm64.tar.gz" title="fm1-emu-0.5.1-macos-arm64.tar.gz"><span>macOS</span><small>Apple silicon</small></a>
-          <a class="dl-btn" href="https://github.com/joakimeriksson/fm1-emu/releases/download/v0.5.1/fm1-emu-0.5.1-linux-x86_64.tar.gz" title="fm1-emu-0.5.1-linux-x86_64.tar.gz"><span>Linux</span><small>x86-64</small></a>
-          <a class="dl-btn" href="https://github.com/joakimeriksson/fm1-emu/releases/download/v0.5.1/fm1-emu-0.5.1-linux-arm64.tar.gz" title="fm1-emu-0.5.1-linux-arm64.tar.gz"><span>Linux</span><small>ARM64</small></a>
+          <a class="dl-btn" href="https://github.com/joakimeriksson/fm1-emu/releases/download/v0.6.0/fm1-emu-0.6.0-windows-x86_64.zip" title="fm1-emu-0.6.0-windows-x86_64.zip"><span>Windows</span><small>x86-64</small></a>
+          <a class="dl-btn" href="https://github.com/joakimeriksson/fm1-emu/releases/download/v0.6.0/fm1-emu-0.6.0-macos-universal.tar.gz" title="fm1-emu-0.6.0-macos-universal.tar.gz"><span>macOS</span><small>Apple silicon and Intel</small></a>
+          <a class="dl-btn" href="https://github.com/joakimeriksson/fm1-emu/releases/download/v0.6.0/fm1-emu-0.6.0-linux-x86_64.tar.gz" title="fm1-emu-0.6.0-linux-x86_64.tar.gz"><span>Linux</span><small>x86-64</small></a>
+          <a class="dl-btn" href="https://github.com/joakimeriksson/fm1-emu/releases/download/v0.6.0/fm1-emu-0.6.0-linux-arm64.tar.gz" title="fm1-emu-0.6.0-linux-arm64.tar.gz"><span>Linux</span><small>ARM64</small></a>
         </div>
       </div>
-      <p class="dl-note">The downloads are not signed: <a href="https://github.com/joakimeriksson/fm1-emu/releases/tag/v0.5.1">the release notes</a> say how to
+      <p class="dl-note">The downloads are not signed: <a href="https://github.com/joakimeriksson/fm1-emu/releases/tag/v0.6.0">the release notes</a> say how to
         open them on macOS and Windows.</p>
     </div>
     </div>
   </div>
   <details class="rel-copy">
     <summary>The announcement as text</summary>
-    <textarea id="rel-text" readonly rows="16" aria-label="Announcement text for 0.5.1">FM-1 Emulator 0.5.1: the M-VAVE FM-1 pocket synth, emulated in the browser, in your DAW and on the desktop.
+    <textarea id="rel-text" readonly rows="19" aria-label="Announcement text for 0.6.0">FM-1 Emulator 0.6.0: the M-VAVE FM-1 pocket synth, emulated in the browser, in your DAW and on the desktop.
 
-• fm1-live for Windows: double-click it and pick a firmware; F4 opens another.
-• Lower latency: 12 ms on Windows, with WASAPI exclusive mode.
-• Packages install whole: Polly's band plays, and Melodee boots with its factory sounds.
-• The newer FM-1's flash chip: ?chip=uc25hq80 shows which firmwares save on it.
-• 202 firmwares on the page, refreshed from the FM-1 Firmware Hub.
-• A faster panel, drawn three to four times cheaper.
-• The FM-1 Sampler over USB in fm1-live --usb.
+• A MIDI controller as the panel, in fm1-live and the plugin: pads, knobs and keys, with MIDI learn.
+• Intel Macs: the macOS plugin and fm1-live are one build for Apple silicon and Intel.
+• The FM-1's colours: its six, and the emulator's grey, on the page and in fm1-live.
+• 425 firmwares on the page, with pictures of their screens, and a search.
+• M-VAVE's own V15 plays from its card.
+• A clock each firmware can keep: on the page, one that needs more than the picked clock starts at its measured minimum.
+• A 3D view of the synth on the page.
+• The host's tempo as MIDI clock in the plugin, for firmwares that follow one.
+• Remote control: another program plays and reads fm1-live over a socket.
+• Closer to the hardware: core fixes measured on an FM-1.
 
 Play it in the browser: https://joakimeriksson.github.io/fm1-emu/
-Downloads and release notes: https://github.com/joakimeriksson/fm1-emu/releases/tag/v0.5.1
+Downloads and release notes: https://github.com/joakimeriksson/fm1-emu/releases/tag/v0.6.0
 
-Thanks to bask209, eubide and pcace.</textarea>
+Thanks to aarongrando, bask209, DimmKirr, eubide, jvitkauskas, osleg and zecarodil-debug.</textarea>
   </details>
   <!-- /release:section --></section>
 

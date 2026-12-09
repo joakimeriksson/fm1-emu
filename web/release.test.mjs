@@ -56,7 +56,7 @@ test('0.5.1 as the page shows it', () => {
 test('the downloads: plugin macOS, Windows; fm1-live Windows, macOS, Linux x86-64, Linux ARM64', () => {
   const html = render(readRelease(root)).section;
   const order = [...html.matchAll(/class="dl-btn" href="[^"]*\/(fm1-[^"/]+)"/g)].map((m) => m[1].replace(/-[\d.]+-/, ' ').replace(/\..*/, ''));
-  assert.deepEqual(order, ['fm1-plugin macos-arm64', 'fm1-plugin windows-x86_64', 'fm1-emu windows-x86_64', 'fm1-emu macos-arm64',
+  assert.deepEqual(order, ['fm1-plugin macos-universal', 'fm1-plugin windows-x86_64', 'fm1-emu windows-x86_64', 'fm1-emu macos-universal',
     'fm1-emu linux-x86_64', 'fm1-emu linux-arm64']);
 });
 
