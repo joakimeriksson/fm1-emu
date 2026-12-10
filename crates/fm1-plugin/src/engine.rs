@@ -238,6 +238,15 @@ impl Ctl {
 }
 
 
+/// A button's light as one word: the message that shows it lit, and bit 24 while it is.
+pub fn light_word(msg: Option<[u8; 3]>, lit: bool) -> u32 {
+    msg.map_or(0, |[s, n, v]| (s as u32) << 16 | (n as u32) << 8 | v as u32 | (lit as u32) << 24)
+}
+
+/// A LED lit this fraction of the time or more is on. The matrix shows a column in 11 at a time, so
+/// a lit one's is about 0.09; the firmwares' dim glow is about 0.04.
+const LED_ON: f32 = 0.06;
+
 /// What the editor shows: the screen, the LEDs and how the machine is doing.
 pub struct View {
     pub lcd: Vec<u16>,
@@ -260,6 +269,8 @@ type Sectors = Vec<(u32, Vec<u8>)>;
 
 pub struct Shared {
     pub view: Mutex<View>,
+    /// the FM-1's button lights for the controller, OCT- 0 .. REC 13 (`light_word`; 0: not sent)
+    pub lights: [std::sync::atomic::AtomicU32; 14],
     pub quit: AtomicBool,
 }
 
@@ -652,6 +663,11 @@ pub fn run(
             } else {
                 mm.soc.periph.led_shown()
             };
+            let profile = ctl.mapper.as_ref().map(|mp| mp.profile()).filter(|_| mm.soc.board == Board::Fm1);
+            for (i, l) in shared.lights.iter().enumerate() {
+                let msg = profile.and_then(|p| p.light_of(i as u8));
+                l.store(light_word(msg, v.leds[i] >= LED_ON), std::sync::atomic::Ordering::Relaxed);
+            }
             v.pads = mm.soc.periph.smk.pads;
             v.halted = mm.halted().is_some();
             if speed_t.elapsed() >= Duration::from_secs(1) {
