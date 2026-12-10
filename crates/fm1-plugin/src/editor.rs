@@ -102,7 +102,7 @@ pub fn create(params: Arc<Fm1Params>, link: Arc<Link>) -> Option<Box<dyn Editor>
         let (w, h) = if smk { (panel_smk::W, panel_smk::H) } else { (panel::W, panel::H) };
 
         // (all of it inside the window with a corner to drag, so that its size is the whole window's)
-        ResizableWindow::new("window").min_size([480.0, 360.0]).show(ctx, &params.editor_state, |root| {
+        ResizableWindow::new("window").min_size([600.0, 440.0]).show(ctx, &params.editor_state, |root| {
         egui::TopBottomPanel::top("bar").show_inside(root, |bar| {
             bar.horizontal_wrapped(|bar| {
                 if ui.msg_until.is_some_and(|until| std::time::Instant::now() >= until) {
