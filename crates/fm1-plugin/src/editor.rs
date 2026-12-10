@@ -32,6 +32,8 @@ struct Ui {
     analog: [u16; 23],
     grab: Option<Grab>,
     wheel_acc: f32,
+    /// `Fm1Params::flash_changes` as last passed on to the host
+    flash_seen: u32,
     msg: String,
     msg_until: Option<std::time::Instant>,
     /// the file dialog's answer, while it is open
@@ -65,6 +67,7 @@ impl Default for Ui {
             analog,
             grab: None,
             wheel_acc: 0.0,
+            flash_seen: 0,
             msg: String::new(),
             msg_until: None,
             picking: None,
@@ -89,6 +92,15 @@ pub fn create(params: Arc<Fm1Params>, link: Arc<Link>) -> Option<Box<dyn Editor>
         ui.grab = None;
     };
     create_egui_editor(params.editor_state.clone(), Ui::default(), build, move |ctx, setter, ui| {
+        // The firmware wrote its flash: the host is told a parameter moved, the only way it learns
+        // the state it would save is another now (see `Fm1Params::flash_rev`).
+        let changes = params.flash_changes.load(std::sync::atomic::Ordering::Relaxed);
+        if changes != ui.flash_seen {
+            ui.flash_seen = changes;
+            setter.begin_set_parameter(&params.flash_rev);
+            setter.set_parameter(&params.flash_rev, (changes % 256) as i32);
+            setter.end_set_parameter(&params.flash_rev);
+        }
         let (lcd, leds, pads, board, booted, halted, speed, late) = {
             let v = link.shared.view.lock().unwrap();
             (v.lcd.clone(), v.leds, v.pads, v.board, v.booted, v.halted, v.speed, v.late)

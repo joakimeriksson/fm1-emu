@@ -405,6 +405,7 @@ fn save_sectors(m: &Machine, saved: &mut Sectors, params: &crate::Fm1Params) {
     let now = m.changed_sectors();
     if now != *saved {
         *params.flash.lock().unwrap() = project_sectors(&now);
+        params.flash_changes.fetch_add(1, Ordering::Relaxed);
         *saved = now;
     }
 }
