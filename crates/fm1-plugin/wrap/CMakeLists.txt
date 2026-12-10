@@ -39,6 +39,15 @@ FetchContent_Declare(clap-wrapper
         GIT_TAG v0.16.0)
 FetchContent_MakeAvailable(clap-wrapper)
 
+# clap-wrapper 0.16.0 takes the VST3 host's kResultOk (0) for a refusal when the plugin asks for
+# another window size: the host's window changed and the plugin's did not.
+set(FM1_PLUGVIEW "${clap-wrapper_SOURCE_DIR}/src/detail/vst3/plugview.cpp")
+file(READ "${FM1_PLUGVIEW}" FM1_OLD)
+string(REPLACE "!_plugFrame->resizeView(this, &_rect)" "_plugFrame->resizeView(this, &_rect) != kResultOk" FM1_NEW "${FM1_OLD}")
+if (NOT FM1_NEW STREQUAL FM1_OLD)
+    file(WRITE "${FM1_PLUGVIEW}" "${FM1_NEW}")
+endif ()
+
 # An instrument ('aumu'); the codes name it to AU hosts: manufacturer Fm1e, subtype Fm1s.
 if (APPLE)
     add_library(fm1_auv2 MODULE)
