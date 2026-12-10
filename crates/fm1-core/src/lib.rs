@@ -3893,7 +3893,15 @@ impl Cpu {
         // irq_ready() requires rep_end == 0, so every interrupt (including the timer tick
         // mruby/c's scheduler and this port's USB polling depend on) silently stopped firing.
         let rep_block_own_branch = jumped.is_some() && self.rep_start <= at && at < self.rep_end;
-        if self.rep_end != 0 && self.pc == self.rep_end && (jumped.is_none() || rep_block_own_branch) {
+        // ...but a branch out of the block (here: to its own end) leaves the rep outright rather
+        // than starting another iteration. The JieLi compiler-rt atomics are exactly this shape,
+        // `rep 8 2 { r3 = icfg; cli; goto 0 }; ...; icfg = r3`: the rep only makes "save icfg,
+        // then disable" uninterruptible. Iterating again re-read icfg *after* the cli, so the
+        // closing `icfg = r3` restored "disabled" and every __sync_*/__atomic_* call left
+        // interrupts off for good (port/femtoruby's timer-driven USB stalled mid-output).
+        if self.rep_end != 0 && self.pc == self.rep_end && rep_block_own_branch {
+            self.rep_end = 0;
+        } else if self.rep_end != 0 && self.pc == self.rep_end && jumped.is_none() {
             // fell off the end of a rep block: count down, loop or finish
             let remaining = match self.rep_reg {
                 Some(r) => {
@@ -5086,11 +5094,29 @@ mod tests {
         let code = [0x30u8, 0x81, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x80];
         let mut ram = FlatRam::new(code.to_vec());
         let mut cpu = Cpu::new(0);
-        for _ in 0..9 {
+        for _ in 0..5 {
             cpu.step(&mut ram).unwrap();
         }
-        assert_eq!(cpu.pc, 10, "both rep iterations ran: 2 x (3 nops + the branch)");
+        assert_eq!(cpu.pc, 10, "the block's own goto leaves the rep after one pass (3 nops + the branch)");
         assert_eq!(cpu.rep_end, 0, "stuck non-zero is the actual bug: irq_ready() would never pass again");
+    }
+
+    /// compiler-rt's `__sync_fetch_and_or_4` prologue, bytes as linked into port/femtoruby:
+    /// `rep 8 2 { r3 = icfg; cli; goto 0 }`. r3 must hold icfg as it was *before* the cli
+    /// (global enable, bit 9, set), or the function's closing `icfg = r3` leaves interrupts off.
+    #[test]
+    fn an_atomic_prologue_saves_icfg_before_its_cli() {
+        let code = [0x30u8, 0x81, 0x64, 0xe0, 0x00, 0x3b, 0x60, 0x00, 0x04, 0x80];
+        let mut ram = FlatRam::new(code.to_vec());
+        let mut cpu = Cpu::new(0);
+        cpu.ie = true;
+        for _ in 0..4 {
+            cpu.step(&mut ram).unwrap();
+        }
+        assert_eq!(cpu.pc, 10);
+        assert_eq!(cpu.rep_end, 0);
+        assert!(!cpu.ie, "the cli ran");
+        assert_ne!(cpu.regs[3] & 0x200, 0, "r3 saved icfg with the global enable still set");
     }
 
     #[test]
