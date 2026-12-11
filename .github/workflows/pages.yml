@@ -109,7 +109,7 @@ jobs:
         run: |
           command -v cargo || { curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal; echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"; }
           sudo apt-get update -qq
-          sudo apt-get install -y -qq libasound2-dev pkg-config
+          sudo apt-get install -y -qq libasound2-dev pkg-config dosfstools mtools
 
       - name: Core tests
         run: cargo test --release -p fm1-isa -p fm1-core -p fm1-soc
@@ -144,7 +144,7 @@ jobs:
         run: |
           command -v cargo || { curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal; echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"; }
           sudo apt-get update -qq
-          sudo apt-get install -y -qq libasound2-dev pkg-config
+          sudo apt-get install -y -qq libasound2-dev pkg-config dosfstools mtools
 
       # (the two programs' own tests too: this job has the ALSA headers fm1-live builds against;
       # those of fm1-live's that boot Felucca, the remote's among them, skip themselves without its

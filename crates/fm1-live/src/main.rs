@@ -161,6 +161,9 @@ struct Opts {
     flash: Option<String>,
     /// --usb: a USB cable to this computer (a host; USB-MIDI as a virtual MIDI device)
     usb: bool,
+    usb_host: bool,
+    /// --disk FILE: a FAT disk image for the virtual USB flash drive (requires --usb-mode host)
+    disk: Option<String>,
     /// --theme NAME: the panel color theme (default, cool-gray, black, orange, black-green, purple, white-blue)
     theme: String,
     /// --flash-chip NAME: which part the FM-1's flash is (the stock Puya, or the newer units' UC25HQ80)
@@ -221,6 +224,12 @@ fn parse() -> Option<Opts> {
 
 /// The options that only do something together: refused rather than ignored.
 fn check_opts(o: &Opts) -> Result<(), String> {
+    if o.usb && o.usb_host {
+        return Err("--usb / --usb-mode device conflicts with --usb-mode host".into());
+    }
+    if o.disk.is_some() && !o.usb_host {
+        return Err("--disk requires --usb-mode host".into());
+    }
     if o.seed.is_some() && o.flaky_core1.is_none() {
         return Err("--seed needs --flaky-core1 (it seeds its misreads)".into());
     }
@@ -239,7 +248,8 @@ fn check_opts(o: &Opts) -> Result<(), String> {
 fn parse_args(a: Vec<String>) -> Option<Opts> {
     let mut o = Opts { bin: "work/felucca_xip.bin".into(), entry: 0x0200_0120, mhz: 240, bench: None, shot: None,
                        record: None, lcd_only: false, name: "Felucca".into(), fwsc: None, syx: None, midi: "all".into(), midi_ch: 0,
-                       flaky_core1: None, cpu1_survives: false, seed: None, flash: None, usb: false, theme: "default".into(),
+                       flaky_core1: None, cpu1_survives: false, seed: None, flash: None, usb: false,
+                       usb_host: false, disk: None, theme: "default".into(),
                        flash_part: fm1_soc::FlashPart::P25q80, latency_ms: AUDIO_TARGET_DEFAULT_MS, buffer: None, exclusive: false,
                        map: "auto".into(), midi_log: false, remote: None, host: None, headless: false };
     let mut i = 1;
@@ -270,6 +280,12 @@ fn parse_args(a: Vec<String>) -> Option<Opts> {
             continue;
         }
         match a[i].as_str() {
+            "--usb-mode" => match a.get(i + 1)?.as_str() {
+                "device" => o.usb = true,
+                "host" => o.usb_host = true,
+                _ => return None,
+            },
+            "--disk" => o.disk = Some(a.get(i + 1)?.clone()),
             "--bin" => {
                 o.bin = a.get(i + 1)?.clone();
                 o.name = o.bin.rsplit('/').next().unwrap_or("").trim_end_matches(".bin").trim_end_matches(".xip").to_string();
@@ -325,6 +341,47 @@ fn parse_args(a: Vec<String>) -> Option<Opts> {
         i += 2;
     }
     Some(o)
+}
+
+struct DiskImage {
+    file: std::fs::File,
+    sectors: u32,
+}
+
+impl DiskImage {
+    fn open(path: &str) -> Result<Self, std::io::Error> {
+        use std::io::{Error, ErrorKind};
+        let file = std::fs::OpenOptions::new().read(true).write(true).open(path)
+            .map_err(|e| Error::new(e.kind(), format!("{path}: {e}")))?;
+        file.try_lock()
+            .map_err(|e| Error::new(ErrorKind::Other, format!("{path}: lock failed: {e}")))?;
+        let len = file.metadata()?.len();
+        if len == 0 {
+            return Err(Error::new(ErrorKind::InvalidData, format!("{path}: empty file")));
+        }
+        if len % 512 != 0 {
+            return Err(Error::new(ErrorKind::InvalidData, format!("{path}: size {len} is not a multiple of 512")));
+        }
+        let sectors = len / 512;
+        if sectors > u32::MAX as u64 {
+            return Err(Error::new(ErrorKind::InvalidData, format!("{path}: too large ({sectors} sectors)")));
+        }
+        Ok(Self { file, sectors: sectors as u32 })
+    }
+}
+
+impl fm1_soc::usb::SectorStorage for DiskImage {
+    fn sectors(&self) -> u32 { self.sectors }
+    fn read_sector(&mut self, lba: u32, data: &mut [u8; 512]) -> std::io::Result<()> {
+        use std::io::{Read, Seek, SeekFrom};
+        self.file.seek(SeekFrom::Start(lba as u64 * 512))?;
+        self.file.read_exact(data)
+    }
+    fn write_sector(&mut self, lba: u32, data: &[u8; 512]) -> std::io::Result<()> {
+        use std::io::{Write, Seek, SeekFrom};
+        self.file.seek(SeekFrom::Start(lba as u64 * 512))?;
+        self.file.write_all(data)
+    }
 }
 
 /// The machine: fm1_soc::machine's (its `cpu`, `cpu1` and `soc` are reached through `Deref`), with
@@ -446,6 +503,7 @@ impl FlagAudit {
 
 impl Machine {
     fn new(o: &Opts) -> std::io::Result<Self> {
+        check_opts(o).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
         let stock = match &o.fwsc {
             Some(path) => {
                 let syx = o.syx.as_ref().map(std::fs::read).transpose()?;
@@ -491,6 +549,14 @@ impl Machine {
         }
         if o.usb {
             soc.usb_plug();
+        }
+        if o.usb_host {
+            if let Some(path) = &o.disk {
+                let disk = DiskImage::open(path)?;
+                soc.usb_peer(Box::new(fm1_soc::usb::MscDevice::new(Box::new(disk))));
+            } else {
+                soc.usb_peer(Box::new(fm1_soc::usb::LoopbackDevice::new()));
+            }
         }
         let skip_log = std::env::var("FM1_SKIP_LOG").ok().map(|_| Default::default());
         let blocks = std::env::var("FM1_NO_BLOCKS").is_err();
@@ -1539,7 +1605,8 @@ const DRAG_PER_CLICK: f32 = 12.0;
 const USAGE: &str = "usage: fm1-live --fwsc FIRMWARE.fwsc   (a firmware package: a community firmware, or M-VAVE's own)
        fm1-live --fw ID | --fw list    (the page's list, in a checkout: node tools/fetch_firmwares.mjs)
        fm1-live --bin XIP.bin [--entry 0x02000120]
-options: [--mhz 240] [--syx BANK.syx] [--midi all|none|NAME] [--midi-ch N] [--flash FILE] [--usb]
+options: [--mhz 240] [--syx BANK.syx] [--midi all|none|NAME] [--midi-ch N] [--flash FILE]
+         [--usb | --usb-mode device | --usb-mode host]
          [--theme NAME] [--latency MS] (12 on Windows, else 50)
                                  audio queued ahead of the device to start with; it grows by itself
                                  on underruns and back down after 10 s without one, no lower
@@ -2575,6 +2642,54 @@ mod tests {
                                               "--flash-chip", "uc25hq80"]);
     }
     use super::*;
+
+    #[test]
+    fn usb_roles_are_exclusive_in_either_order() {
+        for a in [
+            vec!["--usb", "--usb-mode", "host"],
+            vec!["--usb-mode", "host", "--usb"],
+            vec!["--usb-mode", "device", "--usb-mode", "host"],
+            vec!["--usb-mode", "host", "--usb-mode", "device"],
+            vec!["--disk", "x.img"],
+        ] {
+            assert!(check_opts(&parse_args(args(&a)).unwrap()).is_err(), "{a:?}");
+        }
+        for a in [vec!["--usb"], vec!["--usb-mode", "device"],
+                  vec!["--usb-mode", "host"],
+                  vec!["--usb-mode", "host", "--disk", "x.img"]] {
+            assert!(check_opts(&parse_args(args(&a)).unwrap()).is_ok(), "{a:?}");
+        }
+        for a in [vec!["--usb-mode", "bad"], vec!["--usb-mode"]] {
+            assert!(parse_args(args(&a)).is_none());
+        }
+    }
+
+    #[test]
+    fn disk_image_is_exclusive_bounded_and_persistent() {
+        let dir = std::env::temp_dir().join("fm1_disk_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("test.img");
+        std::fs::write(&path, vec![0u8; 2048]).unwrap();
+        let mut img = DiskImage::open(path.to_str().unwrap()).unwrap();
+        assert_eq!(fm1_soc::usb::SectorStorage::sectors(&img), 4);
+        let pattern: [u8; 512] = std::array::from_fn(|i| (i * 7) as u8);
+        fm1_soc::usb::SectorStorage::write_sector(&mut img, 1, &pattern).unwrap();
+        let mut buf = [0u8; 512];
+        fm1_soc::usb::SectorStorage::read_sector(&mut img, 1, &mut buf).unwrap();
+        assert_eq!(buf, pattern);
+        drop(img);
+        let mut img2 = DiskImage::open(path.to_str().unwrap()).unwrap();
+        fm1_soc::usb::SectorStorage::read_sector(&mut img2, 1, &mut buf).unwrap();
+        assert_eq!(buf, pattern, "data must persist after reopen");
+        drop(img2);
+        assert!(DiskImage::open(dir.join("nonexistent.img").to_str().unwrap()).is_err());
+        std::fs::write(dir.join("odd.img"), vec![0u8; 513]).unwrap();
+        assert!(DiskImage::open(dir.join("odd.img").to_str().unwrap()).is_err());
+        std::fs::write(dir.join("empty.img"), b"").unwrap();
+        assert!(DiskImage::open(dir.join("empty.img").to_str().unwrap()).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn rgb565_expands_to_the_full_range() {
