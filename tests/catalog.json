@@ -5,14 +5,14 @@
   "audio": "246c37b2002a00fb"
  },
  "a22": {
-  "package": "d8ef133a9e81c661",
+  "package": "67ee678ce779baf1",
   "bytes": 1384448,
   "audio": "e3bb257da9e49d67"
  },
  "abyss": {
-  "package": "9784ec27117a4061",
+  "package": "920d6045f2eb0c3b",
   "bytes": 1359360,
-  "audio": "38c3d8a6e3f8de4b"
+  "audio": "cff5acd400a6f1f4"
  },
  "adrift": {
   "package": "6135ebfb1a2dd33c",
@@ -35,9 +35,9 @@
   "audio": "f653a022e0b70296"
  },
  "aisling": {
-  "package": "c330196991c706df",
+  "package": "8eed18a7c12d1183",
   "bytes": 1389568,
-  "audio": "07da7fc34e8978de"
+  "audio": "5efe0575ec438ebb"
  },
  "aislingfx1": {
   "package": "41ae37d3d478737c",
@@ -69,10 +69,20 @@
   "bytes": 1385472,
   "audio": "8c49b84efb9424ee"
  },
+ "amperbeats": {
+  "package": "e8a516fb029da0e8",
+  "bytes": 1385472,
+  "audio": "999027cac21438f6"
+ },
  "andromeda": {
   "package": "1f801df7ffa56f4a",
   "bytes": 1387008,
   "audio": "75ca749a88d77b28"
+ },
+ "anemoa": {
+  "package": "43070b3006d4fd02",
+  "bytes": 1373184,
+  "audio": "8e78bbe6319acb89"
  },
  "april": {
   "package": "fde9df40daa9821f",
@@ -100,9 +110,9 @@
   "audio": "3d9470bdbd050dc8"
  },
  "arpattack": {
-  "package": "e57eae6a854dce10",
+  "package": "82885a68daaee6da",
   "bytes": 1279488,
-  "audio": "0824c87d6f2dfdfb"
+  "audio": "bee2f9efe5b4b9df"
  },
  "arpwav09": {
   "package": "e982419e6ab8335d",
@@ -140,7 +150,7 @@
   "audio": "9794838a8913f060"
  },
  "audiorouter": {
-  "package": "6ee44fec2a72b08b",
+  "package": "eb85448be81e4bde",
   "bytes": 1366016,
   "audio": "6d50c292d75eec01"
  },
@@ -165,14 +175,24 @@
   "audio": "448f3a5af181fd7a"
  },
  "ba55": {
-  "package": "d9bba970879aaf5e",
+  "package": "a71fb8c123bdf725",
   "bytes": 1381376,
-  "audio": "46a54779273914a2"
+  "audio": "c66120e403878bd3"
  },
  "baile": {
   "package": "de29cf1d2b405d3d",
   "bytes": 1378304,
   "audio": "f653a022e0b70296"
+ },
+ "balsasgroovebox": {
+  "package": "ef5bcb017a7f64dc",
+  "bytes": 1335808,
+  "audio": "73baf40b4b70ecbe"
+ },
+ "bap1": {
+  "package": "12c77498da807621",
+  "bytes": 1385472,
+  "audio": "457ca61ef0b4cb1e"
  },
  "barkep": {
   "package": "80abd80c0be3968b",
@@ -185,9 +205,9 @@
   "audio": "62ee1c22b0ce78d8"
  },
  "bb1": {
-  "package": "a272334fd67c16a8",
-  "bytes": 1035264,
-  "audio": "6075657460bb07e0"
+  "package": "98f32ea9ab7cb19f",
+  "bytes": 1073152,
+  "audio": "2133d2cca7519445"
  },
  "bbbob": {
   "package": "f6a693e63a9d8a4c",
@@ -244,6 +264,11 @@
   "bytes": 1380352,
   "audio": "2c17542dffa6e7a6"
  },
+ "bloom": {
+  "package": "7f9c6b7b9a2bb2f3",
+  "bytes": 1379328,
+  "audio": "f18ae004996c188d"
+ },
  "blop": {
   "package": "c6caccf8654d03f5",
   "bytes": 1379328,
@@ -275,9 +300,9 @@
   "audio": "b70a1f554ee08037"
  },
  "bourdon": {
-  "package": "0a77a075727ee0dc",
+  "package": "4a40c3a258716c11",
   "bytes": 1343488,
-  "audio": "987b740260644f45"
+  "audio": "f534a194a9574e30"
  },
  "brussels": {
   "package": "b39af5847ddeb097",
@@ -305,7 +330,7 @@
   "audio": "06fd56a6078b9065"
  },
  "caravel": {
-  "package": "2157cb4ac7a7b81f",
+  "package": "d6107dd84905e7b2",
   "bytes": 1387008,
   "audio": "a8c700ff34459beb"
  },
@@ -318,6 +343,11 @@
   "package": "d316cdb4409fc000",
   "bytes": 1378304,
   "audio": "b357eef9b08ff701"
+ },
+ "chimes": {
+  "package": "5b134b87d2564c4c",
+  "bytes": 1386496,
+  "audio": "d4169ad85c49c55a"
  },
  "chipbox": {
   "package": "9221f8331d0c6e10",
@@ -345,7 +375,7 @@
   "audio": "ac1b2959f9e39b63"
  },
  "chordrun": {
-  "package": "5588f944894e7712",
+  "package": "2d51d703708275dc",
   "bytes": 1382400,
   "audio": "be490bbfea22c378"
  },
@@ -370,9 +400,9 @@
   "audio": "ce866a8a89e1425b"
  },
  "coastline": {
-  "package": "f938d61dfd9900a9",
+  "package": "9790bc3d7bd53626",
   "bytes": 1383424,
-  "audio": "83b4632aa49bcb67"
+  "audio": "e6a4122b82ac623b"
  },
  "coldcase": {
   "package": "0b4b2579b293769a",
@@ -380,7 +410,7 @@
   "audio": "2e4544eec544d56c"
  },
  "collapse": {
-  "package": "25fb42a131fe2dbc",
+  "package": "0b1d5bfa70a858e7",
   "bytes": 1384448,
   "audio": "e0cd297b3f70626f"
  },
@@ -395,7 +425,7 @@
   "audio": "4972cd466d0b4463"
  },
  "composer": {
-  "package": "983f6abe15977212",
+  "package": "c3962852a1849f90",
   "bytes": 1378304,
   "audio": "f653a022e0b70296"
  },
@@ -410,7 +440,7 @@
   "audio": "d5c42c69c0869e0a"
  },
  "coralflower": {
-  "package": "ba1fdd6af8a47e32",
+  "package": "73aa165f10e0340b",
   "bytes": 1373184,
   "audio": "5241e6a094319f77"
  },
@@ -420,14 +450,14 @@
   "audio": "2eb387bba503882d"
  },
  "cozyfm1games": {
-  "package": "c2b394fc3ef0e183",
-  "bytes": 1378304,
-  "audio": "a64532cd4da91b13"
+  "package": "5f172282600ec4b9",
+  "bytes": 1379328,
+  "audio": "cbd82fa71c11e759"
  },
  "crescent": {
-  "package": "3698b123d29dac6e",
-  "bytes": 1380352,
-  "audio": "75671811f3d4d23d"
+  "package": "8fe8db815810d741",
+  "bytes": 1377280,
+  "audio": "1effb36a8fa5a667"
  },
  "cs1": {
   "package": "25179bef57f6136a",
@@ -450,9 +480,9 @@
   "audio": "55d5170482ad6870"
  },
  "cursedos": {
-  "package": "38e713f21689e498",
+  "package": "5bb0b1916fc15ea5",
   "bytes": 1386496,
-  "audio": "56679394a3cec4bd"
+  "audio": "88b7c72812b7489f"
  },
  "cutador": {
   "package": "5d4be92061cc5bf1",
@@ -509,6 +539,11 @@
   "bytes": 1395712,
   "audio": "d60317027151b54c"
  },
+ "deviant": {
+  "package": "70a755661f17e20f",
+  "bytes": 1378304,
+  "audio": "f078a1fd5d34dc7c"
+ },
  "dfdacidengine": {
   "package": "64bac5edfb1bdaa3",
   "bytes": 1387008,
@@ -530,9 +565,9 @@
   "audio": "04137afa3d9f0359"
  },
  "dp3oyb": {
-  "package": "7f2176668a8bb5b9",
-  "bytes": 1387008,
-  "audio": "7ae5621fcc1e74a3"
+  "package": "4192fcb98b22bad2",
+  "bytes": 1386496,
+  "audio": "bdda18101cdcb690"
  },
  "dream": {
   "package": "9b58d3ec67cd7469",
@@ -544,13 +579,18 @@
   "bytes": 1386496,
   "audio": "1dbc876ac6a60880"
  },
+ "drne": {
+  "package": "3eca9096c0ef9342",
+  "bytes": 1372160,
+  "audio": "f1b92fe18f654cc6"
+ },
  "drumlab": {
   "package": "5f560f3a24515e90",
   "bytes": 1378304,
   "audio": "f653a022e0b70296"
  },
  "dub": {
-  "package": "30901147a03969e1",
+  "package": "1745bbdb604654cf",
   "bytes": 1384448,
   "audio": "5f57889d0d382d6b"
  },
@@ -560,9 +600,9 @@
   "audio": "6d50c292d75eec01"
  },
  "dubplate": {
-  "package": "65adbd4c7e2f2055",
+  "package": "0a2a2b6269da8cf6",
   "bytes": 1380352,
-  "audio": "0a3d24a196eabe17"
+  "audio": "3bd433fa0dbe66b0"
  },
  "duell": {
   "package": "64747db49c0e6294",
@@ -604,15 +644,20 @@
   "bytes": 1377792,
   "audio": "45eca629e654103d"
  },
+ "estela": {
+  "package": "2b83503400757ef0",
+  "bytes": 1306624,
+  "audio": "8fb8bae70c8ebca2"
+ },
  "etch": {
   "package": "65bcb51012d81c9c",
   "bytes": 1119744,
   "audio": "5f076445871d4060"
  },
  "evenkeelfm1": {
-  "package": "de6c2352007b0451",
+  "package": "89f662d671014adb",
   "bytes": 1334784,
-  "audio": "6209943f78a38e0a"
+  "audio": "14e6347574bfbd67"
  },
  "evilgenius": {
   "package": "58399e80af1860ff",
@@ -630,7 +675,7 @@
   "audio": "c68c3f23b21a8d57"
  },
  "felucca": {
-  "package": "fdc33af18a8af69a",
+  "package": "c4d82ec1a7f9fc2b",
   "bytes": 1381376,
   "audio": "844144be19a65ff3"
  },
@@ -650,7 +695,7 @@
   "audio": "b419406d4aa64248"
  },
  "fiendbox": {
-  "package": "bc6964061bc102a8",
+  "package": "265681e1edde7728",
   "bytes": 1377280,
   "audio": "255cadea72d56ec5"
  },
@@ -664,13 +709,18 @@
   "bytes": 1386496,
   "audio": "7829d149378f1018"
  },
+ "fingerpaint": {
+  "package": "ad6fcf37b480f2f5",
+  "bytes": 1380352,
+  "audio": "bb1f2b32cac41d15"
+ },
  "fizz": {
   "package": "f695bf2256f948ca",
   "bytes": 1375232,
   "audio": "22743b6c0e122f77"
  },
  "flat20": {
-  "package": "91c8cee8d0c158e5",
+  "package": "77c42cc12d3aac25",
   "bytes": 1378304,
   "audio": "4459317e8e0a0326"
  },
@@ -705,14 +755,14 @@
   "audio": "b396bef23dcaffbc"
  },
  "fm1dark": {
-  "package": "0a205ed1533a5d69",
-  "bytes": 1388544,
-  "audio": "1b1847d36dc1dcd0"
+  "package": "1e49b6e4991f60da",
+  "bytes": 1382400,
+  "audio": "2b6b6b1ba0f9ea7e"
  },
  "fm1dock": {
-  "package": "cbeb3d617b480b67",
-  "bytes": 1377280,
-  "audio": "1b773933c9c0b6bb"
+  "package": "7f4e46c02a4b169d",
+  "bytes": 1376256,
+  "audio": "18e46e5732d1e437"
  },
  "fm1doom": {
   "package": "6e23e322d16923e8",
@@ -824,6 +874,11 @@
   "bytes": 1385472,
   "audio": "1a3beb57683f4943"
  },
+ "fmpc3000": {
+  "package": "89706825c322e08e",
+  "bytes": 1384448,
+  "audio": "2f8a18082c981e42"
+ },
  "fmy262": {
   "package": "c79c4e72745f51b8",
   "bytes": 1385472,
@@ -845,12 +900,12 @@
   "audio": "8938564344b90399"
  },
  "freitakt": {
-  "package": "51371d178a9647f9",
+  "package": "4b917b889131abe7",
   "bytes": 1385472,
   "audio": "d2352947536e69b8"
  },
  "frodhes": {
-  "package": "98d88978b4099aab",
+  "package": "6f53675822a7fe9b",
   "bytes": 1377280,
   "audio": "2ca3af96c738cffa"
  },
@@ -870,7 +925,7 @@
   "audio": "098966a32e920a13"
  },
  "gargoyle": {
-  "package": "e3c97dad28e8b588",
+  "package": "3339e3b735d8277b",
   "bytes": 1385472,
   "audio": "f53a947553dd15aa"
  },
@@ -878,6 +933,11 @@
   "package": "52bcd2428c098b37",
   "bytes": 1377280,
   "audio": "b923f495683dfd22"
+ },
+ "geomeusic": {
+  "package": "171df72f74b162a1",
+  "bytes": 1103360,
+  "audio": "3550a94d5ad7af1b"
  },
  "ghoulbox": {
   "package": "306b95a341a49f90",
@@ -935,9 +995,9 @@
   "audio": "95d3ac99a43a6185"
  },
  "guru600": {
-  "package": "a7df7a196eec2081",
-  "bytes": 1384960,
-  "audio": "7d33486e67fe5927"
+  "package": "c74f26a6afa0b3a4",
+  "bytes": 1384448,
+  "audio": "6730f82fecf036e2"
  },
  "gwaan1": {
   "package": "d8f138555d8d9e31",
@@ -958,6 +1018,11 @@
   "package": "33ab59983ac81abb",
   "bytes": 1377792,
   "audio": "a14158f30a3bbd79"
+ },
+ "helios": {
+  "package": "0f68c089b02a9ca0",
+  "bytes": 1371136,
+  "audio": "921d285fec459e98"
  },
  "hera": {
   "package": "dc0153ecba3daecf",
@@ -989,10 +1054,15 @@
   "bytes": 1385472,
   "audio": "59ba9d2ab75e5d26"
  },
+ "infekt": {
+  "package": "ddd534c3d1420aff",
+  "bytes": 1366528,
+  "audio": "f323e0987422fea5"
+ },
  "insertcoin": {
-  "package": "b88dfbb3d7e4a65b",
+  "package": "c35ebfb314df532e",
   "bytes": 1384448,
-  "audio": "ee57ae3d557619e2"
+  "audio": "72ca4869b69f0263"
  },
  "ison": {
   "package": "318d6c23381c41b3",
@@ -1025,7 +1095,7 @@
   "audio": "f6ab9cc15001a70c"
  },
  "jiant": {
-  "package": "24e8ecb94e9808bf",
+  "package": "545a25b61113cc3f",
   "bytes": 1385984,
   "audio": "dfe8c3eab626f27e"
  },
@@ -1038,6 +1108,11 @@
   "package": "ca5e969dc06ee3c6",
   "bytes": 1378304,
   "audio": "0ad46640301fc304"
+ },
+ "kalk": {
+  "package": "68e7ad9aa4b66d26",
+  "bytes": 1378304,
+  "audio": "154dd65391217add"
  },
  "karma": {
   "package": "e9620b28b2d29f81",
@@ -1070,9 +1145,9 @@
   "audio": "40118136f96df938"
  },
  "klpdarkvave": {
-  "package": "70d67bd71af390ec",
+  "package": "2b8b4216db01a953",
   "bytes": 1306624,
-  "audio": "ee36d4949e19ea63"
+  "audio": "00189d0aa0274ba6"
  },
  "klpmusicbank": {
   "package": "07f342d04ce3cab7",
@@ -1085,9 +1160,9 @@
   "audio": "054da64f20d22da8"
  },
  "krisjangle": {
-  "package": "52eeda20ee1d4699",
+  "package": "aa2b0df2f159decf",
   "bytes": 1205248,
-  "audio": "bd3edf54e13a64e2"
+  "audio": "e39bd2ad69519414"
  },
  "kubyzbreaker": {
   "package": "86856ab3768a55f1",
@@ -1095,9 +1170,9 @@
   "audio": "bb4b5e96458defa9"
  },
  "kurzhaar": {
-  "package": "e348d6c73e7099f5",
+  "package": "6fae333a5f8e9982",
   "bytes": 1378304,
-  "audio": "b0395abf9b6b7968"
+  "audio": "897f52fd38c96344"
  },
  "kwasub": {
   "package": "4ab17446b94a541f",
@@ -1105,17 +1180,17 @@
   "audio": "51ad630ce7ecc45d"
  },
  "loafbreaker": {
-  "package": "1c41fafae7798e67",
+  "package": "251c4d5529c93d8f",
   "bytes": 1366016,
-  "audio": "12e276e7a6c11b0a"
+  "audio": "1058f2799d499a84"
  },
  "lofm1": {
-  "package": "c277c81fc8c008d6",
+  "package": "0ac0a85d42e2a40c",
   "bytes": 1380352,
-  "audio": "f96d3199bfe1b2cb"
+  "audio": "81f3d9f0ac6f1354"
  },
  "loom": {
-  "package": "f3afe1ba732997dd",
+  "package": "1058618c07ecf156",
   "bytes": 1350656,
   "audio": "a4ab997401075a38"
  },
@@ -1125,14 +1200,14 @@
   "audio": "1515449a14887b05"
  },
  "loopheads": {
-  "package": "10749ba604b4b616",
+  "package": "f89f8b39bc04f8b2",
   "bytes": 1378304,
   "audio": "69a6996cb095bffe"
  },
  "lowreyfmv11": {
-  "package": "3e8cde1503903edb",
+  "package": "de01a4a0b9e2d10e",
   "bytes": 1367040,
-  "audio": "0a5c66f9bc1177a5"
+  "audio": "4a0627e3b26d6afe"
  },
  "lrry": {
   "package": "d6df79a310a903da",
@@ -1160,9 +1235,9 @@
   "audio": "075a422ce5cea099"
  },
  "manifold": {
-  "package": "d25a92c9542bd7de",
-  "bytes": 1375232,
-  "audio": "c37c43a68b46b7aa"
+  "package": "0024663726820ce9",
+  "bytes": 1376256,
+  "audio": "00c472579a5c19b1"
  },
  "manta": {
   "package": "4221c4bf8fa9b583",
@@ -1170,9 +1245,9 @@
   "audio": "f41b883b8beab107"
  },
  "matryoshka": {
-  "package": "da06cf07c2074d29",
+  "package": "f0fab36eaf6f0c75",
   "bytes": 1385984,
-  "audio": "6ec395dfca71492a"
+  "audio": "db1038d33065f89d"
  },
  "mb1": {
   "package": "a79deb172ccae31d",
@@ -1225,7 +1300,7 @@
   "audio": "551c23af5740b60b"
  },
  "min1": {
-  "package": "82715d6ee18c8b12",
+  "package": "8d1a6f23708f92ac",
   "bytes": 1386496,
   "audio": "369347f62a3f6671"
  },
@@ -1243,6 +1318,11 @@
   "package": "6e188e18052c67d3",
   "bytes": 1386496,
   "audio": "806f4282e323a1ca"
+ },
+ "minolab": {
+  "package": "f8b623d383f9345a",
+  "bytes": 1376256,
+  "audio": "17e9d0781d7fc159"
  },
  "mnm1": {
   "package": "d44011bf035314c0",
@@ -1300,7 +1380,7 @@
   "audio": "54b46009456be2a7"
  },
  "monsun": {
-  "package": "7b86cea868f35c34",
+  "package": "c6629c383bdbdddb",
   "bytes": 1383936,
   "audio": "d4c48717aea7b3a2"
  },
@@ -1340,9 +1420,9 @@
   "audio": "38273c2dc200ced8"
  },
  "mutable": {
-  "package": "0923a0e1bb05f8b0",
-  "bytes": 1379328,
-  "audio": "dc7013724b9e2373"
+  "package": "732081bd3a85aa4b",
+  "bytes": 1378304,
+  "audio": "e78d4a1452108019"
  },
  "mvance": {
   "package": "22e4301d0322aa93",
@@ -1390,9 +1470,9 @@
   "audio": "d246cba03cd4c666"
  },
  "niagara": {
-  "package": "f57524c683e9e0f1",
+  "package": "f6c341969ec862db",
   "bytes": 1380352,
-  "audio": "5f8d92ef5b0d46b1"
+  "audio": "e3bad4aebb97f831"
  },
  "nmsfm": {
   "package": "3633c4ff4955ab10",
@@ -1415,7 +1495,7 @@
   "audio": "44767547b668a547"
  },
  "nyma": {
-  "package": "599bda1177bd3bd3",
+  "package": "bc02b2f12afce4a8",
   "bytes": 1359872,
   "audio": "e7d187ff8243736f"
  },
@@ -1455,9 +1535,9 @@
   "audio": "9bb4fe1c9b0a4b0d"
  },
  "openvalive": {
-  "package": "46dc2e958394727f",
-  "bytes": 1378304,
-  "audio": "d552a14297f8f20b"
+  "package": "328087e47201bd0b",
+  "bytes": 1379328,
+  "audio": "69386baa57935e89"
  },
  "oplbendtracker": {
   "package": "2657f93a9c0e812b",
@@ -1470,9 +1550,9 @@
   "audio": "a3b2cbbe5eb234c8"
  },
  "optimist": {
-  "package": "ab15cf467f59e55f",
+  "package": "53aa0c743e69d6ef",
   "bytes": 1343488,
-  "audio": "b96642f377e5b49f"
+  "audio": "c152df432b89811d"
  },
  "orbit": {
   "package": "7309faae591d43cc",
@@ -1485,7 +1565,7 @@
   "audio": "ec182bbcb227f61c"
  },
  "organvave": {
-  "package": "a551e39769fe25b5",
+  "package": "9f5596b511a5c1dc",
   "bytes": 1385984,
   "audio": "492002f667edd000"
  },
@@ -1520,9 +1600,9 @@
   "audio": "894f12cc566e4875"
  },
  "perilcrosser": {
-  "package": "4cb5e4d80921d8e1",
-  "bytes": 1385472,
-  "audio": "07100413e1b31406"
+  "package": "5c5796b27c833b22",
+  "bytes": 1386496,
+  "audio": "b9ddb6acdccea5a7"
  },
  "petal": {
   "package": "6181e5563afd8b72",
@@ -1544,13 +1624,18 @@
   "bytes": 1376256,
   "audio": "21035ed2be5a55b1"
  },
+ "pitoresq": {
+  "package": "a5ae2276a7a1f61c",
+  "bytes": 1383424,
+  "audio": "c5daba383567860f"
+ },
  "playa": {
   "package": "20bdbee984dde0e9",
   "bytes": 1346560,
   "audio": "46a32bbef484a4b2"
  },
  "playloopfm": {
-  "package": "f1fbb45f88d74c05",
+  "package": "41ef198a29252e6f",
   "bytes": 1348096,
   "audio": "f916f646c7aeb561"
  },
@@ -1569,10 +1654,15 @@
   "bytes": 1379328,
   "audio": "5b6cea0b64e1cd33"
  },
+ "poly5": {
+  "package": "f50975bec4ab0e47",
+  "bytes": 1378304,
+  "audio": "95fbce41a5ad9742"
+ },
  "prophet67": {
-  "package": "9c03b434ca9714c3",
-  "bytes": 1384960,
-  "audio": "351c22a399f7df8a"
+  "package": "c762693df5ca68b6",
+  "bytes": 1384448,
+  "audio": "ab5fa063c460c397"
  },
  "ptfm": {
   "package": "91deae9e804c737e",
@@ -1599,8 +1689,13 @@
   "bytes": 1376256,
   "audio": "e775d9c66d8a3a94"
  },
+ "qc33": {
+  "package": "8f0579b60e8b27ea",
+  "bytes": 1379840,
+  "audio": "4a802eca623596e7"
+ },
  "quantumgammawave": {
-  "package": "a83059c981582c18",
+  "package": "3a147224f53fe201",
   "bytes": 1253888,
   "audio": "677e93c96cd353fd"
  },
@@ -1624,10 +1719,15 @@
   "bytes": 1380352,
   "audio": "261ac939c2e9b394"
  },
+ "radiotodrone": {
+  "package": "8b82ba9841041eec",
+  "bytes": 1385472,
+  "audio": "fd42804eb91048d9"
+ },
  "rainbow": {
-  "package": "1fecd9c81fa31474",
+  "package": "2af991f9647e4e1d",
   "bytes": 1381376,
-  "audio": "23a914f0c4b78f08"
+  "audio": "ce74a190c3b90c3f"
  },
  "rakt": {
   "package": "8a7bbb7133b6d3e2",
@@ -1644,6 +1744,11 @@
   "bytes": 1385472,
   "audio": "54cd66cd8ec78ddf"
  },
+ "randomsleight": {
+  "package": "cfc09193249d01cf",
+  "bytes": 1376256,
+  "audio": "d479855e27a20e3e"
+ },
  "ravefm2": {
   "package": "b43f7b4bdcae43d4",
   "bytes": 1385472,
@@ -1658,6 +1763,11 @@
   "package": "027b012336afd35d",
   "bytes": 1377280,
   "audio": "b419406d4aa64248"
+ },
+ "redoutable": {
+  "package": "dd7a27596ba0a353",
+  "bytes": 1380352,
+  "audio": "4972cd466d0b4463"
  },
  "reel1": {
   "package": "c39453609c7e944c",
@@ -1685,9 +1795,9 @@
   "audio": "1827a62192a03313"
  },
  "rickwright": {
-  "package": "84b3fe8dad7f550c",
-  "bytes": 1372160,
-  "audio": "57c3726b775694d5"
+  "package": "5b5ef0be13b184fb",
+  "bytes": 1373184,
+  "audio": "12a7c9d3e27f8ea0"
  },
  "roboseq": {
   "package": "80a2ccd00091624e",
@@ -1785,9 +1895,14 @@
   "audio": "3cfdbc5ba9283cfa"
  },
  "sillage": {
-  "package": "1b121d74d4b0916a",
+  "package": "c79d4af9488776ca",
   "bytes": 1385984,
   "audio": "d2abe9e7dd69be01"
+ },
+ "sillon": {
+  "package": "bb5c81f7c26a396f",
+  "bytes": 1380352,
+  "audio": "034c8abad83a4745"
  },
  "sixmachines": {
   "package": "720e65f4a170d301",
@@ -1830,9 +1945,9 @@
   "audio": "e0c7ee858960edcd"
  },
  "sm87": {
-  "package": "b79936326cc5988d",
+  "package": "41fd3294f26c4c9e",
   "bytes": 1382912,
-  "audio": "e6da5f7da3a1700c"
+  "audio": "3464b2edfa19236a"
  },
  "smileyface": {
   "package": "2e3bb9c289ac2a71",
@@ -1844,10 +1959,15 @@
   "bytes": 1378304,
   "audio": "3d2a23d71fe9fddc"
  },
+ "sonofperk": {
+  "package": "c9b2a2dc7d8b118d",
+  "bytes": 1378304,
+  "audio": "864c0c2e23af95d2"
+ },
  "soundplant": {
-  "package": "dbe34fbb3c756e49",
-  "bytes": 1349632,
-  "audio": "25bc38c84e2b4c57"
+  "package": "fa4a2a1f9d195822",
+  "bytes": 1348608,
+  "audio": "c382ac8390f5a51e"
  },
  "spampy": {
   "package": "040df1eda4d85988",
@@ -1890,9 +2010,14 @@
   "audio": "c1bcc677573fb2d3"
  },
  "strangersynth": {
-  "package": "cd9809a4fd57f3da",
+  "package": "f3f88e94ac92d30f",
   "bytes": 1383424,
   "audio": "31e7a371a91d3565"
+ },
+ "switchblade20": {
+  "package": "ac019cb5b67ba4ef",
+  "bytes": 1386496,
+  "audio": "61963bd18d1eabe3"
  },
  "sy1": {
   "package": "8a067ea3fb728775",
@@ -1940,9 +2065,9 @@
   "audio": "2f3b7288a14e38cb"
  },
  "tomba1": {
-  "package": "0e3d11445ec60621",
+  "package": "4e351eeef7016295",
   "bytes": 1385472,
-  "audio": "4cb7b5985845e6dd"
+  "audio": "fd00e177ef7e6b8f"
  },
  "tonitor": {
   "package": "c5d8838dc39505be",
@@ -2010,14 +2135,19 @@
   "audio": "6b83778262875178"
  },
  "vesper": {
-  "package": "c6f40b9a832f069f",
-  "bytes": 1386496,
-  "audio": "be3a3230797d12fa"
+  "package": "53135c608cc0b63b",
+  "bytes": 1385472,
+  "audio": "bc9dc96f3657a27b"
  },
  "vibemachinebeatedition": {
   "package": "bad1d049664c3e82",
   "bytes": 1308672,
   "audio": "2434d2989e68e5f9"
+ },
+ "vibemachinewaveedition": {
+  "package": "6d9a7fce414d4872",
+  "bytes": 1308672,
+  "audio": "4a171d607922d664"
  },
  "viber": {
   "package": "0060a196002bb753",
@@ -2025,7 +2155,7 @@
   "audio": "224128ad37714ec8"
  },
  "vintagemodule": {
-  "package": "b55767a2c17df962",
+  "package": "56cc224c39785218",
   "bytes": 1367040,
   "audio": "4bd9386f1edcc707"
  },
@@ -2035,7 +2165,7 @@
   "audio": "6a3f28c2602a136f"
  },
  "vizardfm": {
-  "package": "5dc137aa3bb82d49",
+  "package": "d90252f04aadee37",
   "bytes": 1341440,
   "audio": "111bb8dd1e5c81f9"
  },
@@ -2055,9 +2185,9 @@
   "audio": "3253c37dd6dafd1a"
  },
  "wavegraphfm1": {
-  "package": "fa97bce87aaba831",
+  "package": "57c4d9f7f788a772",
   "bytes": 1405440,
-  "audio": "4c1421447bbd4d78"
+  "audio": "9e5e1cd9244c2620"
  },
  "waveloop": {
   "package": "e9529deb7ff626ee",
@@ -2069,6 +2199,16 @@
   "bytes": 1375232,
   "audio": "3d449959189017df"
  },
+ "wirfahrn": {
+  "package": "17d6b811bc2c5004",
+  "bytes": 1383424,
+  "audio": "d0e8991010f161b5"
+ },
+ "wt2": {
+  "package": "62cf36860c19a2bb",
+  "bytes": 1202176,
+  "audio": "4d16381cab3ff649"
+ },
  "x0x": {
   "package": "bf42d520804739ce",
   "bytes": 1372160,
@@ -2078,6 +2218,11 @@
   "package": "b343c135779c1de9",
   "bytes": 1378304,
   "audio": "0dc04d70e8fbe09d"
+ },
+ "xchord": {
+  "package": "e4b61cf6c7283db6",
+  "bytes": 1387520,
+  "audio": "951a71237715e4ed"
  },
  "xenolith": {
   "package": "3cf3093b31f88696",
