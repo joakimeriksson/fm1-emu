@@ -1365,6 +1365,147 @@ impl UsbPorts {
     fn open(&mut self, _name: &str, _tx: &mpsc::Sender<Vec<u8>>) {}
 }
 
+/// --usb, live: the device's USB CDC-ACM console (if its configuration has one) as a PTY on
+/// this computer, for a real terminal (screen, minicom, ...) to talk to while it is on the bus.
+#[derive(Default)]
+struct CdcPort {
+    /// The PTY's master end: written with the device's output, read (on `open`'s thread) for
+    /// what a terminal attached to the slave end types.
+    master: Option<std::fs::File>,
+    /// Our own fd on the slave end -- kept open, never read from, for no purpose but to hold
+    /// one. On Linux, once EVERY fd on a pty's slave closes, that pty's master starts returning
+    /// EOF from read() forever, even once some later process opens the slave path again (it
+    /// does not mean the device node went away, or that a fresh open can't succeed -- it means
+    /// THIS master is now permanently deaf). The previous code dropped its slave fd right after
+    /// `openpty()`, on the theory that the device node persists as long as the master does
+    /// (true) and so a user's terminal could open it later (also true) -- missing that our own
+    /// drop was, until some other process opened the slave, the LAST one, triggering exactly
+    /// that EOF the moment nobody (not even us) was holding it. Keeping this fd alive for the
+    /// whole life of the port means there is always at least one slave-side fd open, so a
+    /// terminal attaching and detaching repeatedly (screen, then minicom, then screen again)
+    /// never drops the open-fd count to zero in between.
+    _slave: Option<std::fs::File>,
+    /// The slave's path (`/dev/pts/N`), printed once when the console opens.
+    path: Option<String>,
+    /// Set by `cdc_reader` when every fd on the slave has closed at least once: a PTY whose
+    /// slave fully closed never serves a new open's data again on Linux (its master's read()
+    /// keeps returning EOF, permanently, even once a fresh process opens the slave path) --
+    /// unlike a USB-level disconnect (`service`'s `!usb.cable` check), there is no "wait, it
+    /// might come back" case here. `service` sees this and rebuilds the whole port, handing out
+    /// a new path.
+    reader_dead: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl CdcPort {
+    /// The bus's news: bytes typed into the PTY go to the device, its console output comes
+    /// back out the PTY. A no-op once `UsbEvent::Detached` or no PTY (Windows; openpty failed).
+    fn service(&mut self, m: &mut Machine, rx: &mpsc::Receiver<Vec<u8>>, tx: &mpsc::Sender<Vec<u8>>) {
+        if self.master.is_none() && m.soc.usb.cdc_connected() {
+            if let Some(path) = self.open(tx) {
+                eprintln!("USB: CDC console on {path} (connect with: screen {path}, or minicom -D {path})");
+                self.path = Some(path);
+            }
+        }
+        if self.master.is_some() {
+            while let Ok(bytes) = rx.try_recv() {
+                m.soc.usb.cdc_send(&bytes);
+            }
+            let out = m.soc.usb.cdc_take();
+            if !out.is_empty() {
+                use std::io::Write;
+                if let Err(e) = self.master.as_mut().unwrap().write_all(&out) {
+                    eprintln!("USB: CDC console: {e}; closing {}", self.path.as_deref().unwrap_or(""));
+                    *self = CdcPort::default();
+                }
+            }
+        }
+        // Only a real unplug tears the PTY down -- not the brief re-enumeration a chip reset
+        // causes (cdc_connected() goes false and comes back true within the same bus session).
+        // A terminal already attached to the slave end stays attached across a reset, so it's
+        // there to see the fresh boot banner once cdc_connected() is true again.
+        let reader_dead = self.reader_dead.as_ref().is_some_and(|d| d.load(std::sync::atomic::Ordering::Relaxed));
+        if (!m.soc.usb.cable || reader_dead) && self.master.is_some() {
+            if reader_dead {
+                eprintln!("USB: CDC console: the PTY's slave fully closed; opening a new one");
+            }
+            *self = CdcPort::default();
+        }
+    }
+
+    /// A PTY pair (BSD-style, `openpty`): the slave's path is handed to the user to open with
+    /// their own terminal program, same idea as `midir`'s virtual MIDI port but for a byte
+    /// stream instead of MIDI messages. A reader thread feeds `tx` (`service`'s `rx.try_recv()`
+    /// drains it) so `service` never blocks on a read.
+    #[cfg(unix)]
+    fn open(&mut self, tx: &mpsc::Sender<Vec<u8>>) -> Option<String> {
+        use nix::pty::openpty;
+        use nix::sys::termios::{cfmakeraw, tcgetattr, tcsetattr, SetArg};
+        let pty = openpty(None, None).ok()?;
+        // openpty(None, ..) leaves whatever termios the platform defaults a fresh pty to, which
+        // on Linux starts in canonical mode with software flow control (IXON/IXOFF) on. A
+        // terminal program told to open this path as a serial line (that's the point of handing
+        // it a device path instead of a pipe) applies its own raw-mode settings when it attaches
+        // -- but flow control is a port property a "serial" client can reasonably leave alone,
+        // expecting the device on the other end to honor XON/XOFF. We never send either, so if
+        // IXOFF left the kernel waiting to see one, keystrokes queue forever and look like they
+        // vanish: no echo, no error, nothing. Force raw + both flags off here, before anyone's
+        // had a chance to open the slave, so behavior does not depend on what a given client
+        // assumes about a "real" serial port.
+        if let Ok(mut t) = tcgetattr(&pty.slave) {
+            cfmakeraw(&mut t);
+            t.input_flags.remove(nix::sys::termios::InputFlags::IXON | nix::sys::termios::InputFlags::IXOFF);
+            let _ = tcsetattr(&pty.slave, SetArg::TCSANOW, &t);
+        }
+        let path = nix::unistd::ttyname(&pty.slave).ok()?.to_string_lossy().into_owned();
+        // Kept open (see `_slave`'s doc comment) instead of dropped: a terminal program still
+        // opens its own, independent fd on the same path, same as always.
+        self._slave = Some(std::fs::File::from(pty.slave));
+        let master = std::fs::File::from(pty.master);
+        let reader = master.try_clone().ok()?;
+        let tx = tx.clone();
+        let dead = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        std::thread::spawn({
+            let dead = dead.clone();
+            move || cdc_reader(reader, tx, dead)
+        });
+        self.master = Some(master);
+        self.reader_dead = Some(dead);
+        Some(path)
+    }
+    #[cfg(not(unix))]
+    fn open(&mut self, _tx: &mpsc::Sender<Vec<u8>>) -> Option<String> {
+        None
+    }
+}
+
+/// `CdcPort::open`'s reader thread: blocking reads of what a terminal on the PTY's slave end
+/// types, each push sent up through `tx` (consumed by `service`'s `rx.try_recv()`), mirroring
+/// `UsbPorts::open`'s `midir` virtual-input callback.
+#[cfg(unix)]
+fn cdc_reader(mut master: std::fs::File, tx: mpsc::Sender<Vec<u8>>, dead: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    use std::io::Read;
+    let mut buf = [0u8; 256];
+    loop {
+        match master.read(&mut buf) {
+            // Every fd on the slave closed. On Linux this master's read() now returns EOF (0)
+            // forever, even once some later process opens the slave path again -- so looping on
+            // it here would just spin, and leaving `master`/`self.reader_dead` as they were
+            // would leave `service` writing console output into a PTY nothing will ever read
+            // from again. Flag it dead and stop: `service` sees the flag and rebuilds the whole
+            // port (a fresh openpty, a fresh path) next tick.
+            Ok(0) => break,
+            Ok(n) => {
+                if tx.send(buf[..n].to_vec()).is_err() {
+                    break; // the emulation thread is gone
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    dead.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// FM1_DUMPRAM=FILE: the RAM as the run left it.
 fn dump_ram(m: &mut Machine) {
     if let Ok(path) = std::env::var("FM1_DUMPRAM") {
@@ -1845,6 +1986,7 @@ fn main() {
         }
     });
     let (usb_tx, usb_rx) = mpsc::channel::<Vec<u8>>();
+    let (cdc_tx, cdc_rx) = mpsc::channel::<Vec<u8>>();
     let usb_on = o.usb;
     // F3: a WAV of what the firmware plays, written as the emulation makes it
     let recorder: Arc<Mutex<Option<wav::Wav>>> = Arc::new(Mutex::new(None));
@@ -1864,18 +2006,24 @@ fn main() {
             let mut last_stat = Instant::now();
             let (mut stat_emu, mut stat_wall) = (0u64, Instant::now());
             let mut usb_ports = UsbPorts::default();
+            let mut cdc_port = CdcPort::default();
             let mut target = AudioTarget::new(floor_ms, Instant::now());
             let mut underruns_seen = 0u64;
             let mut audio_lost = false;
             while !quit.load(Ordering::Relaxed) {
                 while let Ok(a) = rx.try_recv() {
-                    m.soc.periph.apply(&a);
+                    if a == Action::Reset {
+                        m.soc.request_reset();
+                    } else {
+                        m.soc.periph.apply(&a);
+                    }
                 }
                 if let Some(jobs) = &jobs {
                     jobs.run(&mut m);
                 }
                 if usb_on {
                     usb_ports.service(&mut m, &usb_rx, &usb_tx);
+                    cdc_port.service(&mut m, &cdc_rx, &cdc_tx);
                 }
                 let real = start.elapsed().as_secs_f64() * 1000.0 - offset_ms;
                 let emu_ms = m.soc.periph.cycles as f64 * 1000.0 / m.soc.periph.hz as f64;
@@ -2032,7 +2180,7 @@ fn main() {
     };
     let mut space_rec = false;
     eprintln!("mouse: click/drag the keys (lower = harder; drag down on a held key = aftertouch), click buttons, drag or scroll the knobs (MASTER = volume)");
-    eprintln!("keys: A W S E D F T G Y H U J K O L P ; ' = C4..F5, Z/X OCT, Space PLAY, Shift+Space REC, 1..0 buttons, arrows and , . for SELECT/PRESETS/ALGORITHM; F3 records a WAV (to Music/fm1-emu); F4 another firmware; Esc quits");
+    eprintln!("keys: A W S E D F T G Y H U J K O L P ; ' = C4..F5, Z/X OCT, Space PLAY, Shift+Space REC, 1..0 buttons, arrows and , . for SELECT/PRESETS/ALGORITHM; F3 records a WAV (to Music/fm1-emu); F4 another firmware; F5 resets the chip (handy to watch the boot banner on an already-attached --usb CDC console); Esc quits");
     if control.on {
         eprintln!("controller: right-click a control, then move or press one of yours (MIDI learn; right-click again cancels, Delete unbinds); F1 labels, F2 keys: panel / MIDI / auto");
     }
@@ -2242,6 +2390,9 @@ fn main() {
                 Key::Comma => turn(2, -1, &mut enc_clicks, &mut turning),
                 Key::Period => turn(2, 1, &mut enc_clicks, &mut turning),
                 Key::F4 => next = open_another(),
+                Key::F5 => {
+                    let _ = tx.send(Action::Reset);
+                }
                 _ => {}
             }
         }
