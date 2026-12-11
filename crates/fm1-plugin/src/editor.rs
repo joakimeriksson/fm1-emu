@@ -8,7 +8,7 @@ use crate::{map, panel, panel_smk, Clock, Fm1Params, Lead, Link};
 use fm1_map::{KeysMode, Profile, Target};
 use fm1_soc::Board;
 use nih_plug::prelude::*;
-use nih_plug_egui::{create_egui_editor, egui, widgets};
+use nih_plug_egui::{create_egui_editor, egui, resizable_window::ResizableWindow, widgets};
 use std::sync::Arc;
 
 /// A pointer's grab: what it hit (fm1-web's panel_hit codes), where it was, what it holds.
@@ -101,7 +101,9 @@ pub fn create(params: Arc<Fm1Params>, link: Arc<Link>) -> Option<Box<dyn Editor>
         let smk = board == Board::Smk37;
         let (w, h) = if smk { (panel_smk::W, panel_smk::H) } else { (panel::W, panel::H) };
 
-        egui::TopBottomPanel::top("bar").show(ctx, |bar| {
+        // (all of it inside the window with a corner to drag, so that its size is the whole window's)
+        ResizableWindow::new("window").min_size([600.0, 440.0]).show(ctx, &params.editor_state, |root| {
+        egui::TopBottomPanel::top("bar").show_inside(root, |bar| {
             bar.horizontal_wrapped(|bar| {
                 if ui.msg_until.is_some_and(|until| std::time::Instant::now() >= until) {
                     ui.msg.clear(); ui.msg_until = None;
@@ -215,7 +217,7 @@ pub fn create(params: Arc<Fm1Params>, link: Arc<Link>) -> Option<Box<dyn Editor>
         if ui.profiles.is_empty() {
             ui.profiles = fm1_map::all_profiles().0;
         }
-        egui::TopBottomPanel::top("controller").show(ctx, |bar| {
+        egui::TopBottomPanel::top("controller").show_inside(root, |bar| {
             bar.horizontal_wrapped(|bar| {
                 bar.label("Controller").on_hover_text("A MIDI controller as the FM-1's panel: its pads hold the buttons, its knobs turn the encoders, its keys press the panel's keys (or go to the firmware's MIDI IN). Profiles are JSON; yours are saved in your settings folder's fm1-emu\\controllers");
                 let now = ui.map_profile.as_ref().map(|p| p.name.clone());
@@ -275,7 +277,7 @@ pub fn create(params: Arc<Fm1Params>, link: Arc<Link>) -> Option<Box<dyn Editor>
         });
 
 
-        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(egui::Color32::from_rgb(0x18, 0x19, 0x1b))).show(ctx, |c| {
+        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(egui::Color32::from_rgb(0x18, 0x19, 0x1b))).show_inside(root, |c| {
             let avail = c.available_rect_before_wrap();
             let k = (avail.width() / w as f32).min(avail.height() / h as f32);
             let rect = egui::Rect::from_center_size(avail.center(), egui::vec2(w as f32 * k, h as f32 * k));
@@ -431,6 +433,7 @@ pub fn create(params: Arc<Fm1Params>, link: Arc<Link>) -> Option<Box<dyn Editor>
             if let Some(t) = &ui.tex {
                 c.painter().image(t.id(), rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
             }
+        });
         });
         ctx.request_repaint_after(std::time::Duration::from_millis(33));
     })
