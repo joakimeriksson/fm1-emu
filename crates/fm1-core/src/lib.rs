@@ -3887,7 +3887,19 @@ impl Cpu {
             // goto from inside it back out of it (`pred_left_back`)
             self.pred_skips.retain(|&(te, _, ts)| pc <= te && !(back && ts <= at && at < te && pred_left_back(pc, ts, next_pc, rets)));
         }
-        if self.rep_end != 0 && jumped.is_none() && self.pc == self.rep_end {
+        // A branch from inside a rep block to its own end (`rep N k { ...; goto 0 }`) leaves the
+        // rep outright: no further iterations. The JieLi compiler-rt atomics are exactly this
+        // shape, `rep 8 2 { r3 = icfg; cli; goto 0 }; ...; icfg = r3` -- the rep only makes
+        // "save icfg, then disable" uninterruptible. Previously such a branch skipped the rep
+        // bookkeeping entirely, leaving rep_end stuck non-zero, and irq_ready() (which requires
+        // rep_end == 0) never let an interrupt through again. Merely counting it as one finished
+        // iteration is not enough either: the second pass would re-read icfg *after* the cli,
+        // and the closing `icfg = r3` would leave interrupts off after every atomic call. A jump
+        // from *outside* the block that happens to land on rep_end is still not the rep's doing.
+        let rep_block_own_branch = jumped.is_some() && self.rep_start <= at && at < self.rep_end;
+        if self.rep_end != 0 && self.pc == self.rep_end && rep_block_own_branch {
+            self.rep_end = 0;
+        } else if self.rep_end != 0 && jumped.is_none() && self.pc == self.rep_end {
             // fell off the end of a rep block: count down, loop or finish
             let remaining = match self.rep_reg {
                 Some(r) => {
@@ -5058,6 +5070,39 @@ mod tests {
         let mut cpu = Cpu::new(0);
         cpu.step(&mut ram).unwrap();
         assert_eq!(cpu.pc, 4); // 2 + 2
+    }
+
+    /// `rep 8 2 { nop; nop; nop; goto 0 }` (`30 81` + `00 00` x3 + `04 80`, bytes lifted from a
+    /// real build's disassembly): the block's own branch to its end leaves the rep after one
+    /// pass, and rep_end is cleared (stuck non-zero, irq_ready() would never pass again).
+    #[test]
+    fn a_rep_blocks_own_branch_to_its_end_finishes_the_rep() {
+        let code = [0x30u8, 0x81, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x80];
+        let mut ram = FlatRam::new(code.to_vec());
+        let mut cpu = Cpu::new(0);
+        for _ in 0..5 {
+            cpu.step(&mut ram).unwrap();
+        }
+        assert_eq!(cpu.pc, 10, "the block's own goto leaves the rep after one pass (3 nops + the branch)");
+        assert_eq!(cpu.rep_end, 0, "stuck non-zero: irq_ready() would never pass again");
+    }
+
+    /// compiler-rt's `__sync_fetch_and_or_4` prologue, bytes as linked into a pi32v2 build:
+    /// `rep 8 2 { r3 = icfg; cli; goto 0 }`. r3 must hold icfg as it was *before* the cli
+    /// (global enable, bit 9, set), or the function's closing `icfg = r3` leaves interrupts off.
+    #[test]
+    fn an_atomic_prologue_saves_icfg_before_its_cli() {
+        let code = [0x30u8, 0x81, 0x64, 0xe0, 0x00, 0x3b, 0x60, 0x00, 0x04, 0x80];
+        let mut ram = FlatRam::new(code.to_vec());
+        let mut cpu = Cpu::new(0);
+        cpu.ie = true;
+        for _ in 0..4 {
+            cpu.step(&mut ram).unwrap();
+        }
+        assert_eq!(cpu.pc, 10);
+        assert_eq!(cpu.rep_end, 0);
+        assert!(!cpu.ie, "the cli ran");
+        assert_ne!(cpu.regs[3] & 0x200, 0, "r3 saved icfg with the global enable still set");
     }
 
     #[test]
