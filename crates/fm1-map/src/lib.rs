@@ -313,6 +313,11 @@ pub struct Profile {
     /// track has (4-16), where channel 1 always plays track 1.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub midi_ch: u8,
+    /// The buttons' lights back to the controller: each button that is lit sends the note or CC
+    /// bound to it with this velocity or value (on many controllers the pad's colour), and 0 when
+    /// it goes out. 0 (left out): nothing is sent.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub light: u8,
     #[serde(default)]
     pub bindings: Vec<Binding>,
     /// Notes for people: how to set the controller up for it.
@@ -326,6 +331,22 @@ impl Profile {
     }
     pub fn to_json(&self) -> String {
         serde_json::to_string_pretty(self).unwrap_or_default()
+    }
+    /// The message that shows button `id` lit on the controller: what is bound to it, a note on or
+    /// a CC with `light` as its value. None: lights are off, or no one note or CC is bound.
+    pub fn light_of(&self, id: u8) -> Option<[u8; 3]> {
+        if self.light == 0 {
+            return None;
+        }
+        let v = self.light.min(127);
+        self.bindings.iter().filter(|b| b.to == Target::Button(id)).find_map(|b| {
+            let ch = b.src.ch.unwrap_or(1).clamp(1, 16) - 1;
+            match (b.src.note, b.src.cc) {
+                (Some(n), _) => Some([0x90 | ch, n & 127, v]),
+                (None, Some(c)) => Some([0xb0 | ch, c & 127, v]),
+                _ => None,
+            }
+        })
     }
     /// The tag the overlay shows on target `t`, if something is bound to it.
     pub fn tag_of(&self, t: Target) -> Option<String> {

@@ -231,6 +231,9 @@ pub struct Fm1 {
     next: [f32; 2],
     /// MIDI clock from the host's transport
     clock: clock::Clock,
+    /// the button lights as last sent to the host, and the samples since they were all sent
+    lights: [u32; 14],
+    lights_age: usize,
 }
 
 impl Default for Fm1 {
@@ -250,6 +253,8 @@ impl Default for Fm1 {
             cur: [0.0; 2],
             next: [0.0; 2],
             clock: clock::Clock::default(),
+            lights: [0; 14],
+            lights_age: 0,
         }
     }
 }
@@ -273,6 +278,7 @@ impl Fm1 {
                 late: 0,
             }),
             quit: Default::default(),
+            lights: Default::default(),
         });
         let (tx, rx) = mpsc::channel();
         let (midi_tx, midi_rx) = rtrb::RingBuffer::new(4096);
@@ -312,6 +318,18 @@ fn midi_len(status: u8) -> u8 {
     }
 }
 
+/// A button's light (`engine::light_word`) as the event that shows it, lit or (`off`) out.
+fn light_event(word: u32, off: bool) -> NoteEvent<()> {
+    let (status, note, value) = ((word >> 16) as u8, (word >> 8) as u8, word as u8);
+    let (timing, voice_id, channel) = (0, None, status & 0x0f);
+    let value = if off { 0.0 } else { value as f32 / 127.0 };
+    match status & 0xf0 {
+        0xb0 => NoteEvent::MidiCC { timing, channel, cc: note, value },
+        _ if off => NoteEvent::NoteOff { timing, voice_id, channel, note, velocity: 0.0 },
+        _ => NoteEvent::NoteOn { timing, voice_id, channel, note, velocity: value },
+    }
+}
+
 impl Plugin for Fm1 {
     const NAME: &'static str = "FM-1";
     const VENDOR: &'static str = "fm1-emu";
@@ -325,6 +343,7 @@ impl Plugin for Fm1 {
         ..AudioIOLayout::const_default()
     }];
     const MIDI_INPUT: MidiConfig = MidiConfig::MidiCCs;
+    const MIDI_OUTPUT: MidiConfig = MidiConfig::MidiCCs;
     const SAMPLE_ACCURATE_AUTOMATION: bool = false;
 
     type SysExMessage = ();
@@ -392,6 +411,7 @@ impl Plugin for Fm1 {
         }
         let start = self.taken;
         let t = ctx.transport();
+        let t_rate = t.sample_rate;
         let on = self.params.host_sync.value();
         let clock = self.clock.block(on, t.playing, t.tempo, t.pos_beats(), t.sample_rate as f64, buffer.samples());
         let mut clock = clock.as_slice().iter().copied().peekable();
@@ -421,6 +441,27 @@ impl Plugin for Fm1 {
         for (t, b) in clock {
             if let Some(m) = self.midi.as_mut() {
                 let _ = m.push(Midi { frame: frame_of(t), bytes: [b, 0, 0], len: 1 });
+            }
+        }
+        // the panel's button lights, to the controller: what changed, and the lit ones again every
+        // second (a controller that changed its pads' mode has forgotten them)
+        self.lights_age += buffer.samples();
+        let again = self.lights_age as f32 >= t_rate;
+        if again {
+            self.lights_age = 0;
+        }
+        if let Some(l) = &self.link {
+            const LIT: u32 = 1 << 24;
+            for (last, now) in self.lights.iter_mut().zip(&l.shared.lights) {
+                let now = now.load(std::sync::atomic::Ordering::Relaxed);
+                // (out, or bound to another control now: the old one goes dark)
+                if *last & LIT != 0 && *last != now {
+                    ctx.send_event(light_event(*last, true));
+                }
+                if now & LIT != 0 && (*last != now || again) {
+                    ctx.send_event(light_event(now, false));
+                }
+                *last = now;
             }
         }
         let Some(rx) = self.audio.as_mut() else { return ProcessStatus::Normal };

@@ -445,3 +445,15 @@ fn a_learned_cc_starts_at_the_value_it_was_learned_with() {
     let v = run(&mut m, &[&[0xb0, 22, 127], &[0xb0, 22, 0]]);
     assert_eq!(v, vec![Out::Key { id: 3, down: true, vel: 0 }, Out::Key { id: 3, down: false, vel: 0 }]);
 }
+
+#[test]
+fn a_lit_button_is_the_message_bound_to_it() {
+    let json = |light: &str| format!(
+        r#"{{ "name": "x", {light} "bindings": [
+            {{ "src": {{ "ch": 6, "note": 44 }}, "to": "PLAY" }}, {{ "src": {{ "cc": 20 }}, "to": "ARP" }} ] }}"#);
+    let p = Profile::from_json(&json(r#""light": 21,"#)).unwrap();
+    assert_eq!(p.light_of(12), Some([0x95, 44, 21]), "PLAY: its note, on its channel");
+    assert_eq!(p.light_of(10), Some([0xb0, 20, 21]), "ARP: its CC");
+    assert_eq!(p.light_of(13), None, "REC: nothing bound");
+    assert_eq!(Profile::from_json(&json("")).unwrap().light_of(12), None, "no light: nothing is sent");
+}
