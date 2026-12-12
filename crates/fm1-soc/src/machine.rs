@@ -869,7 +869,7 @@ pub fn cpu0_step(cpu: &mut Cpu, soc: &mut Soc) -> Result<(), String> {
 /// the instructions run: n, or fewer when cpu0 released cpu1 or the chip reset (it stops right
 /// there; after a reset `soc.resets` has counted up, and cpu0 is back at its start), or when
 /// it found a lock core 1 holds (`Soc::waits`, with core 1 running: `run_dual` hands over), or
-/// when a skip moved the clock with core 1 awake (`Periph::skipped`: core 1 runs through it first).
+/// when a skip moved the clock with core 1 to run (`core1_runs`: it runs through the skip first).
 pub fn run_blocks(cpu: &mut Cpu, soc: &mut Soc, n: u32, pending_tick: &mut bool) -> Result<u32, String> {
     // (more than asked, to the end of a later slice, where a loop skip went past this one: `LoopSkip`)
     let mut n = n;
@@ -957,8 +957,9 @@ pub fn run_blocks(cpu: &mut Cpu, soc: &mut Soc, n: u32, pending_tick: &mut bool)
         if soc.waits[0].is_some() {
             break; // spinning on a lock core 1 holds: core 1 runs now (run_dual)
         }
-        if soc.periph.skipped != skipped && soc.cpu1_running && !soc.cpu1_idle {
-            break; // the clock skipped with core 1 awake: core 1 runs through it now (run_dual)
+        if soc.periph.skipped != skipped && soc.cpu1_running && core1_runs(soc) {
+            soc.core1_skip = soc.periph.skipped - skipped;
+            break; // the clock skipped with core 1 to run: it runs through the skip now (run_dual)
         }
     }
     if let Some(passed) = soc.loop_skip.passed.as_mut() {
@@ -1200,7 +1201,6 @@ fn run_dual_from(
         let mut k = (n - done).min(SLICE);
         while k > 0 {
             let c0 = soc.periph.cycles;
-            let skipped0 = soc.periph.skipped;
             let ran = if soc.core_paused(0) && !soc.reset_due() {
                 soc.advance(k as u64); // held by cpu1 (C0_CON bit 2): time runs on
                 if soc.reset_due() {
@@ -1257,12 +1257,12 @@ fn run_dual_from(
             // through a skip of the clock a slice at a time, the clock moving with it: run at the
             // skip's end, core 1 would read TIMER4 there throughout, and a poll of it ends its run
             // (`run_cpu1`) with the rest of the skip not run
-            let skip = (soc.periph.skipped - skipped0).min(dt);
-            let jump = if skip > SLICE as u64 && !soc.cpu1_idle { skip } else { 0 };
+            let skip = std::mem::take(&mut soc.core1_skip);
+            let jump = if skip > SLICE as u64 { skip } else { 0 };
             let end = soc.periph.cycles;
             soc.periph.cycles = end - jump;
             run_cpu1_on(c1, soc, dt - jump, None)?;
-            while soc.periph.cycles < end && !soc.cpu1_idle {
+            while soc.periph.cycles < end && core1_runs(soc) {
                 let step = (end - soc.periph.cycles).min(SLICE as u64);
                 soc.periph.cycles += step;
                 run_cpu1_on(c1, soc, step, None)?;
@@ -1297,6 +1297,11 @@ fn run_dual_from(
         }
     }
     Ok(done)
+}
+
+/// Core 1 is awake, or an interrupt of its bank is pending, which wakes it at its next run.
+fn core1_runs(soc: &Soc) -> bool {
+    !soc.cpu1_idle || soc.pending_irq_for(1).is_some()
 }
 
 /// `run_cpu1` for `run_dual`: a fault on core 1 halts the machine, unless the core survives
@@ -2578,6 +2583,109 @@ mod tests {
             assert!(lag <= CPU_HZ / 50_000 + 2 * SLICE as u64, "cpu0 saw core 1 {lag} cycles behind (jit {jit})");
             let rounds = word(&soc, ROUNDS) as u64;
             assert!(rounds * SLICE as u64 >= 2 * soc.periph.cycles, "core 1 ran {rounds} rounds in {} cycles (jit {jit})", soc.periph.cycles);
+        }
+    }
+
+    #[test]
+    fn core_1_woken_by_cpu0_runs_through_its_timer4_skips() {
+        // cpu0 raises core 1's software interrupt (ILAT bit 0, IRQ 120) each round, then polls
+        // TIMER4 and copies core 1's last reading beside its own; core 1 sleeps, and awake
+        // clears the interrupt and stores TIMER4
+        const C0: u32 = RAM_BASE + 0x10000;
+        const SEEN: u32 = RAM_BASE + 0x10004;
+        const C1: u32 = RAM_BASE + 0x1000c;
+        const T4: u32 = 0x10804;
+        const IDLE: [u8; 2] = [0x01, 0x00];
+        let load = |a: u32| [&imm32(1, a + 544)[..], &LOAD].concat();
+        let setup0 = [imm32(5, C0), imm32(6, SEEN), imm32(4, 0x1eef1a0), imm32(3, 1), imm32(7, XIP_BASE + 30)].concat();
+        assert_eq!(setup0.len(), 30, "cpu0's loop starts after its setup");
+        let cpu0 = [&setup0[..], &st(4, 3), &load(T4), &st(5, 2), &load(C1), &st(6, 2), &goto_r(7)].concat();
+        let at1 = XIP_BASE + cpu0.len() as u32;
+        let setup1 = [imm32(1, T4 + 544), imm32(5, C1), imm32(4, 0x1eef1a4), imm32(3, 1), imm32(6, at1 + 30)].concat();
+        assert_eq!(setup1.len(), 30, "core 1's loop starts after its setup");
+        let core1 = [&setup1[..], &IDLE, &st(4, 3), &LOAD, &st(5, 2), &goto_r(6)].concat();
+        for jit in [false, true] {
+            let (mut cpu, mut soc) = machine(&[&cpu0[..], &core1].concat(), &[], false);
+            cpu.jit_on = jit;
+            soc.periph.skip_idle = true;
+            soc.write32(0x10800, 1);
+            soc.write32(0x1eef33c, 0x3);
+            soc.take_boot(&cpu);
+            soc.write32(0x01c7_fff8, at1);
+            soc.write32(0x10008, 8);
+            let (mut c1, mut t, mut lag) = (None, false, 0);
+            while soc.periph.cycles < 2_000_000 {
+                run_dual(&mut c1, &mut soc, SLICE, 1 << 20, jit, |s, k| run_blocks(&mut cpu, s, k, &mut t)).unwrap();
+                lag = lag.max(word(&soc, C0).saturating_sub(word(&soc, SEEN)));
+            }
+            assert!(soc.periph.skipped > 1_000_000, "cpu0's polls skipped {} cycles", soc.periph.skipped);
+            assert!(word(&soc, SEEN) > 0, "core 1 never woke (jit {jit})");
+            let lag = lag as u64 * CPU_HZ / 24_000_000;
+            assert!(lag <= CPU_HZ / 50_000 + 2 * SLICE as u64, "cpu0 saw core 1 {lag} cycles behind (jit {jit})");
+        }
+    }
+
+    #[test]
+    fn core_1_woken_after_a_skip_does_not_run_before_its_interrupt() {
+        // cpu0 and core 1 asleep with nothing pending: the clock skips to TIMER0's tick (1 ms),
+        // which is in core 1's bank only; awake, core 1 stores TIMER4
+        const C1: u32 = RAM_BASE + 0x1000c;
+        const IDLE: [u8; 2] = [0x01, 0x00];
+        let cpu0 = [&imm32(7, XIP_BASE + 6)[..], &IDLE, &goto_r(7)].concat();
+        let at1 = XIP_BASE + cpu0.len() as u32;
+        let core1 = [&imm32(1, 0x10804 + 544)[..], &imm32(5, C1), &IDLE, &LOAD, &st(5, 2), &[0xf7, 0x9f]].concat();
+        for jit in [false, true] {
+            let (mut cpu, mut soc) = machine(&[&cpu0[..], &core1].concat(), &[], false);
+            cpu.jit_on = jit;
+            soc.periph.skip_idle = true;
+            soc.write32(0x10800, 1);
+            soc.take_boot(&cpu);
+            soc.write32(0x01c7_fff8, at1);
+            soc.write32(0x10008, 8);
+            let (mut c1, mut t) = (None, false);
+            let mut slice = |soc: &mut Soc| run_dual(&mut c1, soc, SLICE, 1 << 20, jit, |s, k| run_blocks(&mut cpu, s, k, &mut t)).unwrap();
+            (0..8).for_each(|_| slice(&mut soc));
+            assert!(soc.cpu1_idle && soc.periph.skipped == 0, "both asleep, nothing to skip to");
+            soc.write32(0x1eef300, 0x3 << 16);
+            soc.write32(0x10408, 24_000);
+            soc.write32(0x10404, 0);
+            let due = soc.periph.cycles + CPU_HZ / 1000;
+            soc.write32(0x10400, 0x4009);
+            while word(&soc, C1) == 0 && soc.periph.cycles < 2 * due {
+                slice(&mut soc);
+            }
+            assert!(soc.periph.skipped > 200_000, "cpu0's idle skipped {} cycles", soc.periph.skipped);
+            let read = word(&soc, C1) as u64 * CPU_HZ / 24_000_000;
+            assert!((due..due + 2 * SLICE as u64).contains(&read), "core 1 read {read}, its interrupt came at {due} (jit {jit})");
+        }
+    }
+
+    #[test]
+    fn core_1_idling_with_its_interrupt_pending_runs_on_through_a_skip() {
+        // cpu0 polls TIMER4, which skips its clock 20 us at a time; core 1 raises its own software
+        // interrupt, idles (it wakes at once), clears it and counts the round
+        const IDLE: [u8; 2] = [0x01, 0x00];
+        let cpu0 = [&imm32(1, 0x10804 + 544)[..], &imm32(7, XIP_BASE + 12), &LOAD, &goto_r(7)].concat();
+        let at1 = XIP_BASE + cpu0.len() as u32;
+        let setup1 = [imm32(4, 0x1eef1a0), imm32(5, 0x1eef1a4), imm32(2, 1), imm32(1, ROUNDS), imm32(6, at1 + 30)].concat();
+        assert_eq!(setup1.len(), 30, "core 1's loop starts after its setup");
+        let core1 = [&setup1[..], &st(4, 2), &IDLE, &st(5, 2), &add1(3), &st(1, 3), &goto_r(6)].concat();
+        for jit in [false, true] {
+            let (mut cpu, mut soc) = machine(&[&cpu0[..], &core1].concat(), &[], false);
+            cpu.jit_on = jit;
+            soc.periph.skip_idle = true;
+            soc.write32(0x10800, 1);
+            soc.write32(0x1eef33c, 0x3);
+            soc.take_boot(&cpu);
+            soc.write32(0x01c7_fff8, at1);
+            soc.write32(0x10008, 8);
+            let (mut c1, mut t) = (None, false);
+            while soc.periph.cycles < 2_000_000 {
+                run_dual(&mut c1, &mut soc, SLICE, 1 << 20, jit, |s, k| run_blocks(&mut cpu, s, k, &mut t)).unwrap();
+            }
+            assert!(soc.periph.skipped > 1_000_000, "cpu0's polls skipped {} cycles", soc.periph.skipped);
+            let rounds = word(&soc, ROUNDS) as u64;
+            assert!(rounds * 2 * SLICE as u64 >= soc.periph.cycles, "core 1 ran {rounds} rounds in {} cycles (jit {jit})", soc.periph.cycles);
         }
     }
 
