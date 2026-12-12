@@ -868,7 +868,8 @@ pub fn cpu0_step(cpu: &mut Cpu, soc: &mut Soc) -> Result<(), String> {
 /// `pending_tick` carries a tick already spent on the next instruction across calls. Returns
 /// the instructions run: n, or fewer when cpu0 released cpu1 or the chip reset (it stops right
 /// there; after a reset `soc.resets` has counted up, and cpu0 is back at its start), or when
-/// it found a lock core 1 holds (`Soc::waits`, with core 1 running: `run_dual` hands over).
+/// it found a lock core 1 holds (`Soc::waits`, with core 1 running: `run_dual` hands over), or
+/// when a skip moved the clock with core 1 awake (`Periph::skipped`: core 1 runs through it first).
 pub fn run_blocks(cpu: &mut Cpu, soc: &mut Soc, n: u32, pending_tick: &mut bool) -> Result<u32, String> {
     // (more than asked, to the end of a later slice, where a loop skip went past this one: `LoopSkip`)
     let mut n = n;
@@ -924,6 +925,7 @@ pub fn run_blocks(cpu: &mut Cpu, soc: &mut Soc, n: u32, pending_tick: &mut bool)
             }
         }
         let mut stepped = false;
+        let skipped = soc.periph.skipped;
         match cpu.run_fast(soc, n - done) {
             Ok((0, _)) => {
                 if let Err(e) = cpu.step(soc) {
@@ -954,6 +956,9 @@ pub fn run_blocks(cpu: &mut Cpu, soc: &mut Soc, n: u32, pending_tick: &mut bool)
         }
         if soc.waits[0].is_some() {
             break; // spinning on a lock core 1 holds: core 1 runs now (run_dual)
+        }
+        if soc.periph.skipped != skipped && soc.cpu1_running && !soc.cpu1_idle {
+            break; // the clock skipped with core 1 awake: core 1 runs through it now (run_dual)
         }
     }
     if let Some(passed) = soc.loop_skip.passed.as_mut() {
@@ -1195,6 +1200,7 @@ fn run_dual_from(
         let mut k = (n - done).min(SLICE);
         while k > 0 {
             let c0 = soc.periph.cycles;
+            let skipped0 = soc.periph.skipped;
             let ran = if soc.core_paused(0) && !soc.reset_due() {
                 soc.advance(k as u64); // held by cpu1 (C0_CON bit 2): time runs on
                 if soc.reset_due() {
@@ -1248,14 +1254,27 @@ fn run_dual_from(
                 }
             };
             let dt = soc.periph.cycles - from;
-            run_cpu1_on(c1, soc, dt, None)?;
+            // through a skip of the clock a slice at a time, the clock moving with it: run at the
+            // skip's end, core 1 would read TIMER4 there throughout, and a poll of it ends its run
+            // (`run_cpu1`) with the rest of the skip not run
+            let skip = (soc.periph.skipped - skipped0).min(dt);
+            let jump = if skip > SLICE as u64 && !soc.cpu1_idle { skip } else { 0 };
+            let end = soc.periph.cycles;
+            soc.periph.cycles = end - jump;
+            run_cpu1_on(c1, soc, dt - jump, None)?;
+            while soc.periph.cycles < end && !soc.cpu1_idle {
+                let step = (end - soc.periph.cycles).min(SLICE as u64);
+                soc.periph.cycles += step;
+                run_cpu1_on(c1, soc, step, None)?;
+            }
+            soc.periph.cycles = end;
             // (a denial at the slice's last instruction: taken, and the next slice's try sets it again or not)
             let wait = soc.waits[0].take();
             if k == 0 {
                 break;
             }
-            // (short of the slice with no lock to wait for: a latched release, see run_blocks;
-            // the rest of the slice is forfeited)
+            // (short of the slice with no lock to wait for: a latched release or a skip of the
+            // clock, see run_blocks; the rest of the slice is forfeited)
             let Some(w) = wait else {
                 done += k;
                 break;
@@ -2522,6 +2541,44 @@ mod tests {
         bus.budget = 1 << 20;
         bus.read32(0x10804);
         assert!(bus.budget > 1);
+    }
+
+    #[test]
+    fn core_1_keeps_up_with_cpu0_through_its_timer4_skips() {
+        // cpu0 polls TIMER4, which skips its clock 20 us at a time, and copies core 1's last
+        // reading beside its own; core 1 reads TIMER4 and counts its rounds (#273: FM1 Open's
+        // audio ISR found core 1's block unfinished, and core 1 timed its render to the jump's end)
+        const C0: u32 = RAM_BASE + 0x10000;
+        const SEEN: u32 = RAM_BASE + 0x10004;
+        const C1: u32 = RAM_BASE + 0x1000c;
+        const T4: u32 = 0x10804;
+        let load = |a: u32| [&imm32(1, a + 544)[..], &LOAD].concat();
+        let setup0 = [imm32(5, C0), imm32(6, SEEN), imm32(7, XIP_BASE + 18)].concat();
+        assert_eq!(setup0.len(), 18, "cpu0's loop starts after its setup");
+        let cpu0 = [&setup0[..], &load(T4), &st(5, 2), &load(C1), &st(6, 2), &goto_r(7)].concat();
+        let at1 = XIP_BASE + cpu0.len() as u32;
+        let setup1 = [imm32(1, T4 + 544), imm32(5, C1), imm32(4, ROUNDS), imm32(6, at1 + 24)].concat();
+        assert_eq!(setup1.len(), 24, "core 1's loop starts after its setup");
+        let core1 = [&setup1[..], &LOAD, &st(5, 2), &add1(3), &st(4, 3), &goto_r(6)].concat();
+        for jit in [false, true] {
+            let (mut cpu, mut soc) = machine(&[&cpu0[..], &core1].concat(), &[], false);
+            cpu.jit_on = jit;
+            soc.periph.skip_idle = true;
+            soc.write32(0x10800, 1);
+            soc.take_boot(&cpu);
+            soc.write32(0x01c7_fff8, at1);
+            soc.write32(0x10008, 8);
+            let (mut c1, mut t, mut lag) = (None, false, 0);
+            while soc.periph.cycles < 2_000_000 {
+                run_dual(&mut c1, &mut soc, SLICE, 1 << 20, jit, |s, k| run_blocks(&mut cpu, s, k, &mut t)).unwrap();
+                lag = lag.max(word(&soc, C0).saturating_sub(word(&soc, SEEN)));
+            }
+            assert!(soc.periph.skipped > 1_000_000, "cpu0's polls skipped {} cycles", soc.periph.skipped);
+            let lag = lag as u64 * CPU_HZ / 24_000_000;
+            assert!(lag <= CPU_HZ / 50_000 + 2 * SLICE as u64, "cpu0 saw core 1 {lag} cycles behind (jit {jit})");
+            let rounds = word(&soc, ROUNDS) as u64;
+            assert!(rounds * SLICE as u64 >= 2 * soc.periph.cycles, "core 1 ran {rounds} rounds in {} cycles (jit {jit})", soc.periph.cycles);
+        }
     }
 
     #[test]
