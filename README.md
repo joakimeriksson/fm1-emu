@@ -203,7 +203,7 @@ is done and not answered.
 The calls are run by the emulation between two of its runs, and all the connections together get
 a tenth of its time: programs that ask as fast as they are answered wait for one another, and the
 emulation keeps its pace. On an FM-1 the buttons are ids 0 to 13 (OCT-, OCT+, FX,
-SCL, ENV, LFO, EDIT, GLO, HOME, SAVE, ARP, SEQ, PLAY, REC), the keys 14 to 40 (F3 to G5; 21 is C4),
+SEL, ENV, LFO, EDIT, GLO, HOME, SAVE, ARP, SEQ, PLAY, REC), the keys 14 to 40 (F3 to G5; 21 is C4),
 and the encoders 0 to 6 (SELECT, ALGORITHM, KNOB1 to KNOB4, PRESETS).
 
 Input events, with no answer, hold a key for as long as the sender likes:

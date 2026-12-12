@@ -774,7 +774,7 @@ set3d(want3d());
 boardChanged = () => set3d(want3d());   // the SMK-37 has no 3D model: its flat panel
 
 // computer keyboard: A W S E D F T G Y H U J K O L P ; ' = C4..F5, Z X OCT- OCT+, Space PLAY,
-// Shift+Space REC, 1..0 FX SCL ENV LFO EDIT GLO HOME SAVE ARP SEQ, arrows / , . encoders. SMK-37:
+// Shift+Space REC, 1..0 FX SEL ENV LFO EDIT GLO HOME SAVE ARP SEQ, arrows / , . encoders. SMK-37:
 // the same notes (keys 12..29), Z X OCTAVE- / +, Space SEQ PLAY, Shift+Space SEQ REC, 1..8 the top
 // pads, arrows K1 / K2, , . K3. (REC was R, in the gap of the black keys' row: a slip started a
 // recording.)
