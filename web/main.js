@@ -101,6 +101,9 @@ let mhz = pickedMhz, floorMhz = 0;
 const latencyOf = (v) => (["interactive", "balanced", "playback"].includes(v) ? v : null);
 let latency = latencyOf(params.get("latency")) || latencyOf(stored("fm1.latency")) || "interactive";
 
+// whether the browser takes that buffer: one without support for latencyHint (Firefox) never reads the option
+let bufferRead = false;
+
 const canvas = document.getElementById("panel");
 const ctx = canvas.getContext("2d");
 const status = document.getElementById("status");
@@ -1035,16 +1038,27 @@ const perf = {
     warnBox.hidden = false;
   },
   // for a bug report: what the device is and how it kept up
-  report() {
+  report(processor) {
     const r = (v, d = 0) => (Number.isFinite(v) ? v.toFixed(d) : "?");
     const loads = this.loads.map((l) => Math.round(100 * l)), jit = this.jit;
+    const on = running || { fw, mhz }, firmware = [on.fw.id, on.fw.version];
+    if (on.fw.id === "link" || on.fw.id === "local") firmware.push(JSON.stringify(on.fw.name));
+    if (on.fw.link) {
+      // (without its query: a share link's key would end up in a public bug report)
+      const url = new URL(on.fw.package);
+      firmware.push(url.origin + url.pathname);
+    }
+    const build = /[?&]v=([\w.-]+)/.exec(document.querySelector('script[src^="main.js"]')?.src)?.[1];
     return [
-      `FM-1 emulator report (${location.origin}${location.pathname})`,
-      `firmware: ${fw.id} ${fw.version || ""} · clock ${mhz} MHz · JIT ${params.get("jit") === "0" ? "off" : "on"}` +
+      `FM-1 emulator report (${location.origin}${location.pathname} · build ${build ?? "?"})`,
+      `firmware: ${firmware.filter(Boolean).join(" ")} · package ${running?.record.hash.slice(0, 16) ?? "?"} · ` +
+        `clock ${on.mhz} MHz · JIT ${params.get("jit") === "0" ? "off" : "on"}` +
         (CHIP === "p25q80" ? "" : ` · flash ${CHIP}`),
       `browser: ${navigator.userAgent}`,
-      `cores: ${navigator.hardwareConcurrency ?? "?"} · memory: ${navigator.deviceMemory ?? "?"} GB`,
-      `audio: ${ac ? `${ac.sampleRate} Hz, buffer "${latency}", base latency ${r(1000 * (ac.baseLatency ?? NaN), 1)} ms, ` +
+      `cores: ${navigator.hardwareConcurrency ?? "?"} · memory: ${navigator.deviceMemory ?? "?"} GB · processor: ${processor ||
+        (/Macintosh/.test(navigator.userAgent) ? "? (browsers say Intel on every Mac)" : "?")}`,
+      `audio: ${ac ? `${ac.sampleRate} Hz, buffer "${latency}"${bufferRead ? "" : " (this browser ignores it)"}, ` +
+        `base latency ${r(1000 * (ac.baseLatency ?? NaN), 1)} ms, ` +
         `output latency ${r(1000 * (ac.outputLatency ?? NaN), 1)} ms` : "not started"}`,
       `speed (emulated time per time spent emulating, last ${this.speeds.length} s): ${this.speeds.map((v) => r(v, 2)).join(" ")}x real time`,
       `load (last ${loads.length} s): ${loads.join(" ")}% · worst quantum since the audio started ${r(this.worst, 1)} ms of ${r(128 / 44.1, 1)}`,
@@ -1058,12 +1072,15 @@ const perf = {
   },
 };
 document.getElementById("perfwarn-copy").addEventListener("click", async (e) => {
-  const b = e.currentTarget;
+  const b = e.currentTarget, ua = navigator.userAgentData;
+  // (awaited only where there is one: Safari copies only while it still handles the click)
+  const processor = ua?.getHighEntropyValues && (await ua.getHighEntropyValues(["architecture"]).catch(() => null))?.architecture;
+  const text = perf.report(processor);
   try {
-    await navigator.clipboard.writeText(perf.report());
+    await navigator.clipboard.writeText(text);
     b.textContent = "Copied";
   } catch {
-    prompt("Copy this report:", perf.report());     // (no clipboard access: let them copy it)
+    prompt("Copy this report:", text);     // (no clipboard access: let them copy it)
   }
   setTimeout(() => { b.textContent = "Copy a report"; }, 2000);
 });
@@ -1325,7 +1342,8 @@ function show(session) {
 
 // the audio graph: a context with the chosen buffer, the emulator's worklet node in it
 async function startAudio(auto = false) {
-  ac = new AudioContext({ sampleRate: 44100, latencyHint: latency });
+  bufferRead = false;
+  ac = new AudioContext({ sampleRate: 44100, get latencyHint() { bufferRead = true; return latency; } });
   // (auto: without a click, only where the browser lets this page play: else the context is closed again)
   if (auto && ac.state !== "running" && !await new Promise((resolve) => {
     const timer = setTimeout(() => resolve(false), 500);
