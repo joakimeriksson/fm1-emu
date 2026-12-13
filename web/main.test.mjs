@@ -47,7 +47,8 @@ async function page(disk = storage(), initialSearch = '', selected = '', manualB
   const elements = new Map();
   const document = { documentElement: new Element(),
     getElementById(id) { if (!elements.has(id)) elements.set(id, new Element()); return elements.get(id); },
-    createElement() { return new Element(); }, querySelector() { return new Element(); }, addEventListener() {} };
+    createElement() { return new Element(); }, addEventListener() {},
+    querySelector(css) { return Object.assign(new Element(), css.startsWith('script') && { src: 'http://localhost/main.js?v=abc1234' }); } };
   const cat = { default: 'a', firmwares: ['a', 'b'].map(id => ({ id, name: id, version: '1',
     package: `https://example.test/${id}.fwsc`, author: 'test', license: 'MIT', about: '' })) };
   let audio;
@@ -136,6 +137,7 @@ test('backup import replaces the same running hash without a stale revision and 
   const reloaded = await page(p.disk, '?fw=local', 'local');
   assert.equal(reloaded.api.fw.id, 'local');
   await reloaded.api.startAudio(); await reloaded.api.boot();
+  assert.match(reloaded.api.perf.report(), new RegExp(`^firmware: local "${reloaded.api.fw.name}" · package `, 'm'));
   assert.equal(reloaded.audio.flash[0x74000], 53);
 });
 test('failed storage retains changes in memory across a reboot and exposes an error', async () => {
@@ -578,6 +580,50 @@ test('the status line and the report give the emulation speed and the JIT; idle 
   assert.equal(p.api.perf.lowerClock(3), 60);
   p.api.setMhz(80);
   assert.equal(p.api.perf.lowerClock(1.2), null);    // (60 MHz would save only ~13%)
+});
+
+test('the report names a package from a link and gives its address without the query', async () => {
+  const fetchPackage = async f => ({ bytes: new Uint8Array(960), url: f.package });
+  const url = 'https://www.dropbox.com/scl/fi/abc/fomajam-1.0.fwsc?rlkey=secret&dl=1';
+  const p = await page(storage(), `?package=${encodeURIComponent(url)}&name=Fomajam`, '', false, { fetchPackage });
+  await p.api.startAudio(); await p.api.boot();
+  assert.match(p.api.perf.report(), /^firmware: link "Fomajam" https:\/\/www\.dropbox\.com\/scl\/fi\/abc\/fomajam-1\.0\.fwsc · package /m);
+  assert.doesNotMatch(p.api.perf.report(), /secret/);
+});
+test('the report gives the build, and the package and the clock that run, not a later pick', async () => {
+  const p = await page(); await p.api.startAudio();
+  assert.match(p.api.perf.report(), /^firmware: a 1 · package \? · clock 100 MHz /m);
+  await p.api.boot();
+  const hash = await persistence.packageHash(new Uint8Array(960).fill(1));
+  p.api.setFirmware('b'); p.api.setMhz(60);
+  assert.match(p.api.perf.report(), /^FM-1 emulator report \(http:\/\/localhost\/ · build abc1234\)$/m);
+  assert.match(p.api.perf.report(), new RegExp(`^firmware: a 1 · package ${hash.slice(0, 16)} · clock 100 MHz `, 'm'));
+});
+test('the report says when the browser does not read the audio buffer asked for', async () => {
+  const context = read => class {
+    constructor(options) { if (read) void options.latencyHint; this.state = 'running'; this.audioWorklet = { addModule: async () => {} }; }
+    async resume() {} async close() {}
+  };
+  for (const [read, says] of [[true, /buffer "interactive", base/], [false, /buffer "interactive" \(this browser ignores it\), base/]]) {
+    const p = await page(storage(), '', '', false, { AudioContext: context(read) });
+    await p.api.startAudio();
+    assert.match(p.api.perf.report(), says);
+  }
+});
+test('"Copy a report" gives the processor where the browser tells it, and what a Mac says where it does not', async () => {
+  const mac = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:149.0)';
+  const tells = architecture => ({ getHighEntropyValues: async () => ({ architecture }) });
+  const refuses = { getHighEntropyValues: async () => { throw new Error('NotAllowedError'); } };
+  for (const [userAgent, userAgentData, says] of [[mac, tells('arm'), 'arm'], [mac, undefined, '? (browsers say Intel on every Mac)'],
+    [mac, refuses, '? (browsers say Intel on every Mac)'], ['Mozilla/5.0 (Windows NT 10.0)', undefined, '?']]) {
+    let copied = '';
+    const p = await page(storage(), '', '', false, { navigator: { userAgent, userAgentData, clipboard: { writeText: async text => { copied = text; } } } });
+    await p.api.startAudio();
+    const button = p.elements.get('perfwarn-copy');
+    await button.listeners.click({ currentTarget: button });
+    assert.equal(/ · processor: (.*)$/m.exec(copied)?.[1], says);
+    assert.equal(button.textContent, 'Copied');
+  }
 });
 
 test('a firmware out of time at its clock: the warning offers a higher one, and the advice never suggests that clock again', async () => {
