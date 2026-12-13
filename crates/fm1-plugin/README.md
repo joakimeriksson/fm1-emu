@@ -180,6 +180,8 @@ The firmware makes its audio in DMA halves, and how long a half takes to emulate
 machine runs on a thread of its own, a little ahead of the host:
 - **Frames:** it keeps a ring of its 44.1 kHz frames one host block plus the lead (1024, 512
   or 256 frames) ahead of what the host has taken.
+- **Priority:** on macOS it runs above the host's window, whose drawing then makes fewer
+  frames late.
 - **MIDI timing:** host MIDI arrives stamped with the frame it belongs to, and the machine takes
   it when it reaches that frame. A note sounds where the host placed it, and the delay is a
   constant the plugin reports to the host as its latency, so the host compensates for it.
