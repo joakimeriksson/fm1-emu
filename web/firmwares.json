@@ -942,7 +942,7 @@
     { "id": "manifold", "name": "Manifold", "version": "1.0.13", "author": "stets43", "license": "MPL-2.0",
       "about": "Generative just-intonation firmware for the FM-1. Two layers of moving points wander a map of 41 scales and play the notes they pass; a rhythm without a grid drives four drums that follow the synth. Four knobs steer it, the keys play into it, and it can stream to Bluetooth speakers.",
       "repo": "https://github.com/stets43/Manifold",
-      "package": "https://thefirmwarehub.com/fw/manifold-1.0.13.fwsc", "hub": "manifold", "minMhz": 120, "minMhzPackage": "d25a92c9542bd7de" },
+      "package": "https://thefirmwarehub.com/fw/manifold-1.0.13.fwsc", "hub": "manifold", "minMhz": 100, "minMhzPackage": "d25a92c9542bd7de" },
     { "id": "manta", "name": "Manta", "version": "1.1", "author": "delirioux", "license": "GPL-3.0",
       "about": "Generative Latin grooves for the FM-1: a band on the clave in twelve styles, from salsa and mambo to bolero, bossa and tango, with sampled percussion, upright piano, brass, sax, violins and double bass. Lead the band with hits and a mambo, take the trumpet solo on the keys, or play and edit each…",
       "repo": "https://github.com/delirioux/manta",
