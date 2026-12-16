@@ -1580,10 +1580,10 @@ impl Cpu {
         let sets = line.fast.is_some_and(|f| f.sets_flags());
         let s = x.pre.syntax;
         Some(FlagUse {
-            reads: flags_read(insn.entry.syntax),
+            reads: instruction_flags_read(&insn),
             writes: sets || (line.fast.is_none() && writes_psr_flags(s))
                 || (x.pre.route == ROUTE_PI && pi32v2_exec::writes_flags(&insn)),
-            all: writes_psr_flags(s),
+            all: writes_psr_flags(s) || (x.pre.route == ROUTE_PI && pi32v2_exec::writes_all(&insn)),
             dropped: sets && !line.careful && line.fast.is_some_and(jit_drops_flags),
             psr_push: s.starts_with("[--sp] = {psr"),
             psr_pop: s.starts_with("{psr") && s.ends_with("= [sp++]"),
@@ -7416,7 +7416,15 @@ const FLAG_VISITS: usize = 4 * FLAG_SCAN;
 /// Does this instruction read the psr flags: a carry add or subtract, a psr read or push, `ifeq` /
 /// `ifne` (`flags_read_later`'s readers)?
 fn reads_psr_flags(i: &Instruction) -> bool {
-    flags_read(i.entry.syntax) != 0
+    instruction_flags_read(i) != 0
+}
+
+fn instruction_flags_read(i: &Instruction) -> u32 {
+    if i.entry.name.starts_with("pi:") && pi32v2_exec::reads_carry(i) {
+        F_C
+    } else {
+        flags_read(i.entry.syntax)
+    }
 }
 
 /// The psr flags an instruction of this form reads: a carry add or subtract C, `ifeq` / `ifne` Z, a
