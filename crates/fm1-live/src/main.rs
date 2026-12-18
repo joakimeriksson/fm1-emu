@@ -1609,7 +1609,7 @@ const USAGE: &str = "usage: fm1-live --fwsc FIRMWARE.fwsc   (a firmware package:
        fm1-live --fw ID | --fw list    (the page's list, in a checkout: node tools/fetch_firmwares.mjs)
        fm1-live --bin XIP.bin [--entry 0x02000120]
 options: [--mhz 240] [--syx BANK.syx] [--midi all|none|NAME] [--midi-ch N] [--flash FILE]
-         [--usb | --usb-mode device | --usb-mode host]
+         [--usb | --usb-mode device | --usb-mode host | --usb-mode ethernet]
          [--theme NAME] [--latency MS] (12 on Windows, else 50)
                                  audio queued ahead of the device to start with; it grows by itself
                                  on underruns and back down after 10 s without one, no lower
@@ -1625,6 +1625,12 @@ options: [--mhz 240] [--syx BANK.syx] [--midi all|none|NAME] [--midi-ch N] [--fl
                                  auto: the profile made for a controller, for that input only
          [--midi-log]            print each MIDI message and what the profile made of it
          [--flaky-core1 RATE [--seed N]] [--cpu1-survives] [--version] [--help]
+network: --usb-mode ethernet  a USB Ethernet adapter on the host port (the virtual subnet behind it)
+         --net internet       the real network behind the USB Ethernet adapter (off by default)
+         --net lan             with --net internet: this computer's own addresses and its LAN too
+         --net offline         no network (the default)
+         --forward HOST:GUEST  forward host TCP port HOST to guest TCP port GUEST (needs --net internet;
+                               repeatable: --forward 8080:80 --forward 2222:22)
 window: right-click a control, then move or press one of your controller's: MIDI learn (right-click
         again: cancel, Delete: unbind); F1 labels, F2 keys: panel / MIDI / auto; F3 records a WAV
 remote:   --remote PORT  another program plays and reads this run: JSON-RPC over a WebSocket on PORT,
