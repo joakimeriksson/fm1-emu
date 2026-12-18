@@ -824,7 +824,8 @@ addEventListener("keyup", (e) => {
   if (pad >= 0) { setAnalog(pad, 0); return; }
   const id = held.get(e.code) ?? keyId(e.key, e.shiftKey);
   held.delete(e.code);
-  if (id >= 0) setKey(id, false);
+  // (a key the mouse holds, or left held by a Shift + click, stays down: its click or Esc lets it go)
+  if (id >= 0 && !holds[id]) setKey(id, false);
 });
 
 // ---------------------------------------------------------------- MIDI in (Web MIDI)
@@ -856,7 +857,7 @@ function midiMessage(e) {
     if ((st === 0x90 || st === 0x80) && k >= 0 && k < NKEY) {
       const on = st === 0x90 && bytes[2] > 0;
       if (on) setVelocity((bytes[2] - 1) / 126);
-      setKey(k, on);
+      if (on || !holds[k]) setKey(k, on);       // (a note off leaves a key the mouse holds)
     } else if (st === 0xe0) {
       const bend = ((bytes[2] << 7) | bytes[1]) - 8192;
       setAnalog(20, PITCH_REST + (bend >= 0 ? bend / 8191 * (640 - PITCH_REST) : bend / 8192 * (PITCH_REST - 445)));
@@ -1242,6 +1243,9 @@ function boot(options = {}) {
       floorMhz = floor;
       mhzSel.value = clock;
       showFirmware();
+      // every key let go on the machine that runs, before the page forgets it holds them: if this
+      // boot fails, that machine plays on, and a key left held would sound with nothing to let it go
+      for (let id = 0; id < 64; id++) if (down[id]) setKey(id, false);
       down.fill(0); holds.fill(0); stuck.fill(0); pointers.clear(); encClicks.fill(0);
       frame = last = null;
       booting = seq;

@@ -754,3 +754,40 @@ test('?package= plays a package from a link, named by &name=, and a reload fetch
   const r = await page(storage(), '?package=http%3A%2F%2Fexample.test%2Fx.fwsc');
   assert.equal(r.api.fw.id, 'a');
 });
+
+test('Shift + click leaves a key held until a click on it or Esc, and a key-up or a boot does not strand it', async () => {
+  // a panel whose hit is whatever `under` says (100 + a key or button's id), and the window's key listeners kept
+  let under = -1; const win = {};
+  const exports = { panel_board() {}, panel_width: () => 100, panel_height: () => 100, panel_theme_count: () => 1, panel_theme_name: () => 0,
+    panel_theme() {}, panel_hit: () => under, panel_hit_y: () => 0.5, memory: { buffer: new ArrayBuffer(256) } };
+  const p = await page(storage(), '', '', false, { WebAssembly: { instantiate: async () => ({ instance: { exports } }) },
+    addEventListener: (type, fn) => { win[type] = fn; }, HTMLSelectElement: class {} });
+  await p.api.startAudio(); await p.api.boot(); await settle();
+  const canvas = p.elements.get('panel'), target = { setPointerCapture() {} };
+  const keys = () => p.audio.messages.filter(m => m.type === 'key').map(m => (m.down ? 'v' : '^') + m.id).join(' ');
+  const from = () => { p.audio.messages.length = 0; };
+  const downOn = (id, shiftKey = false, pointerId = 1) => { under = 100 + id; canvas.listeners.pointerdown({ pointerId, clientX: 0, clientY: 0, shiftKey, currentTarget: target }); };
+  const up = (pointerId = 1) => { canvas.listeners.pointerup({ pointerId }); canvas.listeners.lostpointercapture({ pointerId }); };
+  const key = (type, k, code = 'Key' + k.toUpperCase()) => win[type]({ key: k, code, shiftKey: false, preventDefault() {}, target: {} });
+  // (the computer keyboard's A is key 21, C4)
+  from(); key('keydown', 'a'); key('keyup', 'a'); assert.equal(keys(), 'v21 ^21');
+  // a plain click presses and lets go
+  from(); downOn(20); up(); assert.equal(keys(), 'v20 ^20');
+  // Shift + click: held after the mouse lets go; another key is clicked meanwhile (a gesture); a click lets it go and presses nothing
+  from(); downOn(20, true); up(); assert.equal(keys(), 'v20');
+  downOn(2); up(); assert.equal(keys(), 'v20 v2 ^2');
+  downOn(20); up(); assert.equal(keys(), 'v20 v2 ^2 ^20');
+  downOn(20); up(); assert.equal(keys(), 'v20 v2 ^2 ^20 v20 ^20');
+  // two left held, Esc lets both go
+  from(); downOn(20, true); up(); downOn(23, true); up(); key('keydown', 'Escape', 'Escape'); assert.equal(keys(), 'v20 v23 ^20 ^23');
+  // a Shift + drag stays on the key clicked
+  from(); downOn(20, true); under = 121; canvas.listeners.pointermove({ pointerId: 1, clientX: 0, clientY: 0 }); up(); assert.equal(keys(), 'v20');
+  // the computer keyboard's key for a held key: its key-up leaves it held, and the click on it still lets it go
+  downOn(20); up(); from(); downOn(21, true); up(); key('keydown', 'a'); key('keyup', 'a'); assert.equal(keys(), 'v21');
+  downOn(21); up(); assert.equal(keys(), 'v21 ^21');
+  // a boot lets a held key go on the machine that runs, and nothing is held after it
+  from(); downOn(23, true); up(); assert.equal(keys(), 'v23');
+  await p.api.boot(); await settle();
+  assert.equal(keys(), 'v23 ^23');
+  from(); downOn(23); up(); assert.equal(keys(), 'v23 ^23');
+});
