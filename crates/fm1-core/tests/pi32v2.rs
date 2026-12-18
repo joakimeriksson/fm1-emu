@@ -105,3 +105,18 @@ fn corpus_keeps_priority() {
         }
     }
 }
+
+#[test]
+fn flag_audit_tracks_carry_input_and_float_compare() {
+    // followup-p.jsonl:107 and followup-s.jsonl:397
+    let mut cpu = Cpu::new(0);
+    let mut mem = Memory::default();
+    mem.write32(0, 0xdf01_e1cc);
+    mem.write32(4, 0x0214_e53f);
+    let rotate = cpu.flag_audit(&mut mem, 0).unwrap();
+    assert_eq!(rotate.reads, fm1_core::F_C);
+    assert!(rotate.writes && !rotate.all && !rotate.dropped);
+    let compare = cpu.flag_audit(&mut mem, 4).unwrap();
+    assert_eq!(compare.reads, 0);
+    assert!(compare.writes && compare.all && !compare.dropped);
+}

@@ -44,6 +44,12 @@ struct X<'a> {
 }
 
 impl X<'_> {
+    /// Write a pair (n even): the low word to n, the high one to n + 1.
+    fn wp(&mut self, n: usize, v: u64) {
+        self.w(n, v as u32);
+        self.w(n + 1, (v >> 32) as u32);
+    }
+
     /// Write register n, recording it.
     fn w(&mut self, n: usize, v: u32) {
         self.cpu.regs[n & 15] = v;
@@ -64,6 +70,75 @@ impl X<'_> {
         self.cpu.flags = f & 0xf;
     }
 }
+/// x's low `bits` bits as a signed number.
+fn sx(x: u64, bits: u32) -> i64 {
+    if bits >= 64 {
+        return x as i64;
+    }
+    let x = x & mask(bits);
+    if bits > 0 && x >> (bits - 1) & 1 != 0 {
+        x as i64 - (1i64 << bits)
+    } else {
+        x as i64
+    }
+}
+
+fn usat(v: i64, bits: u32) -> i64 {
+    v.clamp(0, (1i64 << bits) - 1)
+}
+
+fn ssat(v: i64, bits: u32) -> i64 {
+    v.clamp(-(1i64 << (bits - 1)), (1i64 << (bits - 1)) - 1)
+}
+
+fn sat(v: i64, signed: bool, bits: u32) -> u64 {
+    (if signed { ssat(v, bits) } else { usat(v, bits) }) as u64 & mask(bits)
+}
+
+/// The half of v (`.h` or `.l`).
+fn half(v: u32, high: bool) -> u32 {
+    if high {
+        v >> 16
+    } else {
+        v & 0xffff
+    }
+}
+
+/// The four bytes of v, lowest first.
+fn bytes4(v: u32) -> [i64; 4] {
+    [0, 8, 16, 24].map(|k| ((v >> k) & 0xff) as i64)
+}
+
+/// A pair's four 16-bit lanes.
+fn lanes16(lo: u32, hi: u32) -> [i64; 4] {
+    [
+        (lo & 0xffff) as i64,
+        (lo >> 16) as i64,
+        (hi & 0xffff) as i64,
+        (hi >> 16) as i64,
+    ]
+}
+
+/// Four 16-bit lanes into the pair at d.
+fn pack16(x: &mut X, ls: [i64; 4], d: usize) {
+    let l = ls.map(|v| (v as u64 & 0xffff) as u32);
+    x.w(d, l[0] | l[1] << 16);
+    x.w(d + 1, l[2] | l[3] << 16);
+}
+
+fn sb(v: i64) -> i64 {
+    if v & 0x80 != 0 {
+        v - 256
+    } else {
+        v
+    }
+}
+
+// Modes use bit 0 for signed lanes and bit 1 for doubling.
+fn mode_parts(m: i64) -> (bool, bool) {
+    (m & 1 != 0, m & 2 != 0)
+}
+
 fn mask(bits: u32) -> u64 {
     if bits >= 64 {
         u64::MAX
@@ -80,6 +155,10 @@ fn nz(f: u32, x: u64, bits: u32) -> u32 {
 
 // Selection has no side effects. An unmodelled first match stays a decode error.
 type Handler = fn(&mut X, &Ops, &mut dyn Bus);
+
+mod dsp;
+mod multiply;
+mod other;
 
 fn handler(base: usize) -> Option<Handler> {
     Some(match base {
@@ -173,7 +252,11 @@ fn handler(base: usize) -> Option<Handler> {
             let src = if o.v(b'm') != 0 { s >> 16 } else { s & 0xffff };
             x.wh(o.r(b'r'), o.high(b'n'), src);
         },
-        _ => return None,
+        _ => {
+            return multiply::handler(base)
+                .or_else(|| dsp::handler(base))
+                .or_else(|| other::handler(base))
+        }
     })
 }
 
@@ -188,19 +271,43 @@ pub(super) fn decode(win: u64, addr: u32) -> Option<Instruction> {
     })
 }
 
+pub(super) fn reads_carry(insn: &Instruction) -> bool {
+    matches!(
+        table::form_of(insn.entry).unwrap().base,
+        id::CYCC_RRI | id::CYCC_RRR | id::CYCC_PI | id::CYCC_PR
+    )
+}
+
+pub(super) fn writes_all(insn: &Instruction) -> bool {
+    table::form_of(insn.entry).unwrap().base == id::FCMP_RR
+}
+
 pub(super) fn writes_flags(insn: &Instruction) -> bool {
     let base = table::form_of(insn.entry).unwrap().base;
-    matches!(
-        base,
-        id::INSERT_RRRIIRII
-            | id::UEXTRA_RRRIIRII
-            | id::SEXTRA_RRRIIRII
-            | id::ROR_RRR
-            | id::XCHG_RRR
-            | id::SHIFTR_RPI_MODE
-            | id::SHIFTR_RPR_MODE
-            | id::SGN_RR
-    )
+    reads_carry(insn)
+        || base == id::FCMP_RR
+        || matches!(
+            base,
+            id::SAT8_U_RHRH
+                | id::SAT8_S_RHRH
+                | id::SAT8_U_RR
+                | id::SAT8_S_RR
+                | id::XCHG_PR
+                | id::XCHG_PR_SAT
+                | id::XCHG_RRR_SAT
+        )
+        || multiply::writes_carry(base)
+        || matches!(
+            base,
+            id::INSERT_RRRIIRII
+                | id::UEXTRA_RRRIIRII
+                | id::SEXTRA_RRRIIRII
+                | id::ROR_RRR
+                | id::XCHG_RRR
+                | id::SHIFTR_RPI_MODE
+                | id::SHIFTR_RPR_MODE
+                | id::SGN_RR
+        )
 }
 
 pub(super) fn run(cpu: &mut Cpu, bus: &mut dyn Bus, insn: &Instruction, pair: bool) {
