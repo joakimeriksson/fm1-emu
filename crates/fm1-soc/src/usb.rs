@@ -333,64 +333,79 @@ pub enum Attachment {
 enum Peer {
     Ethernet(EthDevice),
     Hub(HubDevice),
+    Legacy(Box<dyn UsbPeripheral>),
 }
 
 #[cfg(not(feature = "net"))]
-enum Peer {}
+enum Peer {
+    Legacy(Box<dyn UsbPeripheral>),
+}
 
 #[cfg(not(feature = "net"))]
 impl Peer {
-    fn reset(&mut self) { match *self {} }
-    fn setup(&mut self, _: &[u8]) -> Reply { match *self {} }
-    fn control_in(&mut self, _: bool) -> Reply { match *self {} }
-    fn control_out(&mut self, _: &[u8], _: bool) -> Reply { match *self {} }
-    fn bulk_in(&mut self, _: u8) -> Reply { match *self {} }
-    fn bulk_out(&mut self, _: u8, _: &[u8]) -> Reply { match *self {} }
-    fn route(&mut self, _: u8) -> Option<&mut Peer> { match *self {} }
+    fn address(&self) -> u8 { match self { Peer::Legacy(d) => d.address() } }
+    fn reset(&mut self) { match self { Peer::Legacy(d) => d.reset() } }
+    fn setup(&mut self, p: &[u8]) -> Reply { match self { Peer::Legacy(d) => d.setup(p) } }
+    fn control_in(&mut self, s: bool) -> Reply { match self { Peer::Legacy(d) => d.control_in(s) } }
+    fn control_out(&mut self, data: &[u8], s: bool) -> Reply { match self { Peer::Legacy(d) => d.control_out(data, s) } }
+    fn bulk_in(&mut self, ep: u8) -> Reply { match self { Peer::Legacy(d) => d.bulk_in(ep) } }
+    fn bulk_out(&mut self, ep: u8, data: &[u8]) -> Reply { match self { Peer::Legacy(d) => d.bulk_out(ep, data) } }
+    fn route(&mut self, _: u8) -> Option<&mut Peer> { Some(self) }
+    fn disk_bytes(&self) -> Option<&[u8]> { match self { Peer::Legacy(d) => d.disk_bytes() } }
 }
 
 #[cfg(feature = "net")]
 impl Peer {
     fn address(&self) -> u8 {
-        match self { Peer::Ethernet(e) => e.address, Peer::Hub(h) => h.address }
+        match self { Peer::Ethernet(e) => e.address, Peer::Hub(h) => h.address, Peer::Legacy(d) => d.address() }
     }
     fn reset(&mut self) {
-        match self { Peer::Ethernet(e) => e.reset(), Peer::Hub(h) => h.reset() }
+        match self { Peer::Ethernet(e) => e.reset(), Peer::Hub(h) => h.reset(), Peer::Legacy(d) => d.reset() }
     }
     fn setup(&mut self, packet: &[u8]) -> Reply {
-        match self { Peer::Ethernet(e) => e.setup(packet), Peer::Hub(h) => h.setup(packet) }
+        match self { Peer::Ethernet(e) => e.setup(packet), Peer::Hub(h) => h.setup(packet), Peer::Legacy(d) => d.setup(packet) }
     }
     fn control_in(&mut self, status: bool) -> Reply {
-        match self { Peer::Ethernet(e) => e.control_in(status), Peer::Hub(h) => h.control_in(status) }
+        match self { Peer::Ethernet(e) => e.control_in(status), Peer::Hub(h) => h.control_in(status), Peer::Legacy(d) => d.control_in(status) }
     }
     fn control_out(&mut self, data: &[u8], status: bool) -> Reply {
         match self {
             Peer::Ethernet(e) => e.control_out(data, status),
             Peer::Hub(h) => h.control_out(data, status),
+            Peer::Legacy(d) => d.control_out(data, status),
         }
     }
     fn bulk_in(&mut self, ep: u8) -> Reply {
-        match self { Peer::Ethernet(e) => e.bulk_in(ep), Peer::Hub(h) => h.bulk_in(ep) }
+        match self { Peer::Ethernet(e) => e.bulk_in(ep), Peer::Hub(h) => h.bulk_in(ep), Peer::Legacy(d) => d.bulk_in(ep) }
     }
     fn bulk_out(&mut self, ep: u8, data: &[u8]) -> Reply {
-        match self { Peer::Ethernet(e) => e.bulk_out(ep, data), Peer::Hub(h) => h.bulk_out(ep, data) }
+        match self { Peer::Ethernet(e) => e.bulk_out(ep, data), Peer::Hub(h) => h.bulk_out(ep, data), Peer::Legacy(d) => d.bulk_out(ep, data) }
     }
     fn up(&self) -> bool {
         match self {
             Peer::Ethernet(e) => e.up(),
             Peer::Hub(h) => h.children.iter().any(Peer::up),
+            Peer::Legacy(_) => true,
         }
     }
     fn ethernet_mut(&mut self) -> Option<&mut EthDevice> {
         match self {
             Peer::Ethernet(e) => Some(e),
             Peer::Hub(h) => h.children.iter_mut().find_map(Peer::ethernet_mut),
+            Peer::Legacy(_) => None,
+        }
+    }
+    fn disk_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Peer::Legacy(d) => d.disk_bytes(),
+            _ => None,
         }
     }
     fn into_attachments(self) -> Vec<Attachment> {
         match self {
             Peer::Ethernet(_) => vec![Attachment::Ethernet],
             Peer::Hub(h) => h.children.into_iter().flat_map(Peer::into_attachments).collect(),
+            Peer::Legacy(_) => vec![],
         }
     }
     fn route(&mut self, address: u8) -> Option<&mut Peer> {
@@ -453,19 +468,14 @@ impl Usb {
     /// Is a USB Ethernet adapter on the host port?
     pub fn has_ethernet(&self) -> bool {
         fn find(p: &Peer) -> bool {
-            match p { Peer::Ethernet(_) => true, Peer::Hub(h) => h.children.iter().any(find) }
+            match p { Peer::Ethernet(_) => true, Peer::Hub(h) => h.children.iter().any(find), Peer::Legacy(_) => false }
         }
         self.peer.as_ref().is_some_and(find)
     }
 
     /// Is a peer on the host port, and is it configured with its link or medium ready?
     pub fn peer_up(&self) -> Option<bool> {
-        self.peer.as_ref().map(|_p| {
-            #[cfg(feature = "net")]
-            { _p.up() }
-            #[cfg(not(feature = "net"))]
-            { unreachable!() }
-        })
+        self.peer.as_ref().map(|p| p.up())
     }
 
     fn host_session(&self) -> bool {
@@ -474,14 +484,16 @@ impl Usb {
 
     /// Retain the configured peer (and a disk's open storage) across a chip reset.
     pub fn keep_attachment(&mut self, old: &mut Usb, hz: u64) {
-        #[cfg(feature = "net")]
         match old.peer.take() {
-            Some(peer) => self.attach_devices(peer.into_attachments(), hz),
+            Some(peer) => {
+                self.plug(hz);
+                self.cable = false;
+                self.peer = Some(peer);
+                self.sie_reset();
+            }
             None if old.cable => self.plug(hz),
             None => {}
         }
-        #[cfg(not(feature = "net"))]
-        if old.cable { self.plug(hz); }
     }
 
     /// After a chip reset (a fresh `Usb`, plugged again if `self` was): the recording goes on
