@@ -127,7 +127,7 @@ pub const POT: (f32, f32, f32) = (110.0, 135.0, 44.0);
 pub fn buttons() -> Vec<(&'static str, u8, usize, usize, usize, usize)> {
     let mut v = vec![("OCT-", 0, 62, 398, 112, 44), ("OCT+", 1, 186, 398, 112, 44)];
     let rows: [[(&str, u8); 6]; 2] = [
-        [("FX", 2), ("SCL", 3), ("ENV", 4), ("LFO", 5), ("EDIT", 6), ("GLO", 7)],
+        [("FX", 2), ("SEL", 3), ("ENV", 4), ("LFO", 5), ("EDIT", 6), ("GLO", 7)],
         [("HOME", 8), ("SAVE", 9), ("ARP", 10), ("SEQ", 11), ("PLAY", 12), ("REC", 13)],
     ];
     for (r, row) in rows.iter().enumerate() {

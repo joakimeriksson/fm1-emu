@@ -17,9 +17,9 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-/// The panel's buttons, by their matrix key id (0..13).
+/// The panel's buttons as printed on it, by their matrix key id (0..13).
 pub const BUTTONS: [&str; 14] = [
-    "OCT-", "OCT+", "FX", "SCL", "ENV", "LFO", "EDIT", "GLO", "HOME", "SAVE", "ARP", "SEQ", "PLAY", "REC",
+    "OCT-", "OCT+", "FX", "SEL", "ENV", "LFO", "EDIT", "GLO", "HOME", "SAVE", "ARP", "SEQ", "PLAY", "REC",
 ];
 /// The panel's encoders: (name, matrix encoder id).
 pub const ENCODERS: [(&str, u8); 7] = [
@@ -111,6 +111,10 @@ impl FromStr for Target {
         let u = s.trim().to_ascii_uppercase();
         if let Some(i) = BUTTONS.iter().position(|b| *b == u) {
             return Ok(Target::Button(i as u8));
+        }
+        if u == "SCL" {
+            // SEL under the name it had here before (Felucca's name for it): profiles saved then
+            return Ok(Target::Button(3));
         }
         if let Some(e) = ENCODERS.iter().find(|e| e.0 == u) {
             return Ok(Target::Enc(e.1));
