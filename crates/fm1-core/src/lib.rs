@@ -21,6 +21,7 @@ use fm1_isa::{DecodeError, Instruction};
 /// not silently widen into a word read of a peripheral register.
 #[cfg(native_jit)]
 mod jit;
+mod pi32v2_exec;
 #[cfg(all(native_jit, target_arch = "aarch64"))]
 mod jit_a64;
 #[cfg(all(native_jit, target_arch = "x86_64"))]
@@ -1580,7 +1581,8 @@ impl Cpu {
         let s = x.pre.syntax;
         Some(FlagUse {
             reads: flags_read(insn.entry.syntax),
-            writes: sets || (line.fast.is_none() && writes_psr_flags(s)),
+            writes: sets || (line.fast.is_none() && writes_psr_flags(s))
+                || (x.pre.route == ROUTE_PI && pi32v2_exec::writes_flags(&insn)),
             all: writes_psr_flags(s),
             dropped: sets && !line.careful && line.fast.is_some_and(jit_drops_flags),
             psr_push: s.starts_with("[--sp] = {psr"),
@@ -1654,7 +1656,8 @@ impl Cpu {
         let pending = self.pair_pending.take();
         let res = self.execute(bus, &insn, &x.pre, next_pc);
         self.pair_commit(pending);
-        if is_pair_head && res.is_ok() {
+        // The fallback already recorded exact writes, including unchanged halves.
+        if is_pair_head && x.pre.route != ROUTE_PI && res.is_ok() {
             let part = head_part(x.pre.syntax);
             let dest = head_dest(&insn, &x.pre);
             self.pair_hold(before, l.fast, part, dest);
@@ -3496,6 +3499,7 @@ impl Cpu {
                 }
             }
 
+            ROUTE_PI => pi32v2_exec::run(self, bus, insn, pre.pair_head),
             ROUTE_FPU => {
                 let (op, d, a, b) = decode_fpu(insn.raw);
                 let (x, y) = (self.regs[a as usize], self.regs[b as usize]);
@@ -4062,7 +4066,9 @@ fn decode_any(win: u64, pc: u32) -> Result<fm1_isa::Instruction, fm1_isa::Decode
         Err(_) if matches!(win & 0xffff, 0xe1c4 | 0xf1c4) && win & 0x0e00_0000 == 0 => {
             raw(if win & 0xffff == 0xf1c4 { &ROT_PAIR_CRAW } else { &ROT_CRAW })
         }
-        Err(e) => Err(e),
+        // Preserve every corpus class and raw fallback, including unsupported
+        // classes. Only a genuine decode miss reaches the secondary table.
+        Err(e) => pi32v2_exec::decode(win, pc).ok_or(e),
     }
 }
 
@@ -7799,6 +7805,7 @@ pub struct LineX {
 fn route_of(insn: &Instruction, alu4: &Option<Alu4>, bittest: &Option<BitTest>) -> u16 {
     let name = insn.entry.name;
     match name {
+            _ if name.starts_with("pi:") => ROUTE_PI,
             // `[++R=R]` / `[R++=R]`, the table's classes too (one executed `h[r9++=r0] = r0.h`
             // as an immediate increment); before route 19, whose `++=` test would take it so
             _ if insn.entry.len == 4 && idx_inc(insn.raw).is_some() => 32,
@@ -7924,6 +7931,7 @@ fn sreg_list_mask(list: &str) -> Option<u16> {
 /// The route of the generic, syntax-keyed executor (`exec_syntax`).
 const ROUTE_SYNTAX: u16 = 30;
 const ROUTE_FPU: u16 = 31;
+const ROUTE_PI: u16 = 42;
 
 #[derive(Clone, Copy, Debug)]
 enum Base { Reg(u8), Sp }
