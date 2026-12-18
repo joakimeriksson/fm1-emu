@@ -180,6 +180,18 @@ enum AudioStep {
     Streaming,
 }
 
+/// A USB CDC-ACM (serial) function: where it is in being opened.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+enum CdcStep {
+    /// Not found in the configuration, or configuration not reached yet.
+    #[default]
+    Off,
+    /// SET_CONTROL_LINE_STATE (DTR + RTS) to the communications interface, in flight.
+    SetControlLineState,
+    /// The bulk endpoints move data; the host side's "the port is open" (DTR asserted).
+    Open,
+}
+
 /// A USB audio device's stream as its configuration describes it: the audio streaming
 /// interface's alternate setting with an isochronous IN endpoint, and its Type I format.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -257,6 +269,19 @@ pub struct Usb {
     out_q: VecDeque<[u8; 4]>,
     in_q: VecDeque<[u8; 4]>,
     rx_sysex: Vec<u8>,
+    /// USB CDC-ACM: the communications interface (for SET_CONTROL_LINE_STATE) and the data
+    /// interface's bulk endpoints, found the same way `find_midi` finds MIDI's.
+    cdc_comm_if: u8,
+    cdc_in_ep: u8,
+    cdc_out_ep: u8,
+    cdc_step: CdcStep,
+    /// Host -> device (what a connected terminal typed), device -> host (the console's output),
+    /// byte-oriented: CDC has no USB-MIDI-style event framing.
+    cdc_out_q: VecDeque<u8>,
+    cdc_in_q: VecDeque<u8>,
+    /// Bytes moved each way, for the front end (`UsbPorts`-style diagnostics).
+    pub cdc_out_bytes: u64,
+    pub cdc_in_bytes: u64,
     /// USB audio: the rate to record at (`audio_record`), the stream found, where it is.
     audio_want: Option<u32>,
     pub audio_stream: Option<AudioStream>,
@@ -733,6 +758,8 @@ impl Usb {
                 self.ctl = None;
                 self.out_q.clear();
                 self.audio_step = AudioStep::Off;
+                self.cdc_step = CdcStep::Off;
+                self.cdc_out_q.clear();
             }
             return;
         }
@@ -757,6 +784,7 @@ impl Usb {
             HostState::Enum(step) => self.enumerate(dma, step),
             HostState::Configured => {
                 self.midi_frame(dma);
+                self.cdc_frame(dma);
                 self.audio_frame(dma);
             }
             _ => {}
@@ -892,6 +920,7 @@ impl Usb {
             }
             Step::SetConfig => {
                 self.find_midi();
+                self.find_cdc();
                 self.audio_stream = find_audio(&self.conf);
                 self.audio_step = AudioStep::Off;
                 let vid = u16::from_le_bytes([self.dev_desc[8], self.dev_desc[9]]);
@@ -901,6 +930,18 @@ impl Usb {
                 self.events.push(UsbEvent::Configured { product: self.product.clone(), vid, pid });
                 self.host = HostState::Configured;
                 self.ctl = None;
+                if self.cdc_in_ep != 0 || self.cdc_out_ep != 0 {
+                    self.log(|| format!("cdc: comm IF {} data OUT ep {:#04x} IN ep {:#04x}",
+                                        self.cdc_comm_if, self.cdc_out_ep, self.cdc_in_ep));
+                    self.cdc_step = CdcStep::SetControlLineState;
+                    self.cdc_control();
+                } else {
+                    self.cdc_step = CdcStep::Off;
+                }
+                // Known limitation: a device with both CDC and a wanted audio stream would have
+                // audio_control's Ctl overwrite cdc_control's here, losing SET_CONTROL_LINE_STATE.
+                // Neither felucca-bsp's own CDC+audio builds nor this project's own firmware ask
+                // for audio recording at the same time as CDC today, so this hasn't come up.
                 if let (Some(_), Some(a)) = (self.audio_want, &self.audio_stream) {
                     self.log(|| format!("audio: IF {} alt {} ep {:#04x}, {} ch x {} B, {:?} Hz", a.interface, a.alt, a.ep,
                                         a.channels, a.sample_bytes, a.rates));
@@ -939,6 +980,111 @@ impl Usb {
             }
             i += len;
         }
+    }
+
+    /// The CDC-ACM function's data interface (class 0x0A) bulk endpoints, and the communications
+    /// interface (class 2, subclass 2 ACM) right before it in the descriptor -- felucca-bsp's own
+    /// layout (chip/usb.c's D_CDC) always pairs them that way, as the CDC spec's Union functional
+    /// descriptor also says this configuration's interface `comm_if` is bound to.
+    fn find_cdc(&mut self) {
+        let (mut i, mut comm_if, mut in_data) = (0usize, None::<u8>, false);
+        self.cdc_comm_if = 0;
+        self.cdc_in_ep = 0;
+        self.cdc_out_ep = 0;
+        while i + 2 <= self.conf.len() {
+            let (len, ty) = (self.conf[i] as usize, self.conf[i + 1]);
+            if len < 2 || i + len > self.conf.len() {
+                break;
+            }
+            let d = &self.conf[i..i + len];
+            match ty {
+                4 if len >= 9 => {
+                    // reset every interface descriptor (find_midi's own pattern): an endpoint
+                    // belongs to whichever interface's descriptor came just before it, so a
+                    // bulk endpoint on, say, the MIDI streaming interface must not look like
+                    // CDC's just because it is also bulk.
+                    in_data = d[5] == 0x0A;
+                    if in_data && self.cdc_in_ep == 0 && self.cdc_out_ep == 0 {
+                        self.cdc_comm_if = comm_if.unwrap_or(0);
+                    }
+                    comm_if = (d[5] == 2 && d[6] == 2).then_some(d[2]);
+                }
+                5 if in_data && len >= 7 && d[3] & 3 == 2 => {
+                    // bulk (TXCSR2/RXCSR2's type bits: 2 = bulk, matching find_midi's own check)
+                    let ep = d[2];
+                    if ep & 0x80 != 0 && self.cdc_in_ep == 0 {
+                        self.cdc_in_ep = ep;
+                    } else if ep & 0x80 == 0 && self.cdc_out_ep == 0 {
+                        self.cdc_out_ep = ep;
+                    }
+                }
+                _ => {}
+            }
+            i += len;
+        }
+    }
+
+    /// Start (or restart) SET_CONTROL_LINE_STATE (class, to the comm interface): DTR + RTS on,
+    /// as a host's CDC-ACM driver sends when a program opens the port. Sent once, right after
+    /// configuration -- there is no real terminal here to open or close a PTY's slave end and
+    /// change it, so the device sees the line as always open, the simplest useful behaviour.
+    fn cdc_control(&mut self) {
+        let s = [0x21, 0x22, 0x03, 0x00, self.cdc_comm_if, 0, 0, 0];
+        self.ctl = Some(Ctl { setup: s, want: 0, ..Default::default() });
+    }
+
+    /// The console's part of a frame: the control transfer that opens it, once: then one bulk
+    /// OUT and one bulk IN transaction a frame, raw bytes (no USB-MIDI-style event framing).
+    fn cdc_frame(&mut self, dma: &mut dyn Dma) {
+        if self.cdc_step == CdcStep::SetControlLineState {
+            match self.control(dma) {
+                Ok(None) => return,
+                Ok(Some(_)) => self.cdc_step = CdcStep::Open,
+                Err(e) => {
+                    // Some CDC-ACM functions don't implement this request's data stage quite as
+                    // the host expects (felucca-bsp's own doesn't touch it). Open the port
+                    // anyway: most firmwares, this project's included, don't gate their console
+                    // on it actually being acknowledged.
+                    self.log(|| format!("cdc: SET_CONTROL_LINE_STATE: {e}; opening anyway"));
+                    self.ctl = None;
+                    self.cdc_step = CdcStep::Open;
+                }
+            }
+        }
+        if self.cdc_step != CdcStep::Open {
+            return;
+        }
+        let addr = self.addr;
+        if self.cdc_out_ep != 0 && !self.cdc_out_q.is_empty() {
+            let n = self.cdc_out_q.len().min(64);
+            let data: Vec<u8> = self.cdc_out_q.iter().take(n).copied().collect();
+            if self.dev_out(dma, addr, (self.cdc_out_ep & 0xf) as usize, &data) == Reply::Ack {
+                self.cdc_out_q.drain(..n);
+                self.cdc_out_bytes += n as u64;
+            }
+        }
+        if self.cdc_in_ep != 0 {
+            if let Reply::Data(d) = self.dev_in(dma, addr, (self.cdc_in_ep & 0xf) as usize, false) {
+                self.cdc_in_bytes += d.len() as u64;
+                self.cdc_in_q.extend(d);
+            }
+        }
+    }
+
+    /// Is there a CDC-ACM console open on this device? (found in the configuration, and its
+    /// SET_CONTROL_LINE_STATE done.)
+    pub fn cdc_connected(&self) -> bool {
+        self.cdc_step == CdcStep::Open
+    }
+
+    /// Queue bytes to send to the device (what a connected terminal typed).
+    pub fn cdc_send(&mut self, bytes: &[u8]) {
+        self.cdc_out_q.extend(bytes);
+    }
+
+    /// Bytes the device has sent (its console output) since the last call.
+    pub fn cdc_take(&mut self) -> Vec<u8> {
+        self.cdc_in_q.drain(..).collect()
     }
 
     fn midi_frame(&mut self, dma: &mut dyn Dma) {
@@ -1268,6 +1414,7 @@ mod tests {
                             self.w(u, S_INDEX, 0);
                             self.w(u, S_CSR0, 0x40 | 0x08);
                         }
+                        (0x21, 0x22) => self.w(u, S_CSR0, 0x40 | 0x08), // SET_CONTROL_LINE_STATE: no data stage
                         (0x22, 0x01) if self.refuse_cur => self.w(u, S_CSR0, 0x40 | 0x20), // SendStall
                         (0x22, 0x01) => {
                             self.cur_data = true; // the data stage follows
@@ -1323,6 +1470,17 @@ mod tests {
             self.w(u, S_INDEX, 1);
             self.w(u, S_CSR0, 1);
         }
+
+        /// Arbitrary bytes to the computer on EP1 IN, as a CDC console's output would be (no
+        /// USB-MIDI-style 4-byte framing).
+        fn send_bytes(&mut self, u: &mut Usb, ram: &mut Ram, data: &[u8]) {
+            for (i, &b) in data.iter().enumerate() {
+                ram.dma_write8(EP1_TX + i as u32, b);
+            }
+            u.write(USB_LO + 0xc, data.len() as u32, self.t);
+            self.w(u, S_INDEX, 1);
+            self.w(u, S_CSR0, 1);
+        }
     }
 
     /// A configuration with a MIDI streaming interface, bulk OUT 1 and IN 0x81.
@@ -1330,6 +1488,20 @@ mod tests {
         let mut c = vec![9, 2, total as u8, (total >> 8) as u8, 2, 1, 0, 0x80, 50];
         c.extend([9, 4, 0, 0, 0, 1, 1, 0, 0]);
         c.extend([9, 4, 1, 0, 2, 1, 3, 0, 0]);
+        c.extend([9, 5, 0x01, 2, 64, 0, 0, 0, 0]);
+        c.extend([9, 5, 0x81, 2, 64, 0, 0, 0, 0]);
+        c
+    }
+
+    /// A configuration with a CDC-ACM function: communications IF 0 (class 2, subclass 2 ACM),
+    /// data IF 1 (class 0x0A) with bulk OUT 1 and IN 0x81. felucca-bsp's own build (chip/usb.c's
+    /// D_CDC) uses EP3/EP2 instead and an IAD and CS_INTERFACE functional descriptors in
+    /// between -- irrelevant to find_cdc, which only looks at the standard INTERFACE and
+    /// ENDPOINT descriptors; EP1 here lets this test reuse Fw's existing bulk polling.
+    fn cdc_conf(total: u16) -> Vec<u8> {
+        let mut c = vec![9, 2, total as u8, (total >> 8) as u8, 2, 1, 0, 0x80, 50];
+        c.extend([9, 4, 0, 0, 0, 2, 2, 1, 0]);
+        c.extend([9, 4, 1, 0, 2, 0x0A, 0, 0, 0]);
         c.extend([9, 5, 0x01, 2, 64, 0, 0, 0, 0]);
         c.extend([9, 5, 0x81, 2, 64, 0, 0, 0, 0]);
         c
@@ -1374,6 +1546,76 @@ mod tests {
         u.frame(&mut ram, false);
         assert_eq!(u.events.last(), Some(&UsbEvent::Detached));
         assert_eq!(u.product(), None);
+    }
+
+    /// Enumeration, then SET_CONTROL_LINE_STATE (opening the console), then a console's bytes
+    /// both ways -- no USB-MIDI-style 4-byte event framing, raw bytes on the bulk endpoints.
+    #[test]
+    fn a_polling_device_enumerates_and_talks_cdc() {
+        let (mut u, mut fw, mut ram) = device(cdc_conf(9 + 9 + 9 + 9 + 9));
+        run(&mut u, &mut fw, &mut ram, 200);
+        assert_eq!(u.events, [UsbEvent::Configured { product: "Test".into(), vid: 0x1234, pid: 0x5678 }]);
+        assert!(u.cdc_connected(), "SET_CONTROL_LINE_STATE went through");
+
+        u.cdc_send(b"hello\r\n");
+        run(&mut u, &mut fw, &mut ram, 5);
+        assert_eq!(fw.got, b"hello\r\n");
+
+        fw.send_bytes(&mut u, &mut ram, b"RubyVM> ");
+        run(&mut u, &mut fw, &mut ram, 2);
+        assert_eq!(u.cdc_take(), b"RubyVM> ");
+
+        // the pull-up goes: the console closes with the rest of the bus
+        u.frame(&mut ram, false);
+        assert!(!u.cdc_connected());
+    }
+
+    /// `a_polling_device_enumerates_and_talks_cdc` above talks CDC over EP1 (`cdc_conf`'s own
+    /// shorthand, reusing `Fw`'s EP1 polling) -- felucca-bsp's real device uses EP3 (`chip/usb.c`'s
+    /// `D_CDC`: `7, 5, 0x03, ...` / `7, 5, 0x83, ...`), a register slot (`radr`/`tadr`(3), i.e.
+    /// `regs[11]`/`regs[12]`) no other test ever exercises. This pins that slot down directly,
+    /// against felucca-bsp's own config descriptor bytes (read out of a built r2p2-femtoruby-fm1.elf's
+    /// CFG_DESC with objdump), independent of `find_cdc`'s own already-tested parsing.
+    #[test]
+    fn cdc_over_ep3_reaches_the_ep3_rx_dma_address() {
+        fn unhex(s: &str) -> Vec<u8> {
+            (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+        }
+        let real_conf = unhex(
+            "0902af000401008032080b0002010100000904000000010100000924010001090001010904010002\
+             010300000724010001410006240201010006240202020009240301030102010009240302040101010\
+             009050102400000000005250101010905810240000000000525010103080b02020202010009040200\
+             0102020100052400100105240100030424020205240602030705820308001009040300020a00000007\
+             05030240000007058302400000",
+        );
+
+        const EP3_RX: u32 = 0x500;
+        let mut u = Usb { cable: true, sie_cycles: 1, ..Default::default() };
+        u.write(USB_LO, 1 | 4, 0); // on, the SIE out of reset, every endpoint's DMA on
+        u.write(USB_LO + 0x18, 0x100, 0); // EP0
+        u.write(USB_LO + 0x1c, 0x200, 0); // EP1 TX
+        u.write(USB_LO + 0x20, 0x300, 0); // EP1 RX
+        u.write(USB_LO + 0x2c, 0x400, 0); // EP3 TX (tadr(3), regs[11])
+        u.write(USB_LO + 0x30, EP3_RX, 0); // EP3 RX (radr(3), regs[12])
+        let mut fw = Fw::new(real_conf);
+        let mut ram = Ram(vec![0; 0x1000]);
+        run(&mut u, &mut fw, &mut ram, 200);
+        assert!(u.cdc_connected(), "SET_CONTROL_LINE_STATE went through");
+        assert_eq!((u.cdc_comm_if, u.cdc_in_ep, u.cdc_out_ep), (2, 0x83, 0x03));
+
+        u.cdc_send(b"AB");
+        run(&mut u, &mut fw, &mut ram, 5);
+        assert_eq!(&ram.0[EP3_RX as usize..EP3_RX as usize + 2], b"AB",
+            "cdc_send's bytes never reached EP3's RX DMA address");
+
+        // ep3_rx() itself (chip/usb.c) does: sie_wr(S_INDEX,3); csr=sie_rd(S_RXCSR1); n=sie_rd
+        // (S_RXCOUNT1)|sie_rd(S_RXCOUNT2)<<8 -- reproduce that exactly, through the same SFR
+        // read/write path (Fw::r/w) real firmware uses, not Usb's private fields.
+        fw.w(&mut u, S_INDEX, 3);
+        let csr = fw.r(&mut u, S_RXCSR1);
+        assert_eq!(csr & 1, 1, "RXCSR1 bit 0 (RxPktRdy) not set: ep3_rx() would see nothing to read");
+        let n = fw.r(&mut u, S_COUNT0) as u16 | (fw.r(&mut u, S_RXCOUNT2) as u16) << 8;
+        assert_eq!(n, 2, "ep3_rx()'s own byte count computation would see 0, not 2 -- it would skip copying");
     }
 
     /// MIDI's configuration and a USB audio streaming interface: IF 2, alt 0 without an
