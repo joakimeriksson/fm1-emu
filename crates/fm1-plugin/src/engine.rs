@@ -409,6 +409,29 @@ fn save_sectors(m: &Machine, saved: &mut Sectors, params: &crate::Fm1Params) {
     }
 }
 
+/// The calling thread above the host's window thread, whose work otherwise makes the audio late.
+#[cfg(target_os = "macos")]
+fn high_priority() {
+    extern "C" {
+        fn pthread_self() -> usize;
+        fn pthread_mach_thread_np(thread: usize) -> u32;
+        fn thread_policy_set(thread: u32, flavor: u32, info: *const i32, count: u32) -> i32;
+    }
+    // Not the user-interactive QoS class: the window's thread has it too, and on a loaded Mac the
+    // audio came late more often with it than with no priority at all.
+    const THREAD_EXTENDED_POLICY: u32 = 1;
+    const THREAD_PRECEDENCE_POLICY: u32 = 3;
+    // a timeshare thread loses its priority as it uses the CPU, most of all on a busy Mac
+    let timeshare = 0;
+    let importance = 32;
+    // SAFETY: plain calls on the current thread; each policy is one integer_t, as the count says
+    unsafe {
+        let thread = pthread_mach_thread_np(pthread_self());
+        thread_policy_set(thread, THREAD_EXTENDED_POLICY, &timeshare, 1);
+        thread_policy_set(thread, THREAD_PRECEDENCE_POLICY, &importance, 1);
+    }
+}
+
 /// The thread: commands in, MIDI in (stamped), frames out.
 pub fn run(
     shared: Arc<Shared>,
@@ -417,6 +440,8 @@ pub fn run(
     mut midi_in: rtrb::Consumer<Midi>,
     mut out: rtrb::Producer<[f32; 2]>,
 ) {
+    #[cfg(target_os = "macos")]
+    high_priority();
     let mut m: Option<Machine> = None;
     // the instant LCD unless the host's environment asks for the timed one (FM1_LCD_TIMED)
     let lcd_timed = fm1_soc::lcd_timed_from_env();
