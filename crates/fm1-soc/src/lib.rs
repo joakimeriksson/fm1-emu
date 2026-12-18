@@ -352,6 +352,10 @@ pub struct Soc {
     /// did nothing, and a core 1 that idles and feeds the watchdog each round, Bubba
     /// Machine's, cost as much as a busy one).
     pub cpu1_idle: bool,
+    /// The skip of the clock `machine::run_blocks` stopped at for core 1, in cycles: the end of
+    /// its run, which `run_dual` runs core 1 through. Only that one: in a skip made while core 1
+    /// slept, what woke it came after.
+    core1_skip: u64,
     /// A fault on core 1 (an instruction it could not run: a jump into erased flash, COSMOS
     /// 0.23's package has its core 1 entry in a hole of 0xFF) stops that core alone and cpu0
     /// goes on, as the chip's would (felucca-bsp's `cpu2_fallback` is built for a core 1 that
@@ -560,6 +564,7 @@ impl Soc {
             cpu1_release: false,
             cpu1_released_once: false,
             cpu1_idle: false,
+            core1_skip: 0,
             cpu1_survives: false,
             cpu1_fault: None,
             audio_trace: std::env::var_os("FM1_AUDIO_TRACE").is_some(),
