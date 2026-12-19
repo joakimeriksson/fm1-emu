@@ -68,15 +68,17 @@ function tell(state, text = "") {
   if (typeof window === "undefined" || window.parent === window) return;
   try { window.parent.postMessage({ source: "fm1-emu", type: "tryout", state, text }, location.origin); } catch { /* not ours */ }
 }
+// the last part of a link's path: its file name, where it has one
+function lastPart(url) {
+  const raw = url.pathname.split("/").pop() || url.host;
+  try { return decodeURIComponent(raw); } catch { return raw; /* a malformed escape: the name as written */ }
+}
 function linkedFirmware(q) {
   let url;
   try { url = new URL(q.get("package")); } catch { return null; }
   if (url.protocol !== "https:") return null;
-  const raw = url.pathname.split("/").pop() || url.host;
-  let file = raw;
-  try { file = decodeURIComponent(raw); } catch { /* a malformed escape: the name as written */ }
-  file = file.replace(/\.fwsc$/i, "");
-  return { id: "link", name: q.get("name") || file, version: "", author: "", license: "", about: "",
+  const name = q.get("name") || lastPart(url).replace(/\.fwsc$/i, "");
+  return { id: "link", name, version: "", author: "", license: "", about: "",
     repo: url.href, package: url.href, link: true };
 }
 function endTryOut() {
@@ -101,7 +103,7 @@ let mhz = pickedMhz, floorMhz = 0;
 const latencyOf = (v) => (["interactive", "balanced", "playback"].includes(v) ? v : null);
 let latency = latencyOf(params.get("latency")) || latencyOf(stored("fm1.latency")) || "interactive";
 
-// whether the browser takes that buffer: one without support for latencyHint (Firefox) never reads the option
+// whether the browser read that option: one without support for latencyHint (Firefox) never does
 let bufferRead = false;
 
 const canvas = document.getElementById("panel");
@@ -1037,19 +1039,25 @@ const perf = {
     }
     warnBox.hidden = false;
   },
-  // for a bug report: what the device is and how it kept up
+  // for a public bug report: what ran, what the device is and how it kept up, as a Markdown code block.
+  // What it holds is listed for the user in index.html and smk37/index.html (#perfwarn-copy's title).
   report(processor) {
     const r = (v, d = 0) => (Number.isFinite(v) ? v.toFixed(d) : "?");
     const loads = this.loads.map((l) => Math.round(100 * l)), jit = this.jit;
     const on = running || { fw, mhz }, firmware = [on.fw.id, on.fw.version];
-    if (on.fw.id === "link" || on.fw.id === "local") firmware.push(JSON.stringify(on.fw.name));
+    // (a link's name is anyone's text: a backtick in it could end the code block)
+    const quoted = (s) => JSON.stringify(s.replaceAll("`", "'").slice(0, 60));
+    if (on.fw.id === "local") firmware.push(quoted(on.fw.name));
     if (on.fw.link) {
-      // (without its query: a share link's key would end up in a public bug report)
-      const url = new URL(on.fw.package);
-      firmware.push(url.origin + url.pathname);
+      // (any other part of the address can be a share's key, the last one too unless it is a .fwsc file;
+      // a link without &name= is named after that last part)
+      const url = new URL(on.fw.package), last = lastPart(url);
+      if (on.fw.name !== last) firmware.push(quoted(on.fw.name));
+      firmware.push(`from ${url.origin}${/\.fwsc$/i.test(last) ? `, file ${quoted(last)}` : ""}`);
     }
     const build = /[?&]v=([\w.-]+)/.exec(document.querySelector('script[src^="main.js"]')?.src)?.[1];
     return [
+      "```",
       `FM-1 emulator report (${location.origin}${location.pathname} · build ${build ?? "?"})`,
       `firmware: ${firmware.filter(Boolean).join(" ")} · package ${running?.record.hash.slice(0, 16) ?? "?"} · ` +
         `clock ${on.mhz} MHz · JIT ${params.get("jit") === "0" ? "off" : "on"}` +
@@ -1057,7 +1065,7 @@ const perf = {
       `browser: ${navigator.userAgent}`,
       `cores: ${navigator.hardwareConcurrency ?? "?"} · memory: ${navigator.deviceMemory ?? "?"} GB · processor: ${processor ||
         (/Macintosh/.test(navigator.userAgent) ? "? (browsers say Intel on every Mac)" : "?")}`,
-      `audio: ${ac ? `${ac.sampleRate} Hz, buffer "${latency}"${bufferRead ? "" : " (this browser ignores it)"}, ` +
+      `audio: ${ac ? `${ac.sampleRate} Hz, buffer "${latency}"${bufferRead ? "" : " (this browser did not read it)"}, ` +
         `base latency ${r(1000 * (ac.baseLatency ?? NaN), 1)} ms, ` +
         `output latency ${r(1000 * (ac.outputLatency ?? NaN), 1)} ms` : "not started"}`,
       `speed (emulated time per time spent emulating, last ${this.speeds.length} s): ${this.speeds.map((v) => r(v, 2)).join(" ")}x real time`,
@@ -1068,6 +1076,7 @@ const perf = {
       `jit: ${jit ? `${jit.regions} regions compiled, ${jit.failed} failed${jit.error ? ` (${jit.error})` : ""} · ` +
         `compiling took ${r(jit.compileMs)} ms, the longest ${r(jit.compileMaxMs, 1)} ms` : "?"}`,
       `emulated: ${frame ? r(frame.ms / 1000, 1) : "?"} s · short audio quanta: ${frame?.short ?? "?"}`,
+      "```",
     ].join("\n");
   },
 };

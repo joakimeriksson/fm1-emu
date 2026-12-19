@@ -582,13 +582,25 @@ test('the status line and the report give the emulation speed and the JIT; idle 
   assert.equal(p.api.perf.lowerClock(1.2), null);    // (60 MHz would save only ~13%)
 });
 
-test('the report names a package from a link and gives its address without the query', async () => {
-  const fetchPackage = async f => ({ bytes: new Uint8Array(960), url: f.package });
-  const url = 'https://www.dropbox.com/scl/fi/abc/fomajam-1.0.fwsc?rlkey=secret&dl=1';
-  const p = await page(storage(), `?package=${encodeURIComponent(url)}&name=Fomajam`, '', false, { fetchPackage });
+test('the report gives the site and the file name of a package from a link, never the rest of its address', async () => {
+  for (const [url, name, says] of [
+    ['https://www.dropbox.com/s/secret/fomajam-1.0.fwsc?rlkey=secret&dl=1', 'Fomajam', 'link "Fomajam" from https://www.dropbox.com, file "fomajam-1.0.fwsc"'],
+    ['https://example.test/files/secret%3D?alt=media', 'Fomajam', 'link "Fomajam" from https://example.test'],
+    ['https://example.test/files/secret%3D?alt=media', '', 'link from https://example.test']]) {
+    const p = await page(storage(), `?package=${encodeURIComponent(url)}&name=${name}`);
+    await p.api.startAudio(); await p.api.boot();
+    assert.equal(/^firmware: (.*) · package /m.exec(p.api.perf.report())?.[1], says);
+    assert.doesNotMatch(p.api.perf.report(), /secret/);
+  }
+});
+test('the report is a Markdown code block that the name in a link cannot end, nor fill', async () => {
+  const name = '\n```\n@someone [x](https://example.test) ' + 'x'.repeat(5000);
+  const p = await page(storage(), `?package=${encodeURIComponent('https://example.test/x.fwsc')}&name=${encodeURIComponent(name)}`);
   await p.api.startAudio(); await p.api.boot();
-  assert.match(p.api.perf.report(), /^firmware: link "Fomajam" https:\/\/www\.dropbox\.com\/scl\/fi\/abc\/fomajam-1\.0\.fwsc · package /m);
-  assert.doesNotMatch(p.api.perf.report(), /secret/);
+  const report = p.api.perf.report();
+  assert.match(report, /^```\n[^`]+\n```$/);
+  assert.match(report, /@someone/);
+  assert.ok(report.length < 2000, `${report.length} characters`);
 });
 test('the report gives the build, and the package and the clock that run, not a later pick', async () => {
   const p = await page(); await p.api.startAudio();
@@ -604,7 +616,7 @@ test('the report says when the browser does not read the audio buffer asked for'
     constructor(options) { if (read) void options.latencyHint; this.state = 'running'; this.audioWorklet = { addModule: async () => {} }; }
     async resume() {} async close() {}
   };
-  for (const [read, says] of [[true, /buffer "interactive", base/], [false, /buffer "interactive" \(this browser ignores it\), base/]]) {
+  for (const [read, says] of [[true, /buffer "interactive", base/], [false, /buffer "interactive" \(this browser did not read it\), base/]]) {
     const p = await page(storage(), '', '', false, { AudioContext: context(read) });
     await p.api.startAudio();
     assert.match(p.api.perf.report(), says);
