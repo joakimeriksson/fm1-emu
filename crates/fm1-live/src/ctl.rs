@@ -92,9 +92,9 @@ impl Ctl {
     }
 
     /// What `draw_labels` would draw now, to compare.
-    pub fn labels_shown(&self) -> String {
+    pub fn labels_shown(&self) -> (u64, Option<Target>) {
         let m = self.mapper.lock().unwrap();
-        format!("{:?} {:?}", m.profile(), m.learning())
+        (m.rev(), m.learning())
     }
 
     /// The labels overlay, with the profile as it is now.

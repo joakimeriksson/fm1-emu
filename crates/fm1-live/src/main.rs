@@ -2266,7 +2266,7 @@ fn main() {
             let st = panel::State { lcd: &fb, enc_clicks: &enc_clicks, pot, down: &shown_down, leds: &lit, turning: &turning };
             let tags = (labels && control.on).then(|| control.labels_shown());
             let rec = recorder.lock().unwrap().as_ref().map(|w| w.frames / 44_100);
-            if st.changed(&mut drawn, (&tags, rec)) {
+            if st.changed(&mut drawn, (tags, rec)) {
                 panel::draw(&mut buf, &base, &st, theme);
                 if tags.is_some() {
                     control.draw_labels(&mut buf);
