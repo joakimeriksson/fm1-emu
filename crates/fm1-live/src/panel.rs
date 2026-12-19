@@ -380,9 +380,10 @@ pub struct State<'a> {
 
 /// LED fraction -> brightness: a fully lit LED is on ~1 tick in 11. As the eye sees it (about the square root of the
 /// light), so the firmware's glow, a lit LED's ~1/24 (fm1_input.h FM1_GLOW_NS), shows as the dim light it is on the
-/// panel instead of nothing.
+/// panel instead of nothing. Less than one step of a colour is 0: the average of a LED put out nears 0 and never is 0.
 fn bright(f: f32) -> f32 {
-    (f / 0.08).clamp(0.0, 1.0).sqrt()
+    let led = (f / 0.08).clamp(0.0, 1.0).sqrt();
+    if led < 1.0 / 255.0 { 0.0 } else { led }
 }
 
 /// A button's caption is dark over a LED this bright.
@@ -399,7 +400,8 @@ pub struct Drawn {
 }
 
 /// A LED's step on the panel: its level is an average that moves on every read, also with the LED
-/// steady, so an exact compare never finds a still panel.
+/// steady, so an exact compare never finds a still panel. Out (0) and full on (1) are always drawn:
+/// a LED that stops there would keep the tint of the step before.
 const LED_SEEN: f32 = 1.0 / 32.0;
 
 impl Drawn {
@@ -410,7 +412,8 @@ impl Drawn {
         let mut h = DefaultHasher::new();
         controls.hash(&mut h);
         let controls = h.finish();
-        let same_leds = leds.len() == self.leds.len() && leds.iter().zip(&self.leds).all(|(a, b)| (a - b).abs() <= LED_SEEN);
+        let same = |a: f32, b: f32| a == b || (a > 0.0 && a < 1.0 && (a - b).abs() <= LED_SEEN);
+        let same_leds = leds.len() == self.leds.len() && leds.iter().zip(&self.leds).all(|(&a, &b)| same(a, b));
         if controls == self.controls && same_leds && lcd == self.lcd {
             return false;
         }
@@ -515,6 +518,26 @@ mod tests {
         assert!(at(0.04));
         assert!((0..100).all(|i| !at(0.04 + 0.0005 * (i % 3) as f32)), "drift");
         assert!((0..100).any(|i| at(0.04 + 0.0004 * i as f32)), "a fade in steps each too small to see");
+    }
+
+    #[test]
+    fn a_led_that_fades_out_or_comes_full_on_is_drawn_there() {
+        let lcd = vec![0u16; 240 * 240];
+        let mut drawn = Drawn::default();
+        let mut at = |f: f32| State { lcd: &lcd, enc_clicks: &[0; 7], pot: 0, down: &[false; 41], leds: &[f; 41], turning: &[0; 8] }.changed(&mut drawn, 0);
+        // (`led_shown`'s average of a dim LED put out: it nears 0 and never is 0)
+        let (mut f, mut shown) = (0.004f32, 0.0);
+        for _ in 0..1000 {
+            if at(f) {
+                shown = bright(f);
+            }
+            f -= 0.33 * f;
+        }
+        assert!(f > 0.0);
+        assert_eq!(shown, 0.0, "out");
+        assert!(at(0.079));
+        assert!(at(0.08), "full on");
+        assert!((0..100).all(|i| !at(0.08 - 0.0005 * (i % 3) as f32)), "drift just under full on");
     }
 
     #[test]

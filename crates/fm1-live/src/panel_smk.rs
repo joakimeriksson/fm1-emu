@@ -485,4 +485,14 @@ mod tests {
             assert!(still.changed(&mut drawn, ()), "{what}, back");
         }
     }
+
+    #[test]
+    fn a_led_put_out_from_a_faint_glow_loses_its_rim() {
+        let lcd = vec![0u16; 240 * 240];
+        let mut drawn = Drawn::default();
+        let mut at = |f: f32| State { lcd: &lcd, enc_clicks: &[0; 8], turning: &[0; 8], down: &[false; 64], leds: &[f; 19], pads: &[0; 16],
+                                      pad_force: &[0; 16], faders: &[0; 4], pitch: 0, modw: 0 }.changed(&mut drawn, ());
+        assert!(at(0.151));
+        assert!(at(0.06));
+    }
 }
