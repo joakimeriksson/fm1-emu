@@ -698,8 +698,14 @@ pub extern "C" fn panel_set(kind: u32, i: u32, v: i32) {
     }
 }
 
-/// Draw the panel; returns the RGBA bytes (W*H*4) for an ImageData, or null when they are those of
-/// the last call.
+/// The page lost what it drew: the next `panel_draw` draws, whatever changed.
+#[no_mangle]
+pub extern "C" fn panel_redraw() {
+    unsafe { PANEL_DRAWN = None };
+}
+
+/// Draw the panel; returns the RGBA bytes (W*H*4) for an ImageData, or null when nothing on it
+/// changed since the last call, and so nothing was drawn (`panel_redraw`: draw it anyway).
 #[no_mangle]
 #[allow(static_mut_refs)]
 pub extern "C" fn panel_draw() -> *const u8 {
@@ -969,5 +975,20 @@ mod pace_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod panel_tests {
+    use super::*;
+
+    // (one test for all of it: the panel's state is the module's)
+    #[test]
+    fn a_still_panel_is_drawn_again_only_when_the_page_lost_it() {
+        assert!(!panel_draw().is_null(), "a first panel");
+        assert!(panel_draw().is_null(), "a still one");
+        panel_redraw();
+        assert!(!panel_draw().is_null(), "a lost one");
+        assert!(panel_draw().is_null());
     }
 }

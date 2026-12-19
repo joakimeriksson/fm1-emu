@@ -612,6 +612,11 @@ function draw() {
   requestAnimationFrame(draw);
 }
 requestAnimationFrame(draw);
+// a browser short of memory drops what a canvas holds, and a still panel is not drawn again by itself
+canvas.addEventListener("contextrestored", () => ui.panel_redraw());
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") ui.panel_redraw();
+});
 
 // ---------------------------------------------------------------- input to the machine
 const send = (m) => node && node.port.postMessage(m);

@@ -552,6 +552,23 @@ test('Big screen shows the screen again; Screen colours recolour it by brightnes
   assert.deepEqual(show('yellow'), [0xfee0, 0x0000, 0xfee0, 0x0000]);
 });
 
+test('a panel the browser dropped is drawn again: its context restored, or the page visible again', async () => {
+  let redraws = 0;
+  const shown = [], elements = new Map();
+  const document = { documentElement: new Element(), visibilityState: 'visible',
+    getElementById(id) { if (!elements.has(id)) elements.set(id, new Element()); return elements.get(id); },
+    createElement() { return new Element(); }, querySelector() { return new Element(); }, addEventListener(type, fn) { if (type === 'visibilitychange') shown.push(fn); } };
+  const exports = { panel_board() {}, panel_width: () => 100, panel_height: () => 100, panel_theme_count: () => 1,
+    panel_theme_name: () => 0, panel_theme() {}, panel_redraw() { redraws++; }, memory: { buffer: new ArrayBuffer(256) } };
+  await page(storage(), '', '', false, { document, WebAssembly: { instantiate: async () => ({ instance: { exports } }) } });
+  elements.get('panel').listeners.contextrestored();
+  assert.equal(redraws, 1);
+  document.visibilityState = 'hidden'; shown.forEach(fn => fn());
+  assert.equal(redraws, 1);
+  document.visibilityState = 'visible'; shown.forEach(fn => fn());
+  assert.equal(redraws, 2);
+});
+
 test('the status line and the report give the emulation speed and the JIT; idle firmwares get no lower clock', async () => {
   const p = await page(); await p.api.startAudio(); await p.api.boot(); await settle();
   const jit = { regions: 812, failed: 1, error: 'CompileError: x', compileMs: 40, compileMaxMs: 1.5 };
