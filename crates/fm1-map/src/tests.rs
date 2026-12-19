@@ -67,6 +67,9 @@ fn targets_round_trip_through_their_names() {
     assert_eq!("key:F3".parse::<Target>().unwrap(), Target::Key(0));
     assert_eq!("key:G5".parse::<Target>().unwrap(), Target::Key(26));
     assert!("NOPE".parse::<Target>().is_err());
+    // the button printed SEL: written by that name, and read by the one it had here before too
+    assert_eq!(Target::Button(3).to_string(), "SEL");
+    assert_eq!("scl".parse::<Target>().unwrap(), Target::Button(3));
 }
 
 #[test]

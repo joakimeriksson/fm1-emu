@@ -1,0 +1,17 @@
+name: pi32v2 table
+on:
+  pull_request:
+    paths:
+      - tools/gen_pi32v2.py
+      - crates/fm1-isa/src/pi32v2*.rs
+      - .github/workflows/pi32v2.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  regenerate:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 tools/gen_pi32v2.py --check
+      - run: cargo test --locked -p fm1-isa
