@@ -57,7 +57,7 @@
         <p id="perfwarn-text"></p>
         <div class="acts">
           <button type="button" id="perfwarn-fix" class="primary"></button>
-          <button type="button" id="perfwarn-copy" title="A short text about this device and how it kept up, to paste into a bug report">Copy a report</button>
+          <button type="button" id="perfwarn-copy" title="A text to paste into a bug report: the page's build, the firmware (with your file's name, or a linked package's site and file name), the start of the package's hash, your browser and processor, and how this device kept up">Copy a report</button>
           <a href="https://github.com/joakimeriksson/fm1-emu/issues/new" target="_blank" rel="noopener">Report on GitHub ↗</a>
           <button type="button" id="perfwarn-close" aria-label="Dismiss">✕</button>
         </div>
@@ -370,8 +370,11 @@ Thanks to aarongrando, bask209, DimmKirr, eubide, jvitkauskas, osleg and zecarod
             up and the sound breaks up, the page says so and offers a lower clock where one helps, or a larger audio
             buffer when the emulator has time to spare. A lower clock does not help M-VAVE's firmware: it idles most
             of the time, the emulator skips that, and so it costs about the same at any clock. The browser's
-            developer tools, when open, slow the emulator down 3–4×. "Copy a report" gives a short text about the
-            device to paste into a bug report.</li>
+            developer tools, when open, slow the emulator down 3–4×. "Copy a report" gives a text to paste into a bug
+            report. It holds the page's build, the firmware, the start of its package's SHA-256, your browser, processor
+            and audio setup, and how the device kept up. For a file of yours it gives the file's name; for a package
+            from a link, the name, the site and the file name, not the rest of the address. Read it before you post
+            it.</li>
           <li><b>Safari</b> has no Web MIDI, so no MIDI in there.</li>
           <li><b>MIDI goes in only.</b> The page sends no MIDI out.</li>
           <li><b>M-VAVE's MIDI channel 2</b> is what the emulator shows; it has not been checked on a real FM-1.</li>

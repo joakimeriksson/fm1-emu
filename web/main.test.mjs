@@ -602,6 +602,12 @@ test('the report is a Markdown code block that the name in a link cannot end, no
   assert.match(report, /@someone/);
   assert.ok(report.length < 2000, `${report.length} characters`);
 });
+test('both pages say what the report holds before it is copied', () => {
+  const [fm1, smk37] = ['./index.html', './smk37/index.html'].map(f =>
+    /id="perfwarn-copy" title="([^"]+)"/.exec(readFileSync(new URL(f, import.meta.url), 'utf8'))[1]);
+  assert.equal(smk37, fm1);
+  for (const held of ['build', "your file's name", "linked package's site and file name", 'hash', 'processor']) assert.ok(fm1.includes(held), held);
+});
 test('the report gives the build, and the package and the clock that run, not a later pick', async () => {
   const p = await page(); await p.api.startAudio();
   assert.match(p.api.perf.report(), /^firmware: a 1 · package \? · clock 100 MHz /m);
