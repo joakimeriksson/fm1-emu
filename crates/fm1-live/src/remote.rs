@@ -1,7 +1,7 @@
 //! `--remote PORT`: the running emulator played and read by another program. The port serves a page
 //! (the LCD, and `btn` / `enc` to try things from the browser's console) and, on the same port, a
-//! WebSocket that takes JSON-RPC calls: press, turn, MIDI in; the LCD, its revision and a hash of
-//! it, the LEDs, what the audio has played. A test can open a menu, read what the firmware drew and
+//! WebSocket that takes JSON-RPC calls: press, turn, the MASTER pot, MIDI in; the LCD, its revision
+//! and a hash of it, the LEDs, what the audio has played. A test can open a menu, read what the firmware drew and
 //! act on it, which a script of fixed times (FM1_BENCH_KEYS) cannot.
 //!
 //! The emulation is the live one: its window, its audio and its MIDI inputs go on as without the
@@ -210,6 +210,15 @@ impl Link {
             _ => (41, 7),
         }
     }
+
+    /// How many analog inputs `FM1.setAnalog` can set: the FM-1's SARADC channels, the SMK-37's
+    /// `ANALOG_*` (the pedal is the last).
+    fn analogs(&self) -> i64 {
+        match self.board {
+            Board::Smk37 => smk::ANALOG_PEDAL as i64 + 1,
+            _ => 16,
+        }
+    }
 }
 
 /// Why a call got no result, as JSON-RPC's error.
@@ -313,6 +322,15 @@ fn turn(link: &Link, p: &Value, which: &str) -> Result<Value, No> {
     link.ask(move |m| m.soc.periph.apply(&Action::Enc { enc, clicks })).map(|_| json!({})).ok_or_else(|| No::Halted(link.status()))
 }
 
+/// Analog input `input` reads `value` from now on (as the script's `aN:V`): on the FM-1 a SARADC
+/// channel (4 is the MASTER pot, 3 the battery), on the SMK-37 an `ANALOG_*` (a pad's force, a
+/// fader, a wheel, the pedal).
+fn analog(link: &Link, p: &Value) -> Result<Value, No> {
+    let ch = int(p, "input", 0, link.analogs() - 1)? as u8;
+    let value = int(p, "value", 0, 1023)? as u16;
+    link.ask(move |m| m.soc.periph.apply(&Action::Adc { ch, value })).map(|_| json!({})).ok_or_else(|| No::Halted(link.status()))
+}
+
 /// The bytes of `data` into the queue behind the MIDI IN jack: all of them, or none when there is
 /// not room for all (the jack takes 3125 bytes a second; the queue would drop the rest unsaid).
 fn midi(link: &Link, p: &Value) -> Result<Value, No> {
@@ -361,6 +379,7 @@ fn call(link: &Link, method: &str, p: &Value) -> Result<Value, No> {
             }).map(|_| json!({})).ok_or_else(halted)
         }
         "FM1.turnEncoder" => turn(link, p, "encoder"),
+        "FM1.setAnalog" => analog(link, p),
         "FM1.sendMidi" => midi(link, p),
         "FM1.getLeds" => {
             let leds = *link.leds.lock().unwrap();
@@ -411,6 +430,7 @@ fn answer(link: &Link, text: &str, stream: &mut bool) -> Option<String> {
         let _ = match v.get("type").and_then(Value::as_str) {
             Some("key") => key(link, &v),
             Some("enc") => turn(link, &v, "enc"),
+            Some("analog") => analog(link, &v),
             Some("midi") => midi(link, &v),
             _ => Err(No::Method),
         };
@@ -740,6 +760,10 @@ mod tests {
         assert!(params("FM1.turnEncoder", json!({"encoder": 7, "clicks": 1})), "the FM-1 has 7");
         assert!(params("FM1.turnEncoder", json!({"encoder": 0, "clicks": 1i64 << 40})));
         assert!(params("FM1.turnEncoder", json!({"encoder": 0})));
+        assert!(params("FM1.setAnalog", json!({"input": 16, "value": 512})), "the FM-1's SARADC has 16 channels");
+        assert!(params("FM1.setAnalog", json!({"input": 4, "value": 1024})), "10 bits");
+        assert!(params("FM1.setAnalog", json!({"input": 4})));
+        assert!(params("FM1.setAnalog", json!({"value": 512})));
         assert!(params("FM1.sendMidi", json!({"data": [144, 60, 256]})));
         assert!(params("FM1.sendMidi", json!({"data": [144, -1]})));
         assert!(params("FM1.sendMidi", json!({"data": vec![0; MIDI_MAX + 1]})));
@@ -752,11 +776,13 @@ mod tests {
         let quit = Arc::new(AtomicBool::new(false));
         assert_eq!(call(&Link { quit: Some(quit.clone()), ..link.clone() }, "FM1.quit", &json!({})), Ok(json!({})));
         assert!(quit.load(Ordering::Relaxed));
-        // an SMK-37 has more of both
+        // an SMK-37 has more of each
         let smk = halted_link(Board::Smk37);
         assert_eq!(call(&smk, "FM1.turnEncoder", &json!({"encoder": 7, "clicks": 1})), Err(No::Halted("halted: at 0x1234".into())));
         assert_eq!(call(&smk, "FM1.pressButton", &json!({"id": 54})), Err(No::Halted("halted: at 0x1234".into())));
         assert!(matches!(call(&smk, "FM1.pressButton", &json!({"id": 55})), Err(No::Params(_))));
+        assert_eq!(call(&smk, "FM1.setAnalog", &json!({"input": 22, "value": 0})), Err(No::Halted("halted: at 0x1234".into())), "the pedal");
+        assert!(matches!(call(&smk, "FM1.setAnalog", &json!({"input": 23, "value": 0})), Err(No::Params(_))));
     }
 
     #[test]

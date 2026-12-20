@@ -182,6 +182,7 @@ ws.close()
 |---|---|---|
 | `FM1.pressButton` | `{"id": N, "ms": 100}` | `{}`: key or button N down now, up after `ms` emulated ms (1 to 60000; 100 when left out), to within a millisecond or so. Pressed again before it is up, it goes up at the later call's time |
 | `FM1.turnEncoder` | `{"encoder": N, "clicks": ±N}` | `{}` (`clicks` from -100 to 100) |
+| `FM1.setAnalog` | `{"input": N, "value": 0..1023}` | `{}`: analog input N reads `value` from now on. On an FM-1 N is a SARADC channel: 4 is the MASTER pot (900 at the start), 3 the battery. On an SMK-37 it is a pad's force (0 to 15), a fader (16 to 19), the pitch or mod wheel (20, 21) or the pedal (22) |
 | `FM1.sendMidi` | `{"data": [144, 60, 100]}` | `{}`: the bytes (1024 a call at most) into the queue behind the MIDI IN jack, which takes 3125 a second and holds as many. A call whose bytes do not all fit is refused whole (-32001): send it again later |
 | `FM1.getLcd` | `{"x", "y", "w", "h"}` (left out: the whole LCD) | `{"x", "y", "w", "h", "data": "<base64 RGBA>"}` |
 | `FM1.lcdHash` | as `FM1.getLcd` | `{"hash": N}`: changes when any pixel of that part does |
@@ -208,9 +209,10 @@ and the encoders 0 to 6 (SELECT, ALGORITHM, KNOB1 to KNOB4, PRESETS).
 
 Input events, with no answer, hold a key for as long as the sender likes:
 `{"type": "key", "id": 21, "down": true}` (and later `false`), `{"type": "enc", "enc": 3, "clicks": 5}`,
-`{"type": "midi", "data": [144, 60, 100]}`. A key event takes its key over from a press: no
-`FM1.pressButton` releases it after that. The page uses them: `btn.PLAY()`, `enc.KNOB1(2)` and
-`remoteRpc('FM1.getInfo')` in its console (the names are the FM-1's).
+`{"type": "analog", "input": 4, "value": 512}`, `{"type": "midi", "data": [144, 60, 100]}`. A key
+event takes its key over from a press: no `FM1.pressButton` releases it after that. The page uses
+them: `btn.PLAY()`, `enc.KNOB1(2)`, `pot(512)` and `remoteRpc('FM1.getInfo')` in its console (the
+names are the FM-1's).
 
 ## In your DAW: AU and VST3
 

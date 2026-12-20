@@ -352,6 +352,33 @@ fn the_calls_read_the_machine_and_play_it() {
     rpc(&mut ws, "FM1.sendMidi", serde_json::json!({"data": [0x80, 60, 0]}));
 }
 
+/// The MASTER pot is Felucca's volume: turned down, a held key is silent; turned up again, it sounds.
+#[test]
+fn the_master_pot_is_turned_as_a_hand_would() {
+    if !have_firmware() { return; }
+    let _alone = alone();
+    let srv = Server::start();
+    let mut ws = srv.ws();
+    booted(&mut ws);
+    let pot = |value: u64| serde_json::json!({"input": 4, "value": value});
+
+    ws.send(Message::Text(r#"{"type":"key","id":21,"down":true}"#.into())).unwrap();
+    soon(Duration::from_secs(3), "the key did not sound", || peak(&mut ws) > 500);
+    rpc(&mut ws, "FM1.setAnalog", pot(0));
+    soon(Duration::from_secs(5), "the key still sounds with MASTER all the way down", || {
+        std::thread::sleep(Duration::from_millis(200));
+        peak(&mut ws) <= 50
+    });
+    // (an input event sets it too)
+    ws.send(Message::Text(r#"{"type":"analog","input":4,"value":1023}"#.into())).unwrap();
+    soon(Duration::from_secs(3), "the key is silent with MASTER all the way up", || peak(&mut ws) > 500);
+    ws.send(Message::Text(r#"{"type":"key","id":21,"down":false}"#.into())).unwrap();
+
+    // an input the board does not have and a value past the ADC's 10 bits are refused
+    assert_eq!(call(&mut ws, "FM1.setAnalog", serde_json::json!({"input": 16, "value": 0}), &mut Vec::new())["error"]["code"], -32602);
+    assert_eq!(call(&mut ws, "FM1.setAnalog", pot(1024), &mut Vec::new())["error"]["code"], -32602);
+}
+
 #[test]
 fn the_emulation_keeps_its_pace_whatever_a_connection_does() {
     if !have_firmware() { return; }
