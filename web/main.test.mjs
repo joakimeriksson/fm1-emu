@@ -608,7 +608,9 @@ test('the report gives the site and the file name of a package from a link, neve
     ['https://storage.example.test/v0/b/bucket/o/secret%2Ffomajam-1.0.fwsc?alt=media', 'Fomajam', 'link "Fomajam" from https://storage.example.test, file "fomajam-1.0.fwsc"'],
     ['https://storage.example.test/v0/b/bucket/o/secret%2Ffomajam-1.0.fwsc?alt=media', '', 'link "fomajam-1.0" from https://storage.example.test, file "fomajam-1.0.fwsc"'],
     ['https://storage.example.test/o/secret%5Cfomajam-1.0.fwsc', '', 'link "fomajam-1.0" from https://storage.example.test, file "fomajam-1.0.fwsc"'],
-    ['https://storage.example.test/o/fomajam-1.0.fwsc%2Fsecret', 'Fomajam', 'link "Fomajam" from https://storage.example.test']]) {
+    ['https://storage.example.test/o/fomajam-1.0.fwsc%2Fsecret', 'Fomajam', 'link "Fomajam" from https://storage.example.test'],
+    // (an escape that cannot be decoded: the written slashes still end the key)
+    ['https://storage.example.test/o/secret%2Fsecret%zz%2ffomajam-1.0.fwsc', 'Fomajam', 'link "Fomajam" from https://storage.example.test, file "fomajam-1.0.fwsc"']]) {
     const p = await page(storage(), `?package=${encodeURIComponent(url)}&name=${name}`);
     await p.api.startAudio(); await p.api.boot();
     assert.equal(/^firmware: (.*) · package /m.exec(p.api.perf.report())?.[1], says);
