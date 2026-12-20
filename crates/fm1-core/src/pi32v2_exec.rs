@@ -271,21 +271,13 @@ pub(super) fn decode(win: u64, addr: u32) -> Option<Instruction> {
     })
 }
 
-pub(super) fn reads_carry(insn: &Instruction) -> bool {
-    matches!(
-        table::form_of(insn.entry).unwrap().base,
-        id::CYCC_RRI | id::CYCC_RRR | id::CYCC_PI | id::CYCC_PR
-    )
-}
-
 pub(super) fn writes_all(insn: &Instruction) -> bool {
     table::form_of(insn.entry).unwrap().base == id::FCMP_RR
 }
 
 pub(super) fn writes_flags(insn: &Instruction) -> bool {
     let base = table::form_of(insn.entry).unwrap().base;
-    reads_carry(insn)
-        || base == id::FCMP_RR
+    base == id::FCMP_RR
         || matches!(
             base,
             id::SAT8_U_RHRH
