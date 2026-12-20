@@ -603,7 +603,12 @@ test('the report gives the site and the file name of a package from a link, neve
   for (const [url, name, says] of [
     ['https://www.dropbox.com/s/secret/fomajam-1.0.fwsc?rlkey=secret&dl=1', 'Fomajam', 'link "Fomajam" from https://www.dropbox.com, file "fomajam-1.0.fwsc"'],
     ['https://example.test/files/secret%3D?alt=media', 'Fomajam', 'link "Fomajam" from https://example.test'],
-    ['https://example.test/files/secret%3D?alt=media', '', 'link from https://example.test']]) {
+    ['https://example.test/files/secret%3D?alt=media', '', 'link from https://example.test'],
+    // (a path in one part, its slashes written %2F: the parts before the file's name can be the key)
+    ['https://storage.example.test/v0/b/bucket/o/secret%2Ffomajam-1.0.fwsc?alt=media', 'Fomajam', 'link "Fomajam" from https://storage.example.test, file "fomajam-1.0.fwsc"'],
+    ['https://storage.example.test/v0/b/bucket/o/secret%2Ffomajam-1.0.fwsc?alt=media', '', 'link "fomajam-1.0" from https://storage.example.test, file "fomajam-1.0.fwsc"'],
+    ['https://storage.example.test/o/secret%5Cfomajam-1.0.fwsc', '', 'link "fomajam-1.0" from https://storage.example.test, file "fomajam-1.0.fwsc"'],
+    ['https://storage.example.test/o/fomajam-1.0.fwsc%2Fsecret', 'Fomajam', 'link "Fomajam" from https://storage.example.test']]) {
     const p = await page(storage(), `?package=${encodeURIComponent(url)}&name=${name}`);
     await p.api.startAudio(); await p.api.boot();
     assert.equal(/^firmware: (.*) · package /m.exec(p.api.perf.report())?.[1], says);
