@@ -613,11 +613,15 @@ function draw() {
     return;
   }
   const p = ui.panel_draw();
-  const img = new ImageData(new Uint8ClampedArray(mem(), p, W * H * 4), W, H);
-  ctx.putImageData(img, 0, 0);
+  if (p) ctx.putImageData(new ImageData(new Uint8ClampedArray(mem(), p, W * H * 4), W, H), 0, 0);
   requestAnimationFrame(draw);
 }
 requestAnimationFrame(draw);
+// a browser short of memory drops what a canvas holds, and a still panel is not drawn again by itself
+canvas.addEventListener("contextrestored", () => ui.panel_redraw());
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") ui.panel_redraw();
+});
 
 // ---------------------------------------------------------------- input to the machine
 const send = (m) => node && node.port.postMessage(m);

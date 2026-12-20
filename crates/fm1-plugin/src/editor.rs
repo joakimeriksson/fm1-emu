@@ -25,6 +25,8 @@ struct Ui {
     buf: Vec<u32>,
     rgba: Vec<u8>,
     tex: Option<egui::TextureHandle>,
+    /// what `tex` shows
+    drawn: panel::Drawn,
     down: [bool; 64],
     enc_clicks: [i32; 8],
     turning: [u32; 9],
@@ -59,6 +61,7 @@ impl Default for Ui {
             buf: Vec::new(),
             rgba: Vec::new(),
             tex: None,
+            drawn: panel::Drawn::default(),
             down: [false; 64],
             enc_clicks: [0; 8],
             turning: [0; 9],
@@ -86,6 +89,7 @@ pub fn create(params: Arc<Fm1Params>, link: Arc<Link>) -> Option<Box<dyn Editor>
     // texture, which belongs to the old one, is made again)
     let build = |_: &egui::Context, ui: &mut Ui| {
         ui.tex = None;
+        ui.drawn = panel::Drawn::default();
         ui.grab = None;
     };
     create_egui_editor(params.editor_state.clone(), Ui::default(), build, move |ctx, setter, ui| {
@@ -97,6 +101,7 @@ pub fn create(params: Arc<Fm1Params>, link: Arc<Link>) -> Option<Box<dyn Editor>
             ui.board = board;
             ui.base = if board == Board::Smk37 { panel_smk::base() } else { panel::base(panel::Theme::by_name("default")) };
             ui.buf = vec![0; ui.base.len()];
+            ui.drawn = panel::Drawn::default();
         }
         let smk = board == Board::Smk37;
         let (w, h) = if smk { (panel_smk::W, panel_smk::H) } else { (panel::W, panel::H) };
@@ -386,8 +391,8 @@ pub fn create(params: Arc<Fm1Params>, link: Arc<Link>) -> Option<Box<dyn Editor>
                 }
             }
 
-            // the panel
-            if smk {
+            // the panel, when it shows something else than the texture does
+            let changed = if smk {
                 let a = &ui.analog;
                 let st = panel_smk::State {
                     lcd: &lcd,
@@ -401,7 +406,11 @@ pub fn create(params: Arc<Fm1Params>, link: Arc<Link>) -> Option<Box<dyn Editor>
                     pitch: a[fm1_soc::smk::ANALOG_PITCH as usize],
                     modw: a[fm1_soc::smk::ANALOG_MOD as usize],
                 };
-                panel_smk::draw(&mut ui.buf, &ui.base, &st);
+                let changed = st.changed(&mut ui.drawn, ());
+                if changed {
+                    panel_smk::draw(&mut ui.buf, &ui.base, &st);
+                }
+                changed
             } else {
                 let st = panel::State {
                     lcd: &lcd,
@@ -411,22 +420,28 @@ pub fn create(params: Arc<Fm1Params>, link: Arc<Link>) -> Option<Box<dyn Editor>
                     leds: &leds,
                     turning: &std::array::from_fn(|i| ui.turning[i]),
                 };
-                panel::draw(&mut ui.buf, &ui.base, &st, panel::Theme::by_name("default"));
-                if ui.labels {
-                    if let Some(p) = &ui.map_profile {
-                        crate::labels::draw(&mut ui.buf, p, learning);
+                let changed = st.changed(&mut ui.drawn, ui.labels.then_some((ui.map_rev, learning)));
+                if changed {
+                    panel::draw(&mut ui.buf, &ui.base, &st, panel::Theme::by_name("default"));
+                    if ui.labels {
+                        if let Some(p) = &ui.map_profile {
+                            crate::labels::draw(&mut ui.buf, p, learning);
+                        }
                     }
                 }
-            }
+                changed
+            };
             for t in ui.turning.iter_mut() {
                 *t = t.saturating_sub(1);
             }
-            ui.rgba.clear();
-            ui.rgba.extend(ui.buf.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]));
-            let img = egui::ColorImage::from_rgba_unmultiplied([w, h], &ui.rgba);
-            match ui.tex.as_mut() {
-                Some(t) if t.size() == [w, h] => t.set(img, egui::TextureOptions::LINEAR),
-                _ => ui.tex = Some(ctx.load_texture("panel", img, egui::TextureOptions::LINEAR)),
+            if changed {
+                ui.rgba.clear();
+                ui.rgba.extend(ui.buf.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]));
+                let img = egui::ColorImage::from_rgba_unmultiplied([w, h], &ui.rgba);
+                match ui.tex.as_mut() {
+                    Some(t) if t.size() == [w, h] => t.set(img, egui::TextureOptions::LINEAR),
+                    _ => ui.tex = Some(ctx.load_texture("panel", img, egui::TextureOptions::LINEAR)),
+                }
             }
             if let Some(t) = &ui.tex {
                 c.painter().image(t.id(), rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);

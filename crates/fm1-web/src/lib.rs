@@ -588,6 +588,7 @@ pub extern "C" fn fm1_cpu1_fault() -> u32 {
 static mut PANEL_THEME_ID: u32 = 0;
 static mut PANEL_BASE: Vec<u32> = Vec::new();
 static mut PANEL_BUF: Vec<u32> = Vec::new();
+static mut PANEL_DRAWN: Option<panel::Drawn> = None;
 static mut PANEL_LCD: Vec<u16> = Vec::new();
 static mut PANEL_LEDS: [f32; 41] = [0.0; 41];
 static mut PANEL_DOWN: [bool; 64] = [false; 64];
@@ -697,7 +698,14 @@ pub extern "C" fn panel_set(kind: u32, i: u32, v: i32) {
     }
 }
 
-/// Draw the panel; returns the RGBA bytes (W*H*4) for an ImageData.
+/// The page lost what it drew: the next `panel_draw` draws, whatever changed.
+#[no_mangle]
+pub extern "C" fn panel_redraw() {
+    unsafe { PANEL_DRAWN = None };
+}
+
+/// Draw the panel; returns the RGBA bytes (W*H*4) for an ImageData, or null when nothing on it
+/// changed since the last call, and so nothing was drawn (`panel_redraw`: draw it anyway).
 #[no_mangle]
 #[allow(static_mut_refs)]
 pub extern "C" fn panel_draw() -> *const u8 {
@@ -707,10 +715,12 @@ pub extern "C" fn panel_draw() -> *const u8 {
         if PANEL_BASE.is_empty() {
             PANEL_BASE = if smk { panel_smk::base() } else { panel::base(theme) };
             PANEL_BUF = vec![0; PANEL_BASE.len()];
+            PANEL_DRAWN = None;
         }
         if PANEL_LCD.is_empty() {
             PANEL_LCD = vec![0; 240 * 240];
         }
+        let drawn = PANEL_DRAWN.get_or_insert_with(Default::default);
         if smk {
             let a = &PANEL_ANALOG;
             let st = panel_smk::State {
@@ -725,6 +735,9 @@ pub extern "C" fn panel_draw() -> *const u8 {
                 pitch: a[fm1_soc::smk::ANALOG_PITCH as usize],
                 modw: a[fm1_soc::smk::ANALOG_MOD as usize],
             };
+            if !st.changed(drawn, ()) {
+                return std::ptr::null();
+            }
             panel_smk::draw(&mut PANEL_BUF, &PANEL_BASE, &st);
         } else {
             let st = panel::State {
@@ -735,6 +748,9 @@ pub extern "C" fn panel_draw() -> *const u8 {
                 leds: &PANEL_LEDS,
                 turning: &std::array::from_fn(|i| PANEL_TURN[i]),
             };
+            if !st.changed(drawn, ()) {
+                return std::ptr::null();
+            }
             panel::draw(&mut PANEL_BUF, &PANEL_BASE, &st, theme);
         }
         // 0RGB -> RGBA bytes in place (little endian: R G B A)
@@ -959,5 +975,20 @@ mod pace_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod panel_tests {
+    use super::*;
+
+    // (one test for all of it: the panel's state is the module's)
+    #[test]
+    fn a_still_panel_is_drawn_again_only_when_the_page_lost_it() {
+        assert!(!panel_draw().is_null(), "a first panel");
+        assert!(panel_draw().is_null(), "a still one");
+        panel_redraw();
+        assert!(!panel_draw().is_null(), "a lost one");
+        assert!(panel_draw().is_null());
     }
 }

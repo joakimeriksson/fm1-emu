@@ -189,6 +189,25 @@ fn learn_binds_the_next_control_and_replaces_the_old_binding() {
 }
 
 #[test]
+fn the_revision_moves_with_every_change_of_the_profile_and_with_nothing_else() {
+    let mut m = mpk();
+    let mut seen = m.rev();
+    let mut moved = |m: &Mapper| std::mem::replace(&mut seen, m.rev()) != m.rev();
+    run(&mut m, &[&[0x90, 60, 100], &[0x80, 60, 0], &[0xb0, 70, 10], &[0xb0, 70, 90]]);
+    assert!(!moved(&m), "played");
+    m.learn(Some(Target::Enc(2)));
+    run(&mut m, &[&[0xb0, 99, 64]]);
+    assert!(m.learning().is_none());
+    assert!(moved(&m), "learned");
+    m.unbind(Target::Enc(2));
+    assert!(moved(&m), "unbound");
+    m.set_keys_mode(m.keys_mode().next(), &mut |_| {});
+    assert!(moved(&m), "the keys' mode");
+    m.set_profile(mpk_profile(), &mut |_| {});
+    assert!(moved(&m), "another profile");
+}
+
+#[test]
 fn learning_a_key_zone_makes_the_note_pressed_f3() {
     let mut m = Mapper::new(Profile { name: "t".into(), ..Profile::default() });
     m.learn(Some(Target::Keys));

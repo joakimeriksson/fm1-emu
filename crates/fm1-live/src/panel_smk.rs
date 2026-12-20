@@ -5,7 +5,8 @@
 //! and twelve buttons on the right; the 37 keys C3..C6 across the bottom, their shifted functions
 //! printed above them. Ids are fm1_soc::smk's: keys 0..36, buttons 37..54.
 
-use crate::panel::{canvas, disc, mix, put, rrect, text, AMBER, ROOM};
+use crate::panel::{canvas, disc, mix, put, rrect, text, Drawn, AMBER, ROOM};
+use std::hash::Hash;
 
 pub const W: usize = 1920;
 pub const H: usize = 880;
@@ -293,6 +294,19 @@ pub struct State<'a> {
     pub modw: u16,
 }
 
+impl State<'_> {
+    /// `Drawn::update` for this state, with `over`: what else is drawn over the panel.
+    pub fn changed(&self, drawn: &mut Drawn, over: impl Hash) -> bool {
+        let controls = (self.enc_clicks, self.turning, self.down, self.pads, self.pad_force, self.faders, self.pitch, self.modw, over);
+        drawn.update(self.lcd, self.leds.iter().map(|&f| bright(f)), controls)
+    }
+}
+
+/// LED fraction -> brightness. One latch a frame of 16 carries the other group's bits: a ~6% ghost, kept dark.
+fn bright(f: f32) -> f32 {
+    ((f - 0.15) / 0.35).clamp(0.0, 1.0)
+}
+
 /// A knurled knob: dark grey with fine flutes, a lighter domed cap, a white pointer line.
 fn knob(buf: &mut [u32], cx: f32, cy: f32, r: f32, angle: f32, glow: f32) {
     disc(buf, cx + 1.5, cy + 4.0, r + 2.0, |_, _| 0x0c0c0e);
@@ -406,8 +420,7 @@ pub fn draw(buf: &mut [u32], base: &[u32], st: &State) {
     for (name, id, x, y, w, h) in buttons() {
         let (x, y, w, h) = (x as f32, y as f32, w as f32, h as f32);
         let down = st.down[id as usize];
-        // (one latch a frame of 16 carries the other group's bits: a ~6% ghost, kept dark)
-        let led = ((st.leds[(id - BTN0) as usize] - 0.15) / 0.35).clamp(0.0, 1.0);
+        let led = bright(st.leds[(id - BTN0) as usize]);
         let lc = if name == "BT" { LED_BT } else { LED };
         let off = if down { 2.0 } else { 0.0 };
         if led > 0.0 {
@@ -442,5 +455,44 @@ pub fn draw(buf: &mut [u32], base: &[u32], st: &State) {
                 rrect(buf, x, y, w, 10.0, 2.0, 0x8e8f93, 0xbcbdc0);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_still_panel_is_drawn_once_and_a_changed_one_again() {
+        let lcd = vec![0u16; 240 * 240];
+        let still = State { lcd: &lcd, enc_clicks: &[0; 8], turning: &[0; 8], down: &[false; 64], leds: &[0.3; 19], pads: &[0; 16],
+                            pad_force: &[0; 16], faders: &[0; 4], pitch: 0, modw: 0 };
+        let mut drawn = Drawn::default();
+        assert!(still.changed(&mut drawn, ()), "a first panel is drawn");
+        assert!(!still.changed(&mut drawn, ()), "the same one is not");
+        for (what, st) in [
+            ("an encoder", State { enc_clicks: &[1; 8], ..still }),
+            ("a knob's glow", State { turning: &[1; 8], ..still }),
+            ("a key", State { down: &[true; 64], ..still }),
+            ("a LED", State { leds: &[0.4; 19], ..still }),
+            ("a pad's colour", State { pads: &[1; 16], ..still }),
+            ("a pad pressed", State { pad_force: &[1; 16], ..still }),
+            ("a fader", State { faders: &[1; 4], ..still }),
+            ("the pitch wheel", State { pitch: 1, ..still }),
+            ("the mod wheel", State { modw: 1, ..still }),
+        ] {
+            assert!(st.changed(&mut drawn, ()), "{what}");
+            assert!(still.changed(&mut drawn, ()), "{what}, back");
+        }
+    }
+
+    #[test]
+    fn a_led_put_out_from_a_faint_glow_loses_its_rim() {
+        let lcd = vec![0u16; 240 * 240];
+        let mut drawn = Drawn::default();
+        let mut at = |f: f32| State { lcd: &lcd, enc_clicks: &[0; 8], turning: &[0; 8], down: &[false; 64], leds: &[f; 19], pads: &[0; 16],
+                                      pad_force: &[0; 16], faders: &[0; 4], pitch: 0, modw: 0 }.changed(&mut drawn, ());
+        assert!(at(0.151));
+        assert!(at(0.06));
     }
 }
