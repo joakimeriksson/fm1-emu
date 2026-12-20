@@ -68,10 +68,14 @@ function tell(state, text = "") {
   if (typeof window === "undefined" || window.parent === window) return;
   try { window.parent.postMessage({ source: "fm1-emu", type: "tryout", state, text }, location.origin); } catch { /* not ours */ }
 }
-// the last part of a link's path: its file name, where it has one
+// the last part of a link's path: its file name, where it has one. It is decoded and then split
+// again: a link can carry its path in one part with the slashes written %2F (a storage bucket's
+// object name), and the parts before the last can be a share's key.
 function lastPart(url) {
-  const raw = url.pathname.split("/").pop() || url.host;
-  try { return decodeURIComponent(raw); } catch { return raw; /* a malformed escape: the name as written */ }
+  let part = url.pathname.split("/").pop();
+  // (a malformed escape: the name as written, but for its written slashes)
+  try { part = decodeURIComponent(part); } catch { part = part.replace(/%2f/gi, "/").replace(/%5c/gi, "\\"); }
+  return part.split(/[/\\]/).pop() || url.host;
 }
 function linkedFirmware(q) {
   let url;
