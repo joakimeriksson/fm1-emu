@@ -1304,7 +1304,7 @@ fn usb_headless(m: &mut Machine, sends: &mut VecDeque<(u64, Vec<u8>)>) {
     for ev in m.soc.usb.events.drain(..) {
         println!("[{now:6} ms] usb: {ev:?}");
     }
-    for msg in m.soc.usb.midi_take() {
+    for (_, msg) in m.soc.usb.midi_take() {
         println!("[{now:6} ms] usb in:  {}", hex(&msg));
     }
 }
@@ -1341,7 +1341,7 @@ impl UsbPorts {
                 fm1_soc::usb::UsbEvent::Failed(why) => eprintln!("USB: enumeration failed: {why}"),
             }
         }
-        for msg in m.soc.usb.midi_take() {
+        for (_, msg) in m.soc.usb.midi_take() {
             if let Some(out) = self.out.as_mut() {
                 let _ = out.send(&msg);
             }
