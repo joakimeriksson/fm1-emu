@@ -139,7 +139,10 @@ Locally, `SIGN_IDENTITY="Developer ID Application: …" tools/build_plugin.sh` t
   firmware RAM still need the firmware’s own Save command first. A shared file includes the
   firmware, so its redistribution licence applies.
 - **DAW projects** still keep the firmware and the flash sectors it writes, so your patches come
-  back when the project reopens. Exporting a file also refreshes this project-state copy.
+  back when the project reopens. Exporting a file also refreshes this project-state copy. The
+  plugin tells the host when this saved state changes by moving a hidden parameter, so a host that
+  only asks for a plugin's state when a parameter changed (StageRig, on a sound change) still asks;
+  this works only while the plugin's window is open, and StageRig needs v0.1.151 or later.
 - **MIDI** from the host goes to the MIDI IN jack. **MIDI channel** moves channel messages to one
   channel; M-VAVE's own firmware listens on 2.
 - **Host sync** (on for a new instance, off for a project saved without it): the host's tempo goes
@@ -229,6 +232,12 @@ audio. It uses `reference/firmwares/felucca.fwsc` (`node tools/fetch_firmwares.m
 | Windows (x86-64) | builds with `tools\build_plugin.ps1`; the crate's 12 tests and Steinberg's validator (47 of 47) pass on Windows 11 |
 | REAPER 7.84, Waveform Free 14 (Windows 11) | VST3: both find it in the per-user folder, load Felucca through the file dialog and play it from the panel and MIDI (3.4x real time on this PC) |
 | Linux | not built yet: nih-plug and clap-wrapper support it, but the build scripts are macOS and Windows only |
+
+**Linux, built from the source:** one user reports ([#299](https://github.com/joakimeriksson/fm1-emu/issues/299):
+the CLAP in Bitwig Studio 6.1 on Ubuntu Studio 24.04, X11, Mesa 25.2, an AMD APU) that the plugin's
+window can hang the plugin host when it is opened a second time, the window's thread waiting inside
+Mesa. Starting the host with `LIBGL_DRI3_DISABLE=1 vblank_mode=0` made the window open and reopen
+there. The emulation and the audio are not affected. The cause is not yet known.
 
 ## Testing portable saves locally
 

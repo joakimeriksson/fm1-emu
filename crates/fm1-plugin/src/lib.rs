@@ -63,6 +63,8 @@ pub struct Fm1Params {
     pub firmware: Mutex<Firmware>,
     #[persist = "flash"]
     pub flash: Mutex<Vec<Sector>>,
+    /// Counts the times `flash` changed (not saved): the window turns it into `flash_rev`.
+    pub flash_changes: std::sync::atomic::AtomicU32,
     /// The recorder, as the machine's thread reports it to the window (not saved).
     pub rec: Mutex<RecView>,
     /// The MIDI controller profile (crates/fm1-map), with what was learned in it.
@@ -90,6 +92,12 @@ pub struct Fm1Params {
     /// Whether the host's tempo and transport go to the machine as MIDI clock, start and stop.
     #[id = "hostsync"]
     pub host_sync: BoolParam,
+    /// Moves whenever the firmware writes its flash (its settings), so a host that only asks a
+    /// plugin for its state when a parameter changed (StageRig's autosave and sound change) asks
+    /// for it. Hidden; only the open window can move it, since a plugin has no other way to tell
+    /// the host a parameter changed.
+    #[id = "flashrev"]
+    pub flash_rev: IntParam,
 }
 
 /// The emulated clock. The emulator runs one instruction a cycle at the chip's nominal 240 MHz,
@@ -178,6 +186,7 @@ impl Default for Fm1Params {
             editor_state: EguiState::from_size(960, 660),
             firmware: Mutex::new(Firmware::default()),
             flash: Mutex::new(Vec::new()),
+            flash_changes: Default::default(),
             rec: Mutex::new(RecView::default()),
             controller: Mutex::new(map::Controller::default()),
             map: Mutex::new(map::MapView::default()),
@@ -191,6 +200,10 @@ impl Default for Fm1Params {
             clock: EnumParam::new("CPU clock", Clock::Mhz240).non_automatable(),
             lead: EnumParam::new("Lead", Lead::Safe).non_automatable(),
             host_sync: BoolParam::new("Host sync", true).non_automatable(),
+            flash_rev: IntParam::new("Settings revision", 0, IntRange::Linear { min: 0, max: 255 })
+                .hide()
+                .hide_in_generic_ui()
+                .non_automatable(),
         }
     }
 }
