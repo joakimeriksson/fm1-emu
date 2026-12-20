@@ -1690,6 +1690,28 @@ mod tests {
     }
 
     #[test]
+    fn llvm_trap_reports_an_illegal_instruction() {
+        // btbclr, goto -2. As for the other illegal words we model the cause, not the
+        // chip's delay before exception entry (pi32v2-isa hw/fm1-2026-10-24-app2).
+        for enabled in [false, true] {
+            for jit in [false, true] {
+                let (mut cpu, mut soc) = machine(&[0x23, 0x00, 0xf7, 0x9f], &[], false);
+                cpu.jit_on = jit;
+                if enabled {
+                    soc.write32(0x1eef100, 0xf << 4); // IRQ 1 enabled, priority 7
+                }
+                let mut t = false;
+                run_blocks(&mut cpu, &mut soc, 1, &mut t).unwrap();
+                assert_eq!((soc.read32(0x1eef0d4), soc.periph.exc_pending), (2, enabled), "enabled {enabled}, jit {jit}");
+                if !enabled {
+                    run_blocks(&mut cpu, &mut soc, 128, &mut t).unwrap();
+                    assert_eq!(cpu.pc, XIP_BASE + 2);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn misaligned_words_move_the_aligned_down_word() {
         // an FM-1 (pi32v2-isa hw/fm1-2026-11-15-excprobe, group 1): a misaligned word load gives the aligned-down word, a misaligned
         // word store writes the whole word there; a halfword load at +1 the aligned-down halfword
