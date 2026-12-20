@@ -26,10 +26,13 @@
 //! USB (`--usb`): a cable to this computer (fm1_soc::usb): the emulated FM-1 enumerates, and a
 //! USB-MIDI firmware shows up here as a MIDI device named after it, "<product> (emu)", which
 //! any program can play and talk to (Felucca's tools/fm1_install.py, the web installer, a DAW).
+//! A firmware whose USB-MIDI endpoints have several cables (embedded jacks) shows up with a port
+//! for each, "<product> (emu) Port 1", "… Port 2" (or "<product> (emu) <the jack's name>").
 //! It goes when the firmware drops off USB (the update mode), as the real one does.
 //! Headless (`--shot`): FM1_USB_SEND='MS:HEX…;MS:HEX…' sends those MIDI messages over USB at
-//! those times, and what comes back is printed. FM1_USB_WAV=FILE (`--bench` or `--shot`): the
-//! computer records the device's USB audio into FILE (FM1_USB_RATE: at that rate).
+//! those times (MS/N:HEX… on cable N, the device's port N + 1), and what comes back is printed.
+//! FM1_USB_WAV=FILE (`--bench` or `--shot`): the computer records the device's USB audio into
+//! FILE (FM1_USB_RATE: at that rate).
 //!
 //! `--flaky-core1 RATE [--seed N]`: core 1 misreads RAM now and then, as on some units;
 //! `--cpu1-survives`: a fault on core 1 stops that core alone and cpu0 goes on, as the chip's
@@ -1244,9 +1247,10 @@ fn shot(o: &Opts, ms: u64, theme: &'static panel::Theme) {
     save_flash(&m, o.flash.as_ref());
 }
 
-/// FM1_USB_SEND='MS:HEX…;MS:HEX…': MIDI messages to send over USB at those times (ms); `@PATH` reads them
-/// from a file (a whole deploy is longer than an environment variable may be).
-fn usb_script() -> VecDeque<(u64, Vec<u8>)> {
+/// FM1_USB_SEND='MS:HEX…;MS:HEX…': MIDI messages to send over USB at those times (ms), each on cable 0 or,
+/// as MS/N:HEX…, on cable N; `@PATH` reads them from a file (a whole deploy is longer than an environment
+/// variable may be).
+fn usb_script() -> VecDeque<(u64, u8, Vec<u8>)> {
     let mut sends = std::env::var("FM1_USB_SEND").unwrap_or_default();
     if let Some(path) = sends.strip_prefix('@') {
         sends = std::fs::read_to_string(path).unwrap_or_else(|e| {
@@ -1254,14 +1258,18 @@ fn usb_script() -> VecDeque<(u64, Vec<u8>)> {
             String::new()
         });
     }
-    let mut q: Vec<(u64, Vec<u8>)> = sends.split(';').filter_map(|item| {
-        let (t, hex) = item.trim().split_once(':')?;
-        let hex: String = hex.chars().filter(|c| c.is_ascii_hexdigit()).collect();
-        let bytes = (0..hex.len() / 2).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()).collect::<Option<Vec<u8>>>()?;
-        Some((t.trim().parse().ok()?, bytes))
-    }).collect();
-    q.sort_by_key(|(t, _)| *t);
+    let mut q: Vec<(u64, u8, Vec<u8>)> = sends.split(';').filter_map(usb_script_item).collect();
+    q.sort_by_key(|(t, ..)| *t);
     q.into()
+}
+
+/// One of FM1_USB_SEND's messages, `MS:HEX…` or `MS/CABLE:HEX…`: when, on which cable (0..15), the bytes.
+fn usb_script_item(item: &str) -> Option<(u64, u8, Vec<u8>)> {
+    let (t, hex) = item.trim().split_once(':')?;
+    let (t, cable) = t.split_once('/').unwrap_or((t, "0"));
+    let hex: String = hex.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    let bytes = (0..hex.len() / 2).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()).collect::<Option<Vec<u8>>>()?;
+    Some((t.trim().parse().ok()?, cable.trim().parse().ok().filter(|c| *c < 16)?, bytes))
 }
 
 /// --usb with FM1_USB_WAV=FILE (--bench, --shot): the computer records the device's USB audio,
@@ -1294,18 +1302,24 @@ fn usb_audio_save(m: &Machine) {
 }
 
 /// --shot with --usb: the scripted MIDI out over USB, and what happened on the bus.
-fn usb_headless(m: &mut Machine, sends: &mut VecDeque<(u64, Vec<u8>)>) {
+fn usb_headless(m: &mut Machine, sends: &mut VecDeque<(u64, u8, Vec<u8>)>) {
     let now = m.soc.periph.ms();
-    while sends.front().is_some_and(|(t, _)| *t <= now) {
-        let (_, msg) = sends.pop_front().unwrap();
-        println!("[{now:6} ms] usb out: {}", hex(&msg));
-        m.soc.usb.midi_send(&msg);
+    // (cable 0, the only one of most devices, as it was always printed; another by its number)
+    let on = |cable: u8| if cable == 0 { String::new() } else { format!("/{cable}") };
+    while sends.front().is_some_and(|(t, ..)| *t <= now) {
+        let (_, cable, msg) = sends.pop_front().unwrap();
+        let sent = m.soc.usb.midi_send_on(cable, &msg);
+        println!("[{now:6} ms] usb out{}: {}{}", on(cable), hex(&msg), if sent { "" } else { " (not sent: the device has no such cable)" });
     }
-    for ev in m.soc.usb.events.drain(..) {
+    for ev in std::mem::take(&mut m.soc.usb.events) {
         println!("[{now:6} ms] usb: {ev:?}");
+        if let (fm1_soc::usb::UsbEvent::Configured { product, .. }, true) = (&ev, m.soc.usb.midi.several()) {
+            let (to, from) = m.soc.usb.midi.names(product);
+            println!("[{now:6} ms] usb: MIDI ports to the device: {}; from it: {}", to.join(", "), from.join(", "));
+        }
     }
-    for (_, msg) in m.soc.usb.midi_take() {
-        println!("[{now:6} ms] usb in:  {}", hex(&msg));
+    for (cable, msg) in m.soc.usb.midi_take() {
+        println!("[{now:6} ms] usb in{}:  {}", on(cable), hex(&msg));
     }
 }
 
@@ -1313,26 +1327,37 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect::<Vec<_>>().join(" ")
 }
 
-/// --usb, live: the device as a virtual MIDI device on this computer while it is on the bus.
+/// --usb, live: the device as a virtual MIDI device on this computer while it is on the bus: a
+/// port each way for each of its cables (one, of most devices).
 #[derive(Default)]
 struct UsbPorts {
-    out: Option<midir::MidiOutputConnection>,
-    _inp: Option<midir::MidiInputConnection<()>>,
+    out: Vec<Option<midir::MidiOutputConnection>>,
+    _inp: Vec<Option<midir::MidiInputConnection<()>>>,
 }
+
+/// A MIDI message over USB and the cable it is on.
+type UsbMidi = (u8, Vec<u8>);
 
 impl UsbPorts {
     /// The bus's news, MIDI both ways.
-    fn service(&mut self, m: &mut Machine, rx: &mpsc::Receiver<Vec<u8>>, tx: &mpsc::Sender<Vec<u8>>) {
-        while let Ok(msg) = rx.try_recv() {
-            m.soc.usb.midi_send(&msg);
+    fn service(&mut self, m: &mut Machine, rx: &mpsc::Receiver<UsbMidi>, tx: &mpsc::Sender<UsbMidi>) {
+        while let Ok((cable, msg)) = rx.try_recv() {
+            m.soc.usb.midi_send_on(cable, &msg);
         }
-        for ev in m.soc.usb.events.drain(..) {
+        for ev in std::mem::take(&mut m.soc.usb.events) {
             match ev {
                 fm1_soc::usb::UsbEvent::Configured { product, vid, pid } => {
-                    let name = format!("{product} (emu)");
-                    self.open(&name, tx);
-                    let ok = self.out.is_some() && self._inp.is_some();
-                    eprintln!("USB: \"{product}\" ({vid:04x}:{pid:04x}) on the bus{}", if ok { format!(", MIDI device \"{name}\"") } else { ", no MIDI device (virtual ports failed)".into() });
+                    let device = format!("{product} (emu)");
+                    let (mut to, mut from) = m.soc.usb.midi.names(&device);
+                    // (no MIDI endpoint that way: the device's port is there all the same, as it always was)
+                    for names in [&mut to, &mut from] {
+                        if names.is_empty() {
+                            names.push(device.clone());
+                        }
+                    }
+                    self.open(&to, &from, tx);
+                    let ok = self.out.iter().all(Option::is_some) && self._inp.iter().all(Option::is_some);
+                    eprintln!("USB: \"{product}\" ({vid:04x}:{pid:04x}) on the bus{}", if ok { usb_ports_said(&to, &from) } else { ", no MIDI device (virtual ports failed)".into() });
                 }
                 fm1_soc::usb::UsbEvent::Detached => {
                     eprintln!("USB: the device left the bus");
@@ -1341,8 +1366,8 @@ impl UsbPorts {
                 fm1_soc::usb::UsbEvent::Failed(why) => eprintln!("USB: enumeration failed: {why}"),
             }
         }
-        for (_, msg) in m.soc.usb.midi_take() {
-            if let Some(out) = self.out.as_mut() {
+        for (cable, msg) in m.soc.usb.midi_take() {
+            if let Some(Some(out)) = self.out.get_mut(usize::from(cable)) {
                 let _ = out.send(&msg);
             }
         }
@@ -1350,19 +1375,33 @@ impl UsbPorts {
 }
 
 impl UsbPorts {
-    /// The virtual MIDI device (CoreMIDI, ALSA; Windows has none: the bus runs without one).
+    /// The virtual MIDI device (CoreMIDI, ALSA; Windows has none: the bus runs without one): a
+    /// port for each cable to the device (`to`, their names) and from it (`from`).
     #[cfg(unix)]
-    fn open(&mut self, name: &str, tx: &mpsc::Sender<Vec<u8>>) {
+    fn open(&mut self, to: &[String], from: &[String], tx: &mpsc::Sender<UsbMidi>) {
         use midir::os::unix::{VirtualInput, VirtualOutput};
-        self.out = midir::MidiOutput::new("fm1-live").ok().and_then(|o| o.create_virtual(name).ok());
-        self._inp = midir::MidiInput::new("fm1-live").ok().and_then(|mut i| {
+        self.out = from.iter().map(|name| midir::MidiOutput::new("fm1-live").ok().and_then(|o| o.create_virtual(name).ok())).collect();
+        self._inp = to.iter().zip(0u8..).map(|(name, cable)| midir::MidiInput::new("fm1-live").ok().and_then(|mut i| {
             i.ignore(midir::Ignore::None);
             let tx = tx.clone();
-            i.create_virtual(name, move |_, msg, _| { let _ = tx.send(msg.to_vec()); }, ()).ok()
-        });
+            i.create_virtual(name, move |_, msg, _| { let _ = tx.send((cable, msg.to_vec())); }, ()).ok()
+        })).collect();
     }
     #[cfg(not(unix))]
-    fn open(&mut self, _name: &str, _tx: &mpsc::Sender<Vec<u8>>) {}
+    fn open(&mut self, _to: &[String], _from: &[String], _tx: &mpsc::Sender<UsbMidi>) {}
+}
+
+/// What is said of the ports a USB-MIDI device got on this computer (those to it and from it,
+/// most often the same names): `, MIDI device "A"`, or `, MIDI devices "A", "B"` of several cables.
+fn usb_ports_said(to: &[String], from: &[String]) -> String {
+    let mut names: Vec<&String> = Vec::new();
+    for name in from.iter().chain(to) {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    let quoted: Vec<String> = names.iter().map(|n| format!("\"{n}\"")).collect();
+    format!(", MIDI device{} {}", if quoted.len() > 1 { "s" } else { "" }, quoted.join(", "))
 }
 
 /// FM1_DUMPRAM=FILE: the RAM as the run left it.
@@ -1585,7 +1624,7 @@ env: FM1_BENCH_KEYS='T:PLAY,T:PLAY^,T:C4@100,T:e0:+3,T:pot:512,T:mHEX'  scripted
      FM1_NO_JIT            the interpreter (byte-identical, slower); FM1_NO_BLOCKS: a step at a time
      FM1_NO_LOOPSKIP       run polling loops round by round instead of skipping them (byte-identical, slower)
      FM1_FLASH_CUT=N       cut the power half way through the Nth flash erase / program (--flash keeps what is left)
-     FM1_USB_SEND='MS:HEX;…'  --shot --usb: MIDI messages over USB at those times (@PATH: from a file); FM1_USB_TRACE: the bus
+     FM1_USB_SEND='MS:HEX;…'  --shot --usb: MIDI messages over USB at those times (MS/N:HEX on cable N; @PATH: from a file); FM1_USB_TRACE: the bus
      FM1_USB_SIE_NS=N      --usb: each SIE register access takes N ns (default 1000)
      FM1_USB_WAV=FILE      --usb, --bench / --shot: record the USB audio as a computer would (s16le, no header);
                            FM1_USB_RATE=HZ asks for that rate if the device lists it (default 44100)
@@ -1844,7 +1883,7 @@ fn main() {
             }
         }
     });
-    let (usb_tx, usb_rx) = mpsc::channel::<Vec<u8>>();
+    let (usb_tx, usb_rx) = mpsc::channel::<UsbMidi>();
     let usb_on = o.usb;
     // F3: a WAV of what the firmware plays, written as the emulation makes it
     let recorder: Arc<Mutex<Option<wav::Wav>>> = Arc::new(Mutex::new(None));
@@ -2515,6 +2554,28 @@ fn window_smk(o: &Opts, tx: &mpsc::Sender<Action>, lcd: &Mutex<Vec<u16>>, leds: 
 mod tests {
     use super::AudioTarget;
     use std::time::{Duration, Instant};
+
+    /// FM1_USB_SEND's messages: at a time, on cable 0 unless `MS/N` names another.
+    #[test]
+    fn a_usb_message_of_the_script_names_its_time_and_maybe_its_cable() {
+        use super::usb_script_item as item;
+        assert_eq!(item(" 700:90 3c 64"), Some((700, 0, vec![0x90, 0x3c, 0x64])));
+        assert_eq!(item("700/1:F07D0102F7"), Some((700, 1, vec![0xf0, 0x7d, 1, 2, 0xf7])));
+        assert_eq!(item("5 / 15 : c0 04"), Some((5, 15, vec![0xc0, 4])));
+        for bad in ["700/16:90", "700/x:90", "/1:90", "700", ""] {
+            assert_eq!(item(bad), None, "{bad:?}");
+        }
+    }
+
+    /// What `--usb` says of the MIDI device a firmware got: its one name, or a name a cable.
+    #[test]
+    fn the_usb_devices_ports_are_said_once_each() {
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let (one, two) = (names(&["Felucca (emu)"]), names(&["Felucca (emu) Port 1", "Felucca (emu) Port 2"]));
+        assert_eq!(super::usb_ports_said(&one, &one), ", MIDI device \"Felucca (emu)\"");
+        assert_eq!(super::usb_ports_said(&two, &two), ", MIDI devices \"Felucca (emu) Port 1\", \"Felucca (emu) Port 2\"");
+        assert_eq!(super::usb_ports_said(&two[..1], &two), ", MIDI devices \"Felucca (emu) Port 1\", \"Felucca (emu) Port 2\"");
+    }
 
     /// The target over a run: `needs` ms keep the device fed; each look is a second apart.
     fn run(t: &mut AudioTarget, t0: Instant, from_s: u64, to_s: u64, needs: f64) -> Vec<f64> {
