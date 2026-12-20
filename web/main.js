@@ -68,15 +68,17 @@ function tell(state, text = "") {
   if (typeof window === "undefined" || window.parent === window) return;
   try { window.parent.postMessage({ source: "fm1-emu", type: "tryout", state, text }, location.origin); } catch { /* not ours */ }
 }
+// the last part of a link's path: its file name, where it has one
+function lastPart(url) {
+  const raw = url.pathname.split("/").pop() || url.host;
+  try { return decodeURIComponent(raw); } catch { return raw; /* a malformed escape: the name as written */ }
+}
 function linkedFirmware(q) {
   let url;
   try { url = new URL(q.get("package")); } catch { return null; }
   if (url.protocol !== "https:") return null;
-  const raw = url.pathname.split("/").pop() || url.host;
-  let file = raw;
-  try { file = decodeURIComponent(raw); } catch { /* a malformed escape: the name as written */ }
-  file = file.replace(/\.fwsc$/i, "");
-  return { id: "link", name: q.get("name") || file, version: "", author: "", license: "", about: "",
+  const name = q.get("name") || lastPart(url).replace(/\.fwsc$/i, "");
+  return { id: "link", name, version: "", author: "", license: "", about: "",
     repo: url.href, package: url.href, link: true };
 }
 function endTryOut() {
@@ -100,6 +102,9 @@ let mhz = pickedMhz, floorMhz = 0;
 // (an AudioContext refuses any other word)
 const latencyOf = (v) => (["interactive", "balanced", "playback"].includes(v) ? v : null);
 let latency = latencyOf(params.get("latency")) || latencyOf(stored("fm1.latency")) || "interactive";
+
+// whether the browser read that option: one without support for latencyHint (Firefox) never does
+let bufferRead = false;
 
 const canvas = document.getElementById("panel");
 const ctx = canvas.getContext("2d");
@@ -1034,17 +1039,34 @@ const perf = {
     }
     warnBox.hidden = false;
   },
-  // for a bug report: what the device is and how it kept up
-  report() {
+  // for a public bug report: what ran, what the device is and how it kept up, as a Markdown code block.
+  // What it holds is listed for the user in index.html and smk37/index.html (#perfwarn-copy's title).
+  report(processor) {
     const r = (v, d = 0) => (Number.isFinite(v) ? v.toFixed(d) : "?");
     const loads = this.loads.map((l) => Math.round(100 * l)), jit = this.jit;
+    const on = running || { fw, mhz }, firmware = [on.fw.id, on.fw.version];
+    // (a link's name is anyone's text: a backtick in it could end the code block)
+    const quoted = (s) => JSON.stringify(s.replaceAll("`", "'").slice(0, 60));
+    if (on.fw.id === "local") firmware.push(quoted(on.fw.name));
+    if (on.fw.link) {
+      // (any other part of the address can be a share's key, the last one too unless it is a .fwsc file;
+      // a link without &name= is named after that last part)
+      const url = new URL(on.fw.package), last = lastPart(url);
+      if (on.fw.name !== last) firmware.push(quoted(on.fw.name));
+      firmware.push(`from ${url.origin}${/\.fwsc$/i.test(last) ? `, file ${quoted(last)}` : ""}`);
+    }
+    const build = /[?&]v=([\w.-]+)/.exec(document.querySelector('script[src^="main.js"]')?.src)?.[1];
     return [
-      `FM-1 emulator report (${location.origin}${location.pathname})`,
-      `firmware: ${fw.id} ${fw.version || ""} · clock ${mhz} MHz · JIT ${params.get("jit") === "0" ? "off" : "on"}` +
+      "```",
+      `FM-1 emulator report (${location.origin}${location.pathname} · build ${build ?? "?"})`,
+      `firmware: ${firmware.filter(Boolean).join(" ")} · package ${running?.record.hash.slice(0, 16) ?? "?"} · ` +
+        `clock ${on.mhz} MHz · JIT ${params.get("jit") === "0" ? "off" : "on"}` +
         (CHIP === "p25q80" ? "" : ` · flash ${CHIP}`),
       `browser: ${navigator.userAgent}`,
-      `cores: ${navigator.hardwareConcurrency ?? "?"} · memory: ${navigator.deviceMemory ?? "?"} GB`,
-      `audio: ${ac ? `${ac.sampleRate} Hz, buffer "${latency}", base latency ${r(1000 * (ac.baseLatency ?? NaN), 1)} ms, ` +
+      `cores: ${navigator.hardwareConcurrency ?? "?"} · memory: ${navigator.deviceMemory ?? "?"} GB · processor: ${processor ||
+        (/Macintosh/.test(navigator.userAgent) ? "? (browsers say Intel on every Mac)" : "?")}`,
+      `audio: ${ac ? `${ac.sampleRate} Hz, buffer "${latency}"${bufferRead ? "" : " (this browser did not read it)"}, ` +
+        `base latency ${r(1000 * (ac.baseLatency ?? NaN), 1)} ms, ` +
         `output latency ${r(1000 * (ac.outputLatency ?? NaN), 1)} ms` : "not started"}`,
       `speed (emulated time per time spent emulating, last ${this.speeds.length} s): ${this.speeds.map((v) => r(v, 2)).join(" ")}x real time`,
       `load (last ${loads.length} s): ${loads.join(" ")}% · worst quantum since the audio started ${r(this.worst, 1)} ms of ${r(128 / 44.1, 1)}`,
@@ -1054,16 +1076,20 @@ const perf = {
       `jit: ${jit ? `${jit.regions} regions compiled, ${jit.failed} failed${jit.error ? ` (${jit.error})` : ""} · ` +
         `compiling took ${r(jit.compileMs)} ms, the longest ${r(jit.compileMaxMs, 1)} ms` : "?"}`,
       `emulated: ${frame ? r(frame.ms / 1000, 1) : "?"} s · short audio quanta: ${frame?.short ?? "?"}`,
+      "```",
     ].join("\n");
   },
 };
 document.getElementById("perfwarn-copy").addEventListener("click", async (e) => {
-  const b = e.currentTarget;
+  const b = e.currentTarget, ua = navigator.userAgentData;
+  // (awaited only where there is one: Safari copies only while it still handles the click)
+  const processor = ua?.getHighEntropyValues && (await ua.getHighEntropyValues(["architecture"]).catch(() => null))?.architecture;
+  const text = perf.report(processor);
   try {
-    await navigator.clipboard.writeText(perf.report());
+    await navigator.clipboard.writeText(text);
     b.textContent = "Copied";
   } catch {
-    prompt("Copy this report:", perf.report());     // (no clipboard access: let them copy it)
+    prompt("Copy this report:", text);     // (no clipboard access: let them copy it)
   }
   setTimeout(() => { b.textContent = "Copy a report"; }, 2000);
 });
@@ -1325,7 +1351,8 @@ function show(session) {
 
 // the audio graph: a context with the chosen buffer, the emulator's worklet node in it
 async function startAudio(auto = false) {
-  ac = new AudioContext({ sampleRate: 44100, latencyHint: latency });
+  bufferRead = false;
+  ac = new AudioContext({ sampleRate: 44100, get latencyHint() { bufferRead = true; return latency; } });
   // (auto: without a click, only where the browser lets this page play: else the context is closed again)
   if (auto && ac.state !== "running" && !await new Promise((resolve) => {
     const timer = setTimeout(() => resolve(false), 500);
