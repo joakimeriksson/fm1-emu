@@ -1,8 +1,9 @@
 //! `--remote PORT`: the running emulator played and read by another program. The port serves a page
 //! (the LCD, and `btn` / `enc` to try things from the browser's console) and, on the same port, a
-//! WebSocket that takes JSON-RPC calls: press, turn, the MASTER pot, MIDI in; the LCD, its revision
-//! and a hash of it, the LEDs, what the audio has played. A test can open a menu, read what the firmware drew and
-//! act on it, which a script of fixed times (FM1_BENCH_KEYS) cannot.
+//! WebSocket that takes JSON-RPC calls: press, turn, the MASTER pot, MIDI in, `--usb`'s cable out
+//! and in; the LCD, its revision and a hash of it, the LEDs, what the audio has played. A test can
+//! open a menu, read what the firmware drew and act on it, which a script of fixed times
+//! (FM1_BENCH_KEYS) cannot.
 //!
 //! The emulation is the live one: its window, its audio and its MIDI inputs go on as without the
 //! flag (`--headless` leaves them out: no window, no sound, and the socket the only way in). The
@@ -402,6 +403,31 @@ fn call(link: &Link, method: &str, p: &Value) -> Result<Value, No> {
             .ask(|m| (m.heard.frames, std::mem::take(&mut m.heard.peak), m.soc.periph.audio_halves))
             .map(|(frames, peak, halves)| json!({"frames": frames, "peak": peak, "audio_halves": halves}))
             .ok_or_else(halted),
+        // (`product` once the host has enumerated the device, and until it leaves the bus)
+        "FM1.getUsb" => link
+            .ask(|m| (m.soc.usb_host(), m.soc.usb.cable, m.soc.usb.product().map(str::to_string)))
+            .map(|(host, cable, product)| json!({"host": host, "cable": cable, "product": product}))
+            .ok_or_else(halted),
+        // (out: the host sees the device go at once, and --usb's MIDI device goes with it at the
+        // emulation thread's next look at the bus; in: the host enumerates the device again, its
+        // tenth of a second's wait and the enumeration later)
+        "FM1.plugUsb" => {
+            let plug = p.get("in").and_then(Value::as_bool).ok_or_else(|| No::Params("in: true or false".into()))?;
+            let host = link.ask(move |m| {
+                let host = m.soc.usb_host();
+                match (host, plug) {
+                    (false, _) => {}
+                    (true, true) => m.soc.usb_plug(),
+                    (true, false) => m.soc.usb_unplug(),
+                }
+                host
+            });
+            match host {
+                Some(true) => Ok(json!({})),
+                Some(false) => Err(No::Refused("FM1.plugUsb moves the cable of a run with --usb; this one has no USB host".into())),
+                None => Err(halted()),
+            }
+        }
         // (the emulation thread ends at its next visit, saves --flash as a closed window does, and
         // the program ends once this answer has left)
         "FM1.quit" => match &link.quit {
@@ -764,6 +790,8 @@ mod tests {
         assert!(params("FM1.setAnalog", json!({"input": 4, "value": 1024})), "10 bits");
         assert!(params("FM1.setAnalog", json!({"input": 4})));
         assert!(params("FM1.setAnalog", json!({"value": 512})));
+        assert!(params("FM1.plugUsb", json!({})));
+        assert!(params("FM1.plugUsb", json!({"in": 1})), "true or false");
         assert!(params("FM1.sendMidi", json!({"data": [144, 60, 256]})));
         assert!(params("FM1.sendMidi", json!({"data": [144, -1]})));
         assert!(params("FM1.sendMidi", json!({"data": vec![0; MIDI_MAX + 1]})));
@@ -792,6 +820,8 @@ mod tests {
         assert_eq!(call(&link, "FM1.getEngineState", &json!({})), Ok(json!({"halted": true})));
         assert_eq!(call(&link, "FM1.lcdRevision", &json!({})), Err(No::Halted("halted: at 0x1234".into())));
         assert_eq!(call(&link, "FM1.pressButton", &json!({"id": 12})), Err(No::Halted("halted: at 0x1234".into())));
+        assert_eq!(call(&link, "FM1.getUsb", &json!({})), Err(No::Halted("halted: at 0x1234".into())));
+        assert_eq!(call(&link, "FM1.plugUsb", &json!({"in": false})), Err(No::Halted("halted: at 0x1234".into())));
         // the LEDs are the last the window drew
         assert_eq!(call(&link, "FM1.getLeds", &json!({})).unwrap()["leds"].as_array().unwrap().len(), 41);
         assert_eq!(call(&halted_link(Board::Smk37), "FM1.getLeds", &json!({})).unwrap()["leds"].as_array().unwrap().len(), smk::NLED);

@@ -120,7 +120,8 @@ through the Nth erase or page program, to see what a firmware makes of a half-wr
 silent, as on a unit with no cable), a host enumerates it, and a USB-MIDI firmware shows up on the
 computer (macOS and Linux; on Windows the bus runs, but no MIDI device appears) as a MIDI device
 "<its product name> (emu)" that any program can play or talk to, Felucca's `fm1_install.py`
-included. It goes away when the firmware drops off USB. The controller supports both polling
+included. It goes away when the firmware drops off USB, or when the cable is pulled
+(`FM1.plugUsb`, [below](#remote-control---remote)). The controller supports both polling
 (Felucca) and interrupts (FM-1 Sampler). Headless, `--shot` with
 `FM1_USB_SEND='MS:HEX;…'` sends MIDI over USB at those times and prints what comes back
 (`FM1_USB_TRACE`: the bus's transactions; `FM1_USB_SIE_NS`: the controller's register access time,
@@ -191,15 +192,17 @@ ws.close()
 | `FM1.getAudioMetrics` | | `{"frames", "peak", "audio_halves"}`: stereo frames the firmware has made since boot (headless, nothing plays them), and the largest sample (0 to 32768) since the last call from any connection |
 | `FM1.getInfo` | | `{"firmware", "board", "mhz", "status", "uptime_ms", "halted"}`; once the firmware has halted, `{"firmware", "status", "halted": true}` |
 | `FM1.getEngineState` | | `{"halted", "ms"}`; once halted, `{"halted": true}` |
+| `FM1.getUsb` | | `{"host", "cable", "product"}`: whether the run has a USB host (`--usb`), whether the cable is in, and the device's product name once the host has enumerated it (`null` before that, and off the bus) |
+| `FM1.plugUsb` | `{"in": true}` | `{}`: `false` pulls the `--usb` cable out (the host sees the device go at once, and its MIDI device "<product> (emu)" goes from this computer), `true` puts it back (the host enumerates the device again, about a sixth of a second later). A firmware that restarts its USB while the cable is out, as Felucca does once a second when its SIE stops answering, can do so once more just after the cable is back: the device then leaves the bus again, and is back a second or so after the call. Without `--usb`: -32001 |
 | `FM1.quit` | | `{}`: a `--headless` run ends, its `--flash` saved. With a window: -32001 (close the window) |
 | `FM1.streamLcd` | `{"on": true}` | `{}`: from then on the LCD as a binary message (240 × 240 RGBA) when it has changed, 30 a second at most, and `{"type": "status", "text": …}` twice a second |
 
 A call that cannot be done answers `{"error": {"code", "message"}}` in place of `result`: -32602
 for a parameter (an id the board does not have, a part outside the LCD), -32601 for a method there
 is not, -32000 once the firmware has halted, -32001 for what is refused for now (a full MIDI
-queue) or in this run (`FM1.quit` with a window), -32700 for a message that is not JSON and -32600
-for one that is not a call. A message is one call: there are no batches. A call without an `id`
-is done and not answered.
+queue) or in this run (`FM1.quit` with a window, `FM1.plugUsb` without `--usb`), -32700 for a
+message that is not JSON and -32600 for one that is not a call. A message is one call: there are
+no batches. A call without an `id` is done and not answered.
 
 The calls are run by the emulation between two of its runs, and all the connections together get
 a tenth of its time: programs that ask as fast as they are answered wait for one another, and the

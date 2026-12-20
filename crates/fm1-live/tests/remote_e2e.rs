@@ -379,6 +379,52 @@ fn the_master_pot_is_turned_as_a_hand_would() {
     assert_eq!(call(&mut ws, "FM1.setAnalog", pot(1024), &mut Vec::new())["error"]["code"], -32602);
 }
 
+/// `--usb`'s cable pulled out and put back: the host loses the device, then enumerates it again.
+#[test]
+fn the_usb_cable_goes_out_and_comes_back() {
+    if !have_firmware() { return; }
+    let _alone = alone();
+    let none = || serde_json::json!({});
+    let product = |ws: &mut Ws| rpc(ws, "FM1.getUsb", serde_json::json!({}))["product"].as_str().map(str::to_string);
+    {
+        let srv = Server::start_with(&["--usb"]);
+        let mut ws = srv.ws();
+        soon(Duration::from_secs(10), "Felucca never enumerated", || product(&mut ws).as_deref() == Some("Felucca"));
+        assert_eq!(rpc(&mut ws, "FM1.getUsb", none()), serde_json::json!({"host": true, "cable": true, "product": "Felucca"}));
+
+        rpc(&mut ws, "FM1.plugUsb", serde_json::json!({"in": false}));
+        soon(Duration::from_secs(3), "the device stayed on the bus with its cable out", || product(&mut ws).is_none());
+        assert_eq!(rpc(&mut ws, "FM1.getUsb", none()), serde_json::json!({"host": true, "cable": false, "product": null}));
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(product(&mut ws), None, "nothing enumerates without a cable");
+
+        rpc(&mut ws, "FM1.plugUsb", serde_json::json!({"in": true}));
+        soon(Duration::from_secs(10), "Felucca did not enumerate again", || product(&mut ws).as_deref() == Some("Felucca"));
+        // (Felucca restarts its USB once a second while its SIE does not answer, and does so once
+        // more about a second after the cable went, in or not: it leaves the bus again and is back)
+        std::thread::sleep(Duration::from_millis(1500));
+        soon(Duration::from_secs(10), "Felucca did not come back from its own restart", || product(&mut ws).as_deref() == Some("Felucca"));
+        // in when it is in already: nothing happens
+        rpc(&mut ws, "FM1.plugUsb", serde_json::json!({"in": true}));
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(product(&mut ws).as_deref(), Some("Felucca"));
+        // out and back in with nothing between the two calls: the host has lost the device all
+        // the same (it waits a tenth of a second before it resets the bus), and finds it again
+        rpc(&mut ws, "FM1.plugUsb", serde_json::json!({"in": false}));
+        rpc(&mut ws, "FM1.plugUsb", serde_json::json!({"in": true}));
+        assert_eq!(rpc(&mut ws, "FM1.getUsb", none()), serde_json::json!({"host": true, "cable": true, "product": null}));
+        soon(Duration::from_secs(10), "Felucca did not enumerate after a cable out and in at once", || product(&mut ws).as_deref() == Some("Felucca"));
+        assert_eq!(call(&mut ws, "FM1.plugUsb", none(), &mut Vec::new())["error"]["code"], -32602);
+    }
+    // a run without --usb has no host to plug the cable into
+    let srv = Server::start();
+    let mut ws = srv.ws();
+    assert_eq!(rpc(&mut ws, "FM1.getUsb", none()), serde_json::json!({"host": false, "cable": false, "product": null}));
+    for plug in [true, false] {
+        assert_eq!(call(&mut ws, "FM1.plugUsb", serde_json::json!({"in": plug}), &mut Vec::new())["error"]["code"], -32001);
+    }
+}
+
 #[test]
 fn the_emulation_keeps_its_pace_whatever_a_connection_does() {
     if !have_firmware() { return; }
