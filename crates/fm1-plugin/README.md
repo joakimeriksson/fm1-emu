@@ -233,6 +233,12 @@ audio. It uses `reference/firmwares/felucca.fwsc` (`node tools/fetch_firmwares.m
 | REAPER 7.84, Waveform Free 14 (Windows 11) | VST3: both find it in the per-user folder, load Felucca through the file dialog and play it from the panel and MIDI (3.4x real time on this PC) |
 | Linux | not built yet: nih-plug and clap-wrapper support it, but the build scripts are macOS and Windows only |
 
+**Linux, built from the source:** one user reports ([#299](https://github.com/joakimeriksson/fm1-emu/issues/299):
+the CLAP in Bitwig Studio 6.1 on Ubuntu Studio 24.04, X11, Mesa 25.2, an AMD APU) that the plugin's
+window can hang the plugin host when it is opened a second time, the window's thread waiting inside
+Mesa. Starting the host with `LIBGL_DRI3_DISABLE=1 vblank_mode=0` made the window open and reopen
+there. The emulation and the audio are not affected. The cause is not yet known.
+
 ## Testing portable saves locally
 
 ```sh
