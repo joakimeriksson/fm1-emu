@@ -656,7 +656,10 @@ const NKEY = 37, BTN0 = 37;
 
 // pointer: keys and buttons held while pressed (drag across keys: glissando), knobs dragged
 // up / down or scrolled, MASTER as a pot. Every pointer on its own, so on a touch screen
-// several fingers play a chord, or hold a key while one turns a knob.
+// several fingers play a chord, or hold a key while one turns a knob. With a mouse there is
+// one pointer, so Shift + click leaves a key or button held when the mouse lets go (for a chord,
+// or a firmware's gesture: one button held while another is pressed); a click on it, or Esc,
+// lets it go.
 const at = (e) => {
   const r = canvas.getBoundingClientRect();
   return [(e.clientX - r.left) * (W / r.width), (e.clientY - r.top) * (H / r.height)];
@@ -668,14 +671,20 @@ const yOf = (e) => (view3d ? e.clientY : at(e)[1]);
 const holds = new Uint8Array(64);          // pointers holding each key / button
 function press(id) { if (holds[id]++ === 0) setKey(id, true); }
 function unpress(id) { if (holds[id] && --holds[id] === 0) setKey(id, false); }
+const stuck = new Uint8Array(64);          // keys / buttons left held by a Shift + click
+function unstick(id) { if (stuck[id]) { stuck[id] = 0; unpress(id); } }
+function unstickAll() { for (let id = 0; id < 64; id++) unstick(id); }
 const pointers = new Map();                // pointerId -> { grab, lastY, acc, held }
 function onDown(e) {
   const y = yOf(e);
-  const p = { grab: hitOf(e), lastY: y, acc: 0, held: -1 };
+  const p = { grab: hitOf(e), lastY: y, acc: 0, held: -1, stick: false };
   pointers.set(e.pointerId, p);
   e.currentTarget.setPointerCapture(e.pointerId);
   if (p.grab >= 100 && p.grab < 200) {
+    // a key or button left held: this click lets it go, and presses nothing
+    if (stuck[p.grab - 100]) { unstick(p.grab - 100); p.grab = -1; return; }
     p.held = p.grab - 100;
+    p.stick = e.shiftKey;
     // SMK-37: a key hit further down sounds harder
     if (board === 1 && p.held < NKEY) setVelocity(ui.panel_hit_y());
     press(p.held);
@@ -693,6 +702,7 @@ function onMove(e) {
   const y = yOf(e);
   const keys = board === 1 ? [0, NKEY] : [14, 41];
   if (p.grab >= 100 && p.grab < 200 && p.held >= keys[0] && p.held < keys[1]) {
+    if (p.stick) return;                       // a key being left held stays the one clicked
     const h = hitOf(e);                        // glissando over the note keys
     if (h >= 100 + keys[0] && h < 100 + keys[1] && h - 100 !== p.held) {
       unpress(p.held);
@@ -714,7 +724,8 @@ function onMove(e) {
 const release = (e) => {
   const p = pointers.get(e.pointerId);
   if (!p) return;
-  if (p.held >= 0) unpress(p.held);
+  // (a Shift + click: the pointer's hold stays as the key's, until a click on it or Esc)
+  if (p.held >= 0) { if (p.stick && !stuck[p.held]) stuck[p.held] = 1; else unpress(p.held); }
   if (board === 1 && p.grab >= 200 && p.grab < 216) setAnalog(p.grab - 200, 0);   // a pad let go
   if (board === 1 && p.grab === 400) setAnalog(20, PITCH_REST);                   // the pitch wheel springs back
   pointers.delete(e.pointerId);
@@ -805,6 +816,7 @@ function keyId(k, shift = false) {
 }
 const padKey = (k) => (board === 1 && /^[1-8]$/.test(k) ? Number(k) - 1 : -1);
 addEventListener("keydown", (e) => {
+  if (e.key === "Escape") { unstickAll(); return; }
   if (e.metaKey || e.ctrlKey || e.target instanceof HTMLSelectElement) return;
   if (ENC_KEYS[e.key]) { e.preventDefault(); turn(...ENC_KEYS[e.key]); return; }
   const pad = padKey(e.key);
@@ -821,7 +833,8 @@ addEventListener("keyup", (e) => {
   if (pad >= 0) { setAnalog(pad, 0); return; }
   const id = held.get(e.code) ?? keyId(e.key, e.shiftKey);
   held.delete(e.code);
-  if (id >= 0) setKey(id, false);
+  // (a key the mouse holds, or left held by a Shift + click, stays down: its click or Esc lets it go)
+  if (id >= 0 && !holds[id]) setKey(id, false);
 });
 
 // ---------------------------------------------------------------- MIDI in (Web MIDI)
@@ -853,7 +866,7 @@ function midiMessage(e) {
     if ((st === 0x90 || st === 0x80) && k >= 0 && k < NKEY) {
       const on = st === 0x90 && bytes[2] > 0;
       if (on) setVelocity((bytes[2] - 1) / 126);
-      setKey(k, on);
+      if (on || !holds[k]) setKey(k, on);       // (a note off leaves a key the mouse holds)
     } else if (st === 0xe0) {
       const bend = ((bytes[2] << 7) | bytes[1]) - 8192;
       setAnalog(20, PITCH_REST + (bend >= 0 ? bend / 8191 * (640 - PITCH_REST) : bend / 8192 * (PITCH_REST - 445)));
@@ -1260,7 +1273,10 @@ function boot(options = {}) {
       floorMhz = floor;
       mhzSel.value = clock;
       showFirmware();
-      down.fill(0); holds.fill(0); pointers.clear(); encClicks.fill(0);
+      // every key let go on the machine that runs, before the page forgets it holds them: if this
+      // boot fails, that machine plays on, and a key left held would sound with nothing to let it go
+      for (let id = 0; id < 64; id++) if (down[id]) setKey(id, false);
+      down.fill(0); holds.fill(0); stuck.fill(0); pointers.clear(); encClicks.fill(0);
       frame = last = null;
       booting = seq;
       perf.reset();
