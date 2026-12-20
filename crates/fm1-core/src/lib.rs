@@ -597,6 +597,13 @@ impl Cpu {
         }
         self.decodes += 1;
         let insn = decode_any(win, pc).map_err(CoreError::Decode)?;
+        // Keep the corpus class for disassembly. On execution its four carry
+        // rotate classes need the same operands and handler as the other counts.
+        let insn = match insn.entry.name {
+            "r_mov_r_ltcgt_i" | "r_mov_r_ltcgt_i_l4" | "r_mov_r_ltcgt_r" | "r15_r14_ltcge_i" =>
+                pi32v2_exec::decode(win, pc).unwrap_or(insn),
+            _ => insn,
+        };
         let alu4 = if insn.entry.len == 4 { decode_alu4(insn.raw) } else { None };
         let bittest = if insn.entry.name.starts_with("if") { decode_bittest(insn.raw, insn.entry.len) } else { None };
         let route = route_of(&insn, &alu4, &bittest);
@@ -1587,7 +1594,7 @@ impl Cpu {
     pub fn flag_audit<B: Bus>(&mut self, bus: &mut B, pc: u32) -> Option<FlagUse> {
         let slot = self.fetch_at(bus, pc).ok()?;
         let (line, x) = (self.icache[slot], self.icache_x[slot]?);
-        let insn = decode_any(x.win, pc).ok()?;
+        let insn = Instruction { addr: pc, raw: x.win, entry: x.entry };
         let sets = line.fast.is_some_and(|f| f.sets_flags());
         let s = x.pre.syntax;
         Some(FlagUse {
@@ -6320,9 +6327,18 @@ mod tests {
         assert_eq!(run_regs(&[0xde, 0xe1, 0x6d, 0x39], &[(7, 0x8000_0000), (6, 0)]).regs[3], i32::MIN as u32);
         // `de e1 01 02` r0 = r1_r0 >> 33 (u)
         assert_eq!(run_regs(&[0xde, 0xe1, 0x01, 0x02], &[(1, 0xffff_fffe), (0, 5)]).regs[0], 0x7fff_ffff);
-        // `d4 f1 05 eb` r15_r14 <c>= #i (a carry rotate, bit 27) is not the plain pair rotate: it halts
-        let mut ram = FlatRam::new([0xd4, 0xf1, 0x05, 0xeb].iter().copied().chain([0; 0x3ffc]).collect());
-        assert!(Cpu::new(0).step(&mut ram).is_err());
+        // `d4 f1 05 eb` r15_r14 <c>= 53 #. The carry enters bit 11,
+        // bit 52 becomes carry and the pair is held until the following load.
+        let mut ram = FlatRam::new(vec![0; 0x100]);
+        ram.write32(0, 0xeb05_f1d4);
+        ram.write16(4, 0x6230); // r0 = [r3+8]
+        let mut cpu = Cpu::new(0);
+        cpu.regs[15] = 3 << 20;
+        cpu.flags = F_C | F_Z;
+        cpu.step(&mut ram).unwrap();
+        assert!(cpu.pair_pending.is_some());
+        cpu.step(&mut ram).unwrap();
+        assert_eq!((cpu.regs[15], cpu.regs[14], cpu.flags), (0, 0x801, F_C | F_Z));
         // `39 e4 20 13` r1 = r2 + r3 (ssat), `39 e4 28 13` r1 = r2 - r3 (ssat)
         assert_eq!(run_regs(&[0x39, 0xe4, 0x20, 0x13], &[(2, 0x7fff_fff0), (3, 0x100)]).regs[1], 0x7fff_ffff);
         assert_eq!(run_regs(&[0x39, 0xe4, 0x20, 0x13], &[(2, 5), (3, -7i32 as u32)]).regs[1], -2i32 as u32);
@@ -7444,10 +7460,10 @@ fn reads_psr_flags(i: &Instruction) -> bool {
     flags_read(i.entry.syntax) != 0
 }
 
-/// The psr flags an instruction of this form reads: a carry add or subtract C, `ifeq` / `ifne` Z, a
+/// The psr flags an instruction of this form reads: a carry add, subtract or rotate C, `ifeq` / `ifne` Z, a
 /// psr read or push all four; 0: none.
 fn flags_read(s: &str) -> u32 {
-    if s.contains("+ c") || s.contains("- !c") {
+    if s.contains("+ c") || s.contains("- !c") || s.contains("<c>") {
         F_C
     } else if s.starts_with("ifeq") || s.starts_with("ifne") {
         F_Z
