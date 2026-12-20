@@ -405,6 +405,7 @@ fn save_sectors(m: &Machine, saved: &mut Sectors, params: &crate::Fm1Params) {
     let now = m.changed_sectors();
     if now != *saved {
         *params.flash.lock().unwrap() = project_sectors(&now);
+        params.flash_changes.fetch_add(1, Ordering::Relaxed);
         *saved = now;
     }
 }
@@ -501,6 +502,8 @@ pub fn run(
                     if let Some((firmware, reply)) = loaded {
                         *params.firmware.lock().unwrap() = firmware;
                         *params.flash.lock().unwrap() = project_sectors(&saved);
+                        // a loaded save is a state the host must be told about, as a flash write is
+                        params.flash_changes.fetch_add(1, Ordering::Relaxed);
                         let _ = reply.send(Ok(()));
                     }
                     // (the frame count goes on: the host's stamps are against it)
