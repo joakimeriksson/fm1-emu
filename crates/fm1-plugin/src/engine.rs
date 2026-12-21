@@ -410,14 +410,17 @@ fn save_sectors(m: &Machine, saved: &mut Sectors, params: &crate::Fm1Params) {
     }
 }
 
-/// The calling thread just above the host's window thread, whose work otherwise makes the audio late.
 #[cfg(target_os = "macos")]
-fn high_priority() {
-    extern "C" {
-        fn pthread_self() -> usize;
-        fn pthread_mach_thread_np(thread: usize) -> u32;
-        fn thread_policy_set(thread: u32, flavor: u32, info: *const i32, count: u32) -> i32;
-    }
+extern "C" {
+    fn pthread_self() -> usize;
+    fn pthread_mach_thread_np(thread: usize) -> u32;
+    fn thread_policy_set(thread: u32, flavor: u32, info: *const i32, count: u32) -> i32;
+}
+
+/// The thread just above the host's window thread, whose work otherwise makes the audio late: what
+/// macOS answered when it does not take it.
+#[cfg(target_os = "macos")]
+fn high_priority(thread: u32) -> Result<(), String> {
     // Not the user-interactive QoS class: the window's thread has it too, and on a loaded Mac the
     // audio came late more often with it than with no priority at all.
     const THREAD_EXTENDED_POLICY: u32 = 1;
@@ -427,11 +430,14 @@ fn high_priority() {
     // over an ordinary thread's 31: 48, past a window's 46 and the front app's 47, below the
     // 55 and up of real-time audio (`ps -M` shows a process's threads)
     let importance = 17;
-    // SAFETY: plain calls on the current thread; each policy is one integer_t, as the count says
-    unsafe {
-        let thread = pthread_mach_thread_np(pthread_self());
-        thread_policy_set(thread, THREAD_EXTENDED_POLICY, &timeshare, 1);
-        thread_policy_set(thread, THREAD_PRECEDENCE_POLICY, &importance, 1);
+    // SAFETY: plain calls; each policy is one integer_t, as the count says
+    let (fixed, raised) = unsafe {
+        (thread_policy_set(thread, THREAD_EXTENDED_POLICY, &timeshare, 1), thread_policy_set(thread, THREAD_PRECEDENCE_POLICY, &importance, 1))
+    };
+    if (fixed, raised) == (0, 0) {
+        Ok(())
+    } else {
+        Err(format!("The machine runs at the usual priority: macOS answered {fixed} and {raised}"))
     }
 }
 
@@ -450,7 +456,12 @@ pub fn run(
     mut out: rtrb::Producer<[f32; 2]>,
 ) {
     #[cfg(target_os = "macos")]
-    high_priority();
+    if std::env::var_os("FM1_NO_PRIORITY").is_none() {
+        // SAFETY: the calling thread's own port
+        if let Err(why) = high_priority(unsafe { pthread_mach_thread_np(pthread_self()) }) {
+            params.rec.lock().unwrap().msg = Some(why);
+        }
+    }
     // macOS turns a fixed priority back into a timeshare one after about a second without
     // blocking, and a thread that never sleeps keeps the window off its core: there, one slower
     // than real time sleeps too
@@ -837,6 +848,12 @@ mod portable_tests {
         m.soc.xip.fill(0xff); // (no instruction)
         let why = m.run(100).unwrap_err();
         assert!(m.halted().is_some() && why.contains("UnknownInstruction") && why.contains("0x02000120"), "{why}");
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_priority_macos_does_not_give_is_said() {
+        let why = high_priority(0).unwrap_err();
+        assert!(why.starts_with("The machine runs at the usual priority") && why.contains(" and "), "{why}");
     }
     #[test]
     fn a_panic_is_an_error_with_its_text() {

@@ -185,7 +185,8 @@ machine runs on a thread of its own, a little ahead of the host:
   or 256 frames) ahead of what the host has taken.
 - **Priority:** on macOS it runs just above the host's window, whose drawing then makes fewer
   frames late. When it cannot keep up it still sleeps 1 ms in every 10: macOS keeps a fixed
-  priority only for a thread that sleeps now and then.
+  priority only for a thread that sleeps now and then. `FM1_NO_PRIORITY` leaves it at the
+  priority of any other thread.
 - **MIDI timing:** host MIDI arrives stamped with the frame it belongs to, and the machine takes
   it when it reaches that frame. A note sounds where the host placed it, and the delay is a
   constant the plugin reports to the host as its latency, so the host compensates for it.
