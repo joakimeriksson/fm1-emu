@@ -410,7 +410,7 @@ fn save_sectors(m: &Machine, saved: &mut Sectors, params: &crate::Fm1Params) {
     }
 }
 
-/// The calling thread above the host's window thread, whose work otherwise makes the audio late.
+/// The calling thread just above the host's window thread, whose work otherwise makes the audio late.
 #[cfg(target_os = "macos")]
 fn high_priority() {
     extern "C" {
@@ -424,13 +424,21 @@ fn high_priority() {
     const THREAD_PRECEDENCE_POLICY: u32 = 3;
     // a timeshare thread loses its priority as it uses the CPU, most of all on a busy Mac
     let timeshare = 0;
-    let importance = 32;
+    // over an ordinary thread's 31: 48, past a window's 46 and the front app's 47, below the
+    // 55 and up of real-time audio (`ps -M` shows a process's threads)
+    let importance = 17;
     // SAFETY: plain calls on the current thread; each policy is one integer_t, as the count says
     unsafe {
         let thread = pthread_mach_thread_np(pthread_self());
         thread_policy_set(thread, THREAD_EXTENDED_POLICY, &timeshare, 1);
         thread_policy_set(thread, THREAD_PRECEDENCE_POLICY, &importance, 1);
     }
+}
+
+/// Sleeps, and notes when the thread last did.
+fn rest(rested: &mut Instant, d: Duration) {
+    std::thread::sleep(d);
+    *rested = Instant::now();
 }
 
 /// The thread: commands in, MIDI in (stamped), frames out.
@@ -443,6 +451,10 @@ pub fn run(
 ) {
     #[cfg(target_os = "macos")]
     high_priority();
+    // macOS turns a fixed priority back into a timeshare one after about a second without
+    // blocking, and a thread that never sleeps keeps the window off its core: there, one slower
+    // than real time sleeps too
+    let mut rested = Instant::now();
     let mut m: Option<Machine> = None;
     // the instant LCD unless the host's environment asks for the timed one (FM1_LCD_TIMED)
     let lcd_timed = fm1_soc::lcd_timed_from_env();
@@ -617,7 +629,7 @@ pub fn run(
                     save_sectors(mm, &mut saved, &params);
                 }
             }
-            std::thread::sleep(Duration::from_millis(2));
+            rest(&mut rested, Duration::from_millis(2));
             continue;
         };
         // a control bound to Record (the profile's), as the button does
@@ -640,10 +652,10 @@ pub fn run(
                 busy += t1.elapsed();
                 mm.soc.periph.audio.clear();
             } else {
-                std::thread::sleep(Duration::from_millis(1));
+                rest(&mut rested, Duration::from_millis(1));
             }
         } else if fill >= lead {
-            std::thread::sleep(Duration::from_micros(500));
+            rest(&mut rested, Duration::from_micros(500));
         } else {
             while due.front().is_some_and(|e| e.frame <= made) {
                 let e = due.pop_front().unwrap();
@@ -696,6 +708,9 @@ pub fn run(
         if last_flash.elapsed() >= Duration::from_secs(2) {
             last_flash = Instant::now();
             save_sectors(mm, &mut saved, &params);
+        }
+        if cfg!(target_os = "macos") && rested.elapsed() >= Duration::from_millis(10) {
+            rest(&mut rested, Duration::from_millis(1));
         }
     }
     // the plugin closed while recording: the file keeps what was played, with its length
