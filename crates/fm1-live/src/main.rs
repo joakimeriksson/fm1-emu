@@ -15,7 +15,7 @@
 //!
 //! Keyboard: A W S E D F T G Y H U J K O L P ; ' = C4..F5 (piano layout),
 //! Z / X = OCT- / OCT+, Space = PLAY, Shift+Space = REC (not a key among the notes, where a slip
-//! would start a recording), 1..0 = FX SCL ENV LFO EDIT
+//! would start a recording), 1..0 = FX SEL ENV LFO EDIT
 //! GLO HOME SAVE ARP SEQ, Left/Right = SELECT, Up/Down = PRESETS,
 //! , / . = ALGORITHM, Esc quits.
 //!
@@ -2010,6 +2010,7 @@ fn main() {
     let mut fit = fit::Fit::new(W, H);
     let base = panel::base(theme);
     let mut buf = vec![0u32; W * H];
+    let mut drawn = panel::Drawn::default();
     let mut fb = Vec::new();
     let mut down = [false; 41];
     let mut enc_clicks = [0i32; 7];
@@ -2263,14 +2264,17 @@ fn main() {
                 shown_down[i] |= midi_down[i];
             }
             let st = panel::State { lcd: &fb, enc_clicks: &enc_clicks, pot, down: &shown_down, leds: &lit, turning: &turning };
-            panel::draw(&mut buf, &base, &st, theme);
-        }
-        if labels && control.on {
-            control.draw_labels(&mut buf);
-        }
-        if let Some(w) = recorder.lock().unwrap().as_ref() {
-            let s = w.frames / 44_100;
-            panel::text(&mut buf, (W - 90) as f32, 12.0, &format!("REC {}:{:02}", s / 60, s % 60), 2, 0xff5050);
+            let tags = (labels && control.on).then(|| control.labels_shown());
+            let rec = recorder.lock().unwrap().as_ref().map(|w| w.frames / 44_100);
+            if st.changed(&mut drawn, (tags, rec)) {
+                panel::draw(&mut buf, &base, &st, theme);
+                if tags.is_some() {
+                    control.draw_labels(&mut buf);
+                }
+                if let Some(s) = rec {
+                    panel::text(&mut buf, (W - 90) as f32, 12.0, &format!("REC {}:{:02}", s / 60, s % 60), 2, 0xff5050);
+                }
+            }
         }
         let (ww, wh) = if cfg!(windows) { win.get_size() } else { (W, H) };
         let (frame, fw, fh) = fit.frame(&buf, ww, wh);
@@ -2351,6 +2355,7 @@ fn window_smk(o: &Opts, tx: &mpsc::Sender<Action>, lcd: &Mutex<Vec<u16>>, leds: 
     win.set_target_fps(60);
     let base = panel_smk::base();
     let mut buf = vec![0u32; w * h];
+    let mut drawn = panel::Drawn::default();
     let mut fb = Vec::new();
     let btn0 = fm1_soc::smk::BTN0;
     let (mut down, mut enc_clicks, mut turning) = ([false; 64], [0i32; 8], [0u32; 8]);
@@ -2499,7 +2504,9 @@ fn window_smk(o: &Opts, tx: &mpsc::Sender<Action>, lcd: &Mutex<Vec<u16>>, leds: 
                 pitch: analog[ANALOG_PITCH as usize],
                 modw: analog[ANALOG_MOD as usize],
             };
-            panel_smk::draw(&mut buf, &base, &st);
+            if st.changed(&mut drawn, ()) {
+                panel_smk::draw(&mut buf, &base, &st);
+            }
         }
         if win.update_with_buffer(&buf, w, h).is_err() {
             break;

@@ -67,6 +67,9 @@ fn targets_round_trip_through_their_names() {
     assert_eq!("key:F3".parse::<Target>().unwrap(), Target::Key(0));
     assert_eq!("key:G5".parse::<Target>().unwrap(), Target::Key(26));
     assert!("NOPE".parse::<Target>().is_err());
+    // the button printed SEL: written by that name, and read by the one it had here before too
+    assert_eq!(Target::Button(3).to_string(), "SEL");
+    assert_eq!("scl".parse::<Target>().unwrap(), Target::Button(3));
 }
 
 #[test]
@@ -183,6 +186,25 @@ fn learn_binds_the_next_control_and_replaces_the_old_binding() {
     // it turns now; CC 70 is free and passes through
     let v = run(&mut m, &[&[0xb3, 20, 9], &[0xb0, 70, 1]]);
     assert_eq!(v, vec![Out::Enc { enc: 2, clicks: 3 }, Out::Midi { bytes: [0xb0, 70, 1], len: 3 }]);
+}
+
+#[test]
+fn the_revision_moves_with_every_change_of_the_profile_and_with_nothing_else() {
+    let mut m = mpk();
+    let mut seen = m.rev();
+    let mut moved = |m: &Mapper| std::mem::replace(&mut seen, m.rev()) != m.rev();
+    run(&mut m, &[&[0x90, 60, 100], &[0x80, 60, 0], &[0xb0, 70, 10], &[0xb0, 70, 90]]);
+    assert!(!moved(&m), "played");
+    m.learn(Some(Target::Enc(2)));
+    run(&mut m, &[&[0xb0, 99, 64]]);
+    assert!(m.learning().is_none());
+    assert!(moved(&m), "learned");
+    m.unbind(Target::Enc(2));
+    assert!(moved(&m), "unbound");
+    m.set_keys_mode(m.keys_mode().next(), &mut |_| {});
+    assert!(moved(&m), "the keys' mode");
+    m.set_profile(mpk_profile(), &mut |_| {});
+    assert!(moved(&m), "another profile");
 }
 
 #[test]

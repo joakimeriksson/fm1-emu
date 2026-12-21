@@ -17,9 +17,9 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-/// The panel's buttons, by their matrix key id (0..13).
+/// The panel's buttons as printed on it, by their matrix key id (0..13).
 pub const BUTTONS: [&str; 14] = [
-    "OCT-", "OCT+", "FX", "SCL", "ENV", "LFO", "EDIT", "GLO", "HOME", "SAVE", "ARP", "SEQ", "PLAY", "REC",
+    "OCT-", "OCT+", "FX", "SEL", "ENV", "LFO", "EDIT", "GLO", "HOME", "SAVE", "ARP", "SEQ", "PLAY", "REC",
 ];
 /// The panel's encoders: (name, matrix encoder id).
 pub const ENCODERS: [(&str, u8); 7] = [
@@ -111,6 +111,10 @@ impl FromStr for Target {
         let u = s.trim().to_ascii_uppercase();
         if let Some(i) = BUTTONS.iter().position(|b| *b == u) {
             return Ok(Target::Button(i as u8));
+        }
+        if u == "SCL" {
+            // SEL under the name it had here before (Felucca's name for it): profiles saved then
+            return Ok(Target::Button(3));
         }
         if let Some(e) = ENCODERS.iter().find(|e| e.0 == u) {
             return Ok(Target::Enc(e.1));
@@ -496,6 +500,7 @@ const TO_MIDI: u8 = 0xfe;
 /// A profile at work: the state its bindings need between messages.
 pub struct Mapper {
     profile: Profile,
+    rev: u64,
     keys_mode: KeysMode,
     /// The last absolute value of each channel's CCs (NONE: not seen).
     last_cc: Box<[[u8; 128]; 16]>,
@@ -524,6 +529,7 @@ impl Mapper {
             frac: vec![0.0; profile.bindings.len()],
             cc_last: vec![0; profile.bindings.len()],
             profile,
+            rev: 0,
             last_cc: Box::new([[NONE; 128]; 16]),
             held_note: Box::new([[NONE; 128]; 16]),
             key_count: [0; NKEYS as usize],
@@ -538,6 +544,10 @@ impl Mapper {
     pub fn profile(&self) -> &Profile {
         &self.profile
     }
+    /// Moves each time the profile changes.
+    pub fn rev(&self) -> u64 {
+        self.rev
+    }
     pub fn keys_mode(&self) -> KeysMode {
         self.keys_mode
     }
@@ -548,6 +558,7 @@ impl Mapper {
         self.frac = vec![0.0; p.bindings.len()];
         self.cc_last = vec![0; p.bindings.len()];
         self.profile = p;
+        self.rev += 1;
         self.last_cc.iter_mut().for_each(|r| *r = [NONE; 128]);
     }
     /// The next note or CC binds to `t` (none: stop learning). A panel key, `Target::Key(n)`,
@@ -561,6 +572,7 @@ impl Mapper {
     /// Remove what is bound to `t`.
     pub fn unbind(&mut self, t: Target) {
         self.own_copy();
+        self.rev += 1;
         let keep: Vec<bool> = self.profile.bindings.iter().map(|b| b.to != t).collect();
         let mut i = 0;
         self.profile.bindings.retain(|_| { i += 1; keep[i - 1] });
@@ -581,6 +593,7 @@ impl Mapper {
             self.release_keys(out);
             self.keys_mode = k;
             self.profile.keys_mode = k;
+            self.rev += 1;
         }
         out(Out::KeysMode(k));
     }
@@ -908,6 +921,7 @@ impl Mapper {
         }
         // first, so it wins over a key zone that covers the same note
         self.profile.bindings.insert(0, b);
+        self.rev += 1;
         self.frac = vec![0.0; self.profile.bindings.len()];
         self.learn = None;
     }

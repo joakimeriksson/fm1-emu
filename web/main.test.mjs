@@ -47,7 +47,8 @@ async function page(disk = storage(), initialSearch = '', selected = '', manualB
   const elements = new Map();
   const document = { documentElement: new Element(),
     getElementById(id) { if (!elements.has(id)) elements.set(id, new Element()); return elements.get(id); },
-    createElement() { return new Element(); }, querySelector() { return new Element(); }, addEventListener() {} };
+    createElement() { return new Element(); }, addEventListener() {},
+    querySelector(css) { return Object.assign(new Element(), css.startsWith('script') && { src: 'http://localhost/main.js?v=abc1234' }); } };
   const cat = { default: 'a', firmwares: ['a', 'b'].map(id => ({ id, name: id, version: '1',
     package: `https://example.test/${id}.fwsc`, author: 'test', license: 'MIT', about: '' })) };
   let audio;
@@ -136,6 +137,7 @@ test('backup import replaces the same running hash without a stale revision and 
   const reloaded = await page(p.disk, '?fw=local', 'local');
   assert.equal(reloaded.api.fw.id, 'local');
   await reloaded.api.startAudio(); await reloaded.api.boot();
+  assert.match(reloaded.api.perf.report(), new RegExp(`^firmware: local "${reloaded.api.fw.name}" · package `, 'm'));
   assert.equal(reloaded.audio.flash[0x74000], 53);
 });
 test('failed storage retains changes in memory across a reboot and exposes an error', async () => {
@@ -552,6 +554,23 @@ test('Big screen shows the screen again; Screen colours recolour it by brightnes
   assert.deepEqual(show('yellow'), [0xfee0, 0x0000, 0xfee0, 0x0000]);
 });
 
+test('a panel the browser dropped is drawn again: its context restored, or the page visible again', async () => {
+  let redraws = 0;
+  const shown = [], elements = new Map();
+  const document = { documentElement: new Element(), visibilityState: 'visible',
+    getElementById(id) { if (!elements.has(id)) elements.set(id, new Element()); return elements.get(id); },
+    createElement() { return new Element(); }, querySelector() { return new Element(); }, addEventListener(type, fn) { if (type === 'visibilitychange') shown.push(fn); } };
+  const exports = { panel_board() {}, panel_width: () => 100, panel_height: () => 100, panel_theme_count: () => 1,
+    panel_theme_name: () => 0, panel_theme() {}, panel_redraw() { redraws++; }, memory: { buffer: new ArrayBuffer(256) } };
+  await page(storage(), '', '', false, { document, WebAssembly: { instantiate: async () => ({ instance: { exports } }) } });
+  elements.get('panel').listeners.contextrestored();
+  assert.equal(redraws, 1);
+  document.visibilityState = 'hidden'; shown.forEach(fn => fn());
+  assert.equal(redraws, 1);
+  document.visibilityState = 'visible'; shown.forEach(fn => fn());
+  assert.equal(redraws, 2);
+});
+
 test('the status line and the report give the emulation speed and the JIT; idle firmwares get no lower clock', async () => {
   const p = await page(); await p.api.startAudio(); await p.api.boot(); await settle();
   const jit = { regions: 812, failed: 1, error: 'CompileError: x', compileMs: 40, compileMaxMs: 1.5 };
@@ -578,6 +597,75 @@ test('the status line and the report give the emulation speed and the JIT; idle 
   assert.equal(p.api.perf.lowerClock(3), 60);
   p.api.setMhz(80);
   assert.equal(p.api.perf.lowerClock(1.2), null);    // (60 MHz would save only ~13%)
+});
+
+test('the report gives the site and the file name of a package from a link, never the rest of its address', async () => {
+  for (const [url, name, says] of [
+    ['https://www.dropbox.com/s/secret/fomajam-1.0.fwsc?rlkey=secret&dl=1', 'Fomajam', 'link "Fomajam" from https://www.dropbox.com, file "fomajam-1.0.fwsc"'],
+    ['https://example.test/files/secret%3D?alt=media', 'Fomajam', 'link "Fomajam" from https://example.test'],
+    ['https://example.test/files/secret%3D?alt=media', '', 'link from https://example.test'],
+    // (a path in one part, its slashes written %2F: the parts before the file's name can be the key)
+    ['https://storage.example.test/v0/b/bucket/o/secret%2Ffomajam-1.0.fwsc?alt=media', 'Fomajam', 'link "Fomajam" from https://storage.example.test, file "fomajam-1.0.fwsc"'],
+    ['https://storage.example.test/v0/b/bucket/o/secret%2Ffomajam-1.0.fwsc?alt=media', '', 'link "fomajam-1.0" from https://storage.example.test, file "fomajam-1.0.fwsc"'],
+    ['https://storage.example.test/o/secret%5Cfomajam-1.0.fwsc', '', 'link "fomajam-1.0" from https://storage.example.test, file "fomajam-1.0.fwsc"'],
+    ['https://storage.example.test/o/fomajam-1.0.fwsc%2Fsecret', 'Fomajam', 'link "Fomajam" from https://storage.example.test'],
+    // (an escape that cannot be decoded: the written slashes still end the key)
+    ['https://storage.example.test/o/secret%2Fsecret%zz%2ffomajam-1.0.fwsc', 'Fomajam', 'link "Fomajam" from https://storage.example.test, file "fomajam-1.0.fwsc"']]) {
+    const p = await page(storage(), `?package=${encodeURIComponent(url)}&name=${name}`);
+    await p.api.startAudio(); await p.api.boot();
+    assert.equal(/^firmware: (.*) · package /m.exec(p.api.perf.report())?.[1], says);
+    assert.doesNotMatch(p.api.perf.report(), /secret/);
+  }
+});
+test('the report is a Markdown code block that the name in a link cannot end, nor fill', async () => {
+  const name = '\n```\n@someone [x](https://example.test) ' + 'x'.repeat(5000);
+  const p = await page(storage(), `?package=${encodeURIComponent('https://example.test/x.fwsc')}&name=${encodeURIComponent(name)}`);
+  await p.api.startAudio(); await p.api.boot();
+  const report = p.api.perf.report();
+  assert.match(report, /^```\n[^`]+\n```$/);
+  assert.match(report, /@someone/);
+  assert.ok(report.length < 2000, `${report.length} characters`);
+});
+test('both pages say what the report holds before it is copied', () => {
+  const [fm1, smk37] = ['./index.html', './smk37/index.html'].map(f =>
+    /id="perfwarn-copy" title="([^"]+)"/.exec(readFileSync(new URL(f, import.meta.url), 'utf8'))[1]);
+  assert.equal(smk37, fm1);
+  for (const held of ['build', "your file's name", "linked package's site and file name", 'hash', 'processor']) assert.ok(fm1.includes(held), held);
+});
+test('the report gives the build, and the package and the clock that run, not a later pick', async () => {
+  const p = await page(); await p.api.startAudio();
+  assert.match(p.api.perf.report(), /^firmware: a 1 · package \? · clock 100 MHz /m);
+  await p.api.boot();
+  const hash = await persistence.packageHash(new Uint8Array(960).fill(1));
+  p.api.setFirmware('b'); p.api.setMhz(60);
+  assert.match(p.api.perf.report(), /^FM-1 emulator report \(http:\/\/localhost\/ · build abc1234\)$/m);
+  assert.match(p.api.perf.report(), new RegExp(`^firmware: a 1 · package ${hash.slice(0, 16)} · clock 100 MHz `, 'm'));
+});
+test('the report says when the browser does not read the audio buffer asked for', async () => {
+  const context = read => class {
+    constructor(options) { if (read) void options.latencyHint; this.state = 'running'; this.audioWorklet = { addModule: async () => {} }; }
+    async resume() {} async close() {}
+  };
+  for (const [read, says] of [[true, /buffer "interactive", base/], [false, /buffer "interactive" \(this browser did not read it\), base/]]) {
+    const p = await page(storage(), '', '', false, { AudioContext: context(read) });
+    await p.api.startAudio();
+    assert.match(p.api.perf.report(), says);
+  }
+});
+test('"Copy a report" gives the processor where the browser tells it, and what a Mac says where it does not', async () => {
+  const mac = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:149.0)';
+  const tells = architecture => ({ getHighEntropyValues: async () => ({ architecture }) });
+  const refuses = { getHighEntropyValues: async () => { throw new Error('NotAllowedError'); } };
+  for (const [userAgent, userAgentData, says] of [[mac, tells('arm'), 'arm'], [mac, undefined, '? (browsers say Intel on every Mac)'],
+    [mac, refuses, '? (browsers say Intel on every Mac)'], ['Mozilla/5.0 (Windows NT 10.0)', undefined, '?']]) {
+    let copied = '';
+    const p = await page(storage(), '', '', false, { navigator: { userAgent, userAgentData, clipboard: { writeText: async text => { copied = text; } } } });
+    await p.api.startAudio();
+    const button = p.elements.get('perfwarn-copy');
+    await button.listeners.click({ currentTarget: button });
+    assert.equal(/ · processor: (.*)$/m.exec(copied)?.[1], says);
+    assert.equal(button.textContent, 'Copied');
+  }
 });
 
 test('a firmware out of time at its clock: the warning offers a higher one, and the advice never suggests that clock again', async () => {
@@ -753,4 +841,41 @@ test('?package= plays a package from a link, named by &name=, and a reload fetch
   // not https: ignored, the page as without it
   const r = await page(storage(), '?package=http%3A%2F%2Fexample.test%2Fx.fwsc');
   assert.equal(r.api.fw.id, 'a');
+});
+
+test('Shift + click leaves a key held until a click on it or Esc, and a key-up or a boot does not strand it', async () => {
+  // a panel whose hit is whatever `under` says (100 + a key or button's id), and the window's key listeners kept
+  let under = -1; const win = {};
+  const exports = { panel_board() {}, panel_width: () => 100, panel_height: () => 100, panel_theme_count: () => 1, panel_theme_name: () => 0,
+    panel_theme() {}, panel_hit: () => under, panel_hit_y: () => 0.5, memory: { buffer: new ArrayBuffer(256) } };
+  const p = await page(storage(), '', '', false, { WebAssembly: { instantiate: async () => ({ instance: { exports } }) },
+    addEventListener: (type, fn) => { win[type] = fn; }, HTMLSelectElement: class {} });
+  await p.api.startAudio(); await p.api.boot(); await settle();
+  const canvas = p.elements.get('panel'), target = { setPointerCapture() {} };
+  const keys = () => p.audio.messages.filter(m => m.type === 'key').map(m => (m.down ? 'v' : '^') + m.id).join(' ');
+  const from = () => { p.audio.messages.length = 0; };
+  const downOn = (id, shiftKey = false, pointerId = 1) => { under = 100 + id; canvas.listeners.pointerdown({ pointerId, clientX: 0, clientY: 0, shiftKey, currentTarget: target }); };
+  const up = (pointerId = 1) => { canvas.listeners.pointerup({ pointerId }); canvas.listeners.lostpointercapture({ pointerId }); };
+  const key = (type, k, code = 'Key' + k.toUpperCase()) => win[type]({ key: k, code, shiftKey: false, preventDefault() {}, target: {} });
+  // (the computer keyboard's A is key 21, C4)
+  from(); key('keydown', 'a'); key('keyup', 'a'); assert.equal(keys(), 'v21 ^21');
+  // a plain click presses and lets go
+  from(); downOn(20); up(); assert.equal(keys(), 'v20 ^20');
+  // Shift + click: held after the mouse lets go; another key is clicked meanwhile (a gesture); a click lets it go and presses nothing
+  from(); downOn(20, true); up(); assert.equal(keys(), 'v20');
+  downOn(2); up(); assert.equal(keys(), 'v20 v2 ^2');
+  downOn(20); up(); assert.equal(keys(), 'v20 v2 ^2 ^20');
+  downOn(20); up(); assert.equal(keys(), 'v20 v2 ^2 ^20 v20 ^20');
+  // two left held, Esc lets both go
+  from(); downOn(20, true); up(); downOn(23, true); up(); key('keydown', 'Escape', 'Escape'); assert.equal(keys(), 'v20 v23 ^20 ^23');
+  // a Shift + drag stays on the key clicked
+  from(); downOn(20, true); under = 121; canvas.listeners.pointermove({ pointerId: 1, clientX: 0, clientY: 0 }); up(); assert.equal(keys(), 'v20');
+  // the computer keyboard's key for a held key: its key-up leaves it held, and the click on it still lets it go
+  downOn(20); up(); from(); downOn(21, true); up(); key('keydown', 'a'); key('keyup', 'a'); assert.equal(keys(), 'v21');
+  downOn(21); up(); assert.equal(keys(), 'v21 ^21');
+  // a boot lets a held key go on the machine that runs, and nothing is held after it
+  from(); downOn(23, true); up(); assert.equal(keys(), 'v23');
+  await p.api.boot(); await settle();
+  assert.equal(keys(), 'v23 ^23');
+  from(); downOn(23); up(); assert.equal(keys(), 'v23 ^23');
 });

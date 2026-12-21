@@ -57,7 +57,7 @@
         <p id="perfwarn-text"></p>
         <div class="acts">
           <button type="button" id="perfwarn-fix" class="primary"></button>
-          <button type="button" id="perfwarn-copy" title="A short text about this device and how it kept up, to paste into a bug report">Copy a report</button>
+          <button type="button" id="perfwarn-copy" title="A text to paste into a bug report: the page's build, the firmware (with your file's name, or a linked package's site and file name), the start of the package's hash, your browser and processor, and how this device kept up">Copy a report</button>
           <a href="https://github.com/joakimeriksson/fm1-emu/issues/new" target="_blank" rel="noopener">Report on GitHub ↗</a>
           <button type="button" id="perfwarn-close" aria-label="Dismiss">✕</button>
         </div>
@@ -78,6 +78,7 @@
         <span class="keyb"><kbd>Z</kbd> <kbd>X</kbd> octave</span>
         <span class="keyb"><kbd>Space</kbd> PLAY</span>
         <span class="keyb">drag or scroll a knob</span>
+        <span class="keyb"><kbd>Shift</kbd> + click holds a key or button</span>
         <span class="touch">Play chords with several fingers · drag a knob up / down</span>
         <a class="more" href="#guide">How to use it ↓</a>
       </p>
@@ -280,7 +281,7 @@ Thanks to aarongrando, bask209, DimmKirr, eubide, jvitkauskas, osleg and zecarod
         </div>
         <ul class="map" aria-label="Buttons and encoders">
           <li><kbd>Z</kbd> OCT−</li><li><kbd>X</kbd> OCT+</li><li><kbd>Space</kbd> PLAY</li><li><kbd>Shift</kbd>+<kbd>Space</kbd> REC</li>
-          <li><kbd>1</kbd> FX</li><li><kbd>2</kbd> SCL</li><li><kbd>3</kbd> ENV</li><li><kbd>4</kbd> LFO</li>
+          <li><kbd>1</kbd> FX</li><li><kbd>2</kbd> SEL</li><li><kbd>3</kbd> ENV</li><li><kbd>4</kbd> LFO</li>
           <li><kbd>5</kbd> EDIT</li><li><kbd>6</kbd> GLO</li><li><kbd>7</kbd> HOME</li><li><kbd>8</kbd> SAVE</li>
           <li><kbd>9</kbd> ARP</li><li><kbd>0</kbd> SEQ</li>
           <li><kbd>←</kbd><kbd>→</kbd> SELECT</li><li><kbd>↓</kbd><kbd>↑</kbd> PRESETS</li><li><kbd>,</kbd><kbd>.</kbd> ALGORITHM</li>
@@ -290,6 +291,9 @@ Thanks to aarongrando, bask209, DimmKirr, eubide, jvitkauskas, osleg and zecarod
         <h3>Mouse and touch</h3>
         <ul>
           <li>Click a key or button, or drag across the keys for a glissando.</li>
+          <li><kbd>Shift</kbd> + click leaves a key or button held down when you let go of the mouse: for a chord, or
+            for a firmware's gesture of one button held while another is pressed. Click it again, or press
+            <kbd>Esc</kbd>, to let it go.</li>
           <li>Drag a knob up or down, or scroll over it. MASTER is the volume.</li>
           <li>On a touch screen every finger counts: play chords, or hold a key while you turn a knob.</li>
           <li>On a phone, turn it sideways: the synth fills the screen.</li>
@@ -370,8 +374,11 @@ Thanks to aarongrando, bask209, DimmKirr, eubide, jvitkauskas, osleg and zecarod
             up and the sound breaks up, the page says so and offers a lower clock where one helps, or a larger audio
             buffer when the emulator has time to spare. A lower clock does not help M-VAVE's firmware: it idles most
             of the time, the emulator skips that, and so it costs about the same at any clock. The browser's
-            developer tools, when open, slow the emulator down 3–4×. "Copy a report" gives a short text about the
-            device to paste into a bug report.</li>
+            developer tools, when open, slow the emulator down 3–4×. "Copy a report" gives a text to paste into a bug
+            report. It holds the page's build, the firmware, the start of its package's SHA-256, your browser, processor
+            and audio setup, and how the device kept up. For a file of yours it gives the file's name; for a package
+            from a link, the name, the site and the file name, not the rest of the address. Read it before you post
+            it.</li>
           <li><b>Safari</b> has no Web MIDI, so no MIDI in there.</li>
           <li><b>MIDI goes in only.</b> The page sends no MIDI out.</li>
           <li><b>M-VAVE's MIDI channel 2</b> is what the emulator shows; it has not been checked on a real FM-1.</li>

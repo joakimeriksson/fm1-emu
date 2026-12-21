@@ -1525,11 +1525,12 @@ impl Periph {
     }
 }
 
-/// Logical names from Felucca's panel.c mapped to matrix key ids.
+/// The names printed on the panel mapped to matrix key ids. SCL is Felucca's name (panel.c) for
+/// the button printed SEL, and what this took before: both are that button.
 pub fn key_id(name: &str) -> Option<u8> {
     let n = name.to_ascii_uppercase();
     let buttons = [
-        ("OCTDN", 0), ("OCTUP", 1), ("FX", 2), ("SCL", 3), ("ENV", 4), ("LFO", 5), ("EDIT", 6),
+        ("OCTDN", 0), ("OCTUP", 1), ("FX", 2), ("SEL", 3), ("SCL", 3), ("ENV", 4), ("LFO", 5), ("EDIT", 6),
         ("GLO", 7), ("HOME", 8), ("SAVE", 9), ("ARP", 10), ("SEQ", 11), ("PLAY", 12), ("REC", 13),
     ];
     if let Some((_, id)) = buttons.iter().find(|(b, _)| *b == n) {
@@ -1584,6 +1585,14 @@ fn note_name(n: &str) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_button_printed_sel_goes_by_felucca_s_name_for_it_too() {
+        assert_eq!(key_id("sel"), Some(3));
+        assert_eq!(key_id("SCL"), Some(3));
+        assert_eq!(key_id("env"), Some(4));
+        assert_eq!(enc_id("select"), Some(0));
+    }
 
     /// One conversion on ADC channel `ch`, as hal/fm1_adc.h starts and takes it.
     fn convert(p: &mut Periph, ch: u32) -> u32 {

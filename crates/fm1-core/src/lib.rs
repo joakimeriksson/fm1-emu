@@ -21,6 +21,7 @@ use fm1_isa::{DecodeError, Instruction};
 /// not silently widen into a word read of a peripheral register.
 #[cfg(native_jit)]
 mod jit;
+mod pi32v2_exec;
 #[cfg(all(native_jit, target_arch = "aarch64"))]
 mod jit_a64;
 #[cfg(all(native_jit, target_arch = "x86_64"))]
@@ -868,6 +869,18 @@ impl Cpu {
                                     return Ok((n, false));
                                 }
                             }
+                            // A branch of the prefix that landed on the rep loop's end: `prefix_inside`
+                            // keeps that end out of entry..=end, so the prefix did not fall there,
+                            // and when entry lies in the block so does every instruction of it
+                            // (`finish`'s rule, `rep_own_exit`, with the prefix's entry for the
+                            // branch's address). The careful path then stops if an interrupt is pending.
+                            if inside && self.rep_end != 0 && self.rep_own_exit(entry) {
+                                self.rep_end = 0;
+                                if bus.irq_pending() {
+                                    self.insn_count += (n - synced) as u64;
+                                    return Ok((n, false));
+                                }
+                            }
                             // (it left between the two instructions of a glued pair; or inside a
                             // then-part or rep loop)
                             careful = self.hold_irq != 0 || self.rep_end != 0 || !self.pred_skips.is_empty();
@@ -1580,7 +1593,8 @@ impl Cpu {
         let s = x.pre.syntax;
         Some(FlagUse {
             reads: flags_read(insn.entry.syntax),
-            writes: sets || (line.fast.is_none() && writes_psr_flags(s)),
+            writes: sets || (line.fast.is_none() && writes_psr_flags(s))
+                || (x.pre.route == ROUTE_PI && pi32v2_exec::writes_flags(&insn)),
             all: writes_psr_flags(s),
             dropped: sets && !line.careful && line.fast.is_some_and(jit_drops_flags),
             psr_push: s.starts_with("[--sp] = {psr"),
@@ -1654,7 +1668,8 @@ impl Cpu {
         let pending = self.pair_pending.take();
         let res = self.execute(bus, &insn, &x.pre, next_pc);
         self.pair_commit(pending);
-        if is_pair_head && res.is_ok() {
+        // The fallback already recorded exact writes, including unchanged halves.
+        if is_pair_head && x.pre.route != ROUTE_PI && res.is_ok() {
             let part = head_part(x.pre.syntax);
             let dest = head_dest(&insn, &x.pre);
             self.pair_hold(before, l.fast, part, dest);
@@ -3496,6 +3511,7 @@ impl Cpu {
                 }
             }
 
+            ROUTE_PI => pi32v2_exec::run(self, bus, insn, pre.pair_head),
             ROUTE_FPU => {
                 let (op, d, a, b) = decode_fpu(insn.raw);
                 let (x, y) = (self.regs[a as usize], self.regs[b as usize]);
@@ -3887,7 +3903,18 @@ impl Cpu {
             // goto from inside it back out of it (`pred_left_back`)
             self.pred_skips.retain(|&(te, _, ts)| pc <= te && !(back && ts <= at && at < te && pred_left_back(pc, ts, next_pc, rets)));
         }
-        if self.rep_end != 0 && jumped.is_none() && self.pc == self.rep_end {
+        // A branch from inside a rep block to its own end (`rep N k { ...; goto 0 }`) leaves the
+        // rep outright: no further iterations. The JieLi compiler-rt atomics are exactly this
+        // shape, `rep 8 2 { r3 = icfg; cli; goto 0 }; ...; icfg = r3` -- the rep only makes
+        // "save icfg, then disable" uninterruptible. Previously such a branch skipped the rep
+        // bookkeeping entirely, leaving rep_end stuck non-zero, and irq_ready() (which requires
+        // rep_end == 0) never let an interrupt through again. Merely counting it as one finished
+        // iteration is not enough either: the second pass would re-read icfg *after* the cli,
+        // and the closing `icfg = r3` would leave interrupts off after every atomic call. A jump
+        // from *outside* the block that happens to land on rep_end is still not the rep's doing.
+        if jumped.is_some() && self.rep_own_exit(at) {
+            self.rep_end = 0;
+        } else if self.rep_end != 0 && jumped.is_none() && self.pc == self.rep_end {
             // fell off the end of a rep block: count down, loop or finish
             let remaining = match self.rep_reg {
                 Some(r) => {
@@ -3905,6 +3932,15 @@ impl Cpu {
                 self.rep_end = 0;
             }
         }
+    }
+
+    /// Has the branch just taken from `at` (pc: where it went) left the rep loop in progress?
+    /// Only a branch from inside the block whose target is the block's own end (`finish`'s
+    /// comment says why). `finish` and, after a compiled prefix inside a rep loop, `run_fast`
+    /// both ask this, so the interpreter and the native JIT keep the one rule.
+    #[inline]
+    fn rep_own_exit(&self, at: u32) -> bool {
+        self.rep_end != 0 && self.pc == self.rep_end && self.rep_start <= at && at < self.rep_end
     }
 }
 
@@ -4062,7 +4098,9 @@ fn decode_any(win: u64, pc: u32) -> Result<fm1_isa::Instruction, fm1_isa::Decode
         Err(_) if matches!(win & 0xffff, 0xe1c4 | 0xf1c4) && win & 0x0e00_0000 == 0 => {
             raw(if win & 0xffff == 0xf1c4 { &ROT_PAIR_CRAW } else { &ROT_CRAW })
         }
-        Err(e) => Err(e),
+        // Preserve every corpus class and raw fallback, including unsupported
+        // classes. Only a genuine decode miss reaches the secondary table.
+        Err(e) => pi32v2_exec::decode(win, pc).ok_or(e),
     }
 }
 
@@ -5058,6 +5096,39 @@ mod tests {
         let mut cpu = Cpu::new(0);
         cpu.step(&mut ram).unwrap();
         assert_eq!(cpu.pc, 4); // 2 + 2
+    }
+
+    /// `rep 8 2 { nop; nop; nop; goto 0 }` (`30 81` + `00 00` x3 + `04 80`, bytes lifted from a
+    /// real build's disassembly): the block's own branch to its end leaves the rep after one
+    /// pass, and rep_end is cleared (stuck non-zero, irq_ready() would never pass again).
+    #[test]
+    fn a_rep_blocks_own_branch_to_its_end_finishes_the_rep() {
+        let code = [0x30u8, 0x81, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x80];
+        let mut ram = FlatRam::new(code.to_vec());
+        let mut cpu = Cpu::new(0);
+        for _ in 0..5 {
+            cpu.step(&mut ram).unwrap();
+        }
+        assert_eq!(cpu.pc, 10, "the block's own goto leaves the rep after one pass (3 nops + the branch)");
+        assert_eq!(cpu.rep_end, 0, "stuck non-zero: irq_ready() would never pass again");
+    }
+
+    /// compiler-rt's `__sync_fetch_and_or_4` prologue, bytes as linked into a pi32v2 build:
+    /// `rep 8 2 { r3 = icfg; cli; goto 0 }`. r3 must hold icfg as it was *before* the cli
+    /// (global enable, bit 9, set), or the function's closing `icfg = r3` leaves interrupts off.
+    #[test]
+    fn an_atomic_prologue_saves_icfg_before_its_cli() {
+        let code = [0x30u8, 0x81, 0x64, 0xe0, 0x00, 0x3b, 0x60, 0x00, 0x04, 0x80];
+        let mut ram = FlatRam::new(code.to_vec());
+        let mut cpu = Cpu::new(0);
+        cpu.ie = true;
+        for _ in 0..4 {
+            cpu.step(&mut ram).unwrap();
+        }
+        assert_eq!(cpu.pc, 10);
+        assert_eq!(cpu.rep_end, 0);
+        assert!(!cpu.ie, "the cli ran");
+        assert_ne!(cpu.regs[3] & 0x200, 0, "r3 saved icfg with the global enable still set");
     }
 
     #[test]
@@ -7215,6 +7286,17 @@ mod tests {
         xip
     }
 
+    /// `clocked_loop(false)` with a forward branch in the middle of the loop: at 6
+    /// `60 ff 01 00 01 00` if ((r0 & 0x1) == 0) goto +2, over the nop at 0xc to the one at 0xe
+    /// (taken every other round, as r0 counts). Its target can be where a rep loop ends, reached
+    /// by a jump from inside the loop and not by falling there (`Cpu::rep_own_exit`).
+    #[cfg(native_jit)]
+    fn clocked_loop_forward() -> Vec<u8> {
+        let mut xip = clocked_loop(false);
+        xip[6..12].copy_from_slice(&[0x60, 0xff, 0x01, 0x00, 0x01, 0x00]);
+        xip
+    }
+
     /// (irq pending from the start, the store's target: RAM or a peripheral, the peripheral
     /// makes the next tick due)
     #[cfg(native_jit)]
@@ -7254,7 +7336,9 @@ mod tests {
     #[cfg(native_jit)]
     #[test]
     fn compiled_prefixes_inside_constructs_match_the_careful_path() {
-        let xip = clocked_loop(true);
+        // (the loop with its backward goto; and with a forward branch too, which can land where a
+        // rep loop ends)
+        let programs = [clocked_loop(true), clocked_loop_forward()];
         let before = |cpu: &mut Cpu, round: u32, x: u64| {
             if cpu.pair_pending.is_none() && round % 7 == 0 {
                 cpu.regs[0] = round & 0x3ff;
@@ -7278,18 +7362,60 @@ mod tests {
                 (cpu.rep_start, cpu.rep_end, cpu.rep_reg, cpu.rep_count) = (cpu.pc, at(x >> 8), None, 1 + (x >> 24) as u32 % 4);
             }
         };
-        for setup in CLOCKED_SETUPS {
-            let mut inside = 0;
-            for seed in 1..=12u64 {
-                let (want, got) = (drive_clocked(&xip, false, setup, seed, &before), drive_clocked(&xip, true, setup, seed, &before));
-                inside += got.5;
-                for (i, (w, g)) in want.0.iter().zip(&got.0).enumerate() {
-                    assert_eq!(w, g, "call {i} ({setup:?}, seed {seed})");
+        for (p, xip) in programs.iter().enumerate() {
+            for setup in CLOCKED_SETUPS {
+                let mut inside = 0;
+                for seed in 1..=12u64 {
+                    let (want, got) = (drive_clocked(xip, false, setup, seed, &before), drive_clocked(xip, true, setup, seed, &before));
+                    inside += got.5;
+                    for (i, (w, g)) in want.0.iter().zip(&got.0).enumerate() {
+                        assert_eq!(w, g, "call {i} (program {p}, {setup:?}, seed {seed})");
+                    }
+                    assert_eq!((want.1, &want.2, want.3), (got.1, &got.2, got.3), "program {p}, {setup:?}, seed {seed}");
                 }
-                assert_eq!((want.1, &want.2, want.3), (got.1, &got.2, got.3));
+                assert!(inside > 5000, "compiled code ran {inside} instructions inside (program {p}, {setup:?})");
             }
-            assert!(inside > 5000, "compiled code ran {inside} instructions inside ({setup:?})");
         }
+    }
+
+    /// A rep loop whose body branches to the loop's end from its middle, through `run_fast` with
+    /// the native JIT on: `30 81` rep 8 2 { `60 ff 01 00 01 00` if ((r0 & 0x1) == 0) goto +2
+    /// (the loop's end); `80 07` r0 += 1 }; `80 07` r0 += 1; `ff ea f8 ff` goto the rep. The compiled
+    /// prefix of the branch ends before the loop's end (`prefix_inside` lets it run) and its
+    /// taken branch leaves the loop as `finish` leaves it (`rep_own_exit`): no rep loop in
+    /// progress when the rep comes round again, and the same state as `step` alone.
+    #[cfg(native_jit)]
+    #[test]
+    fn a_compiled_branch_to_a_rep_loops_end_leaves_the_loop() {
+        let mut xip = vec![0u8; 0x100];
+        xip[..16].copy_from_slice(&[0x30, 0x81, 0x60, 0xff, 0x01, 0x00, 0x01, 0x00, 0x80, 0x07, 0x80, 0x07, 0xff, 0xea, 0xf8, 0xff]);
+        let run = |jit: bool| {
+            let mut bus = Clocked { ram: vec![0; 0x1000], xip: xip.clone(), cycles: 0, next_due: u64::MAX, irq: false, due_on_mmio: false, writes: 0 };
+            let mut cpu = Cpu::new(0x0200_0000);
+            (cpu.jit_on, cpu.profile) = (jit, true);
+            let mut inside = 0;
+            for lap in 0..200 {
+                assert_eq!(cpu.pc, 0x0200_0000, "lap {lap}");
+                assert_eq!(cpu.rep_end, 0, "lap {lap}: the rep loop before is still in progress");
+                // the rep, then the rest of the lap: the body once or twice, the add, the goto
+                cpu.step(&mut bus).unwrap();
+                while cpu.pc != 0x0200_0000 {
+                    let (rep, compiled) = (cpu.rep_end != 0, cpu.jit_insns);
+                    if cpu.run_fast(&mut bus, 8).unwrap().0 == 0 {
+                        cpu.step(&mut bus).unwrap();
+                    }
+                    if rep {
+                        inside += cpu.jit_insns - compiled;
+                    }
+                }
+            }
+            (cpu.regs, cpu.insn_count, inside)
+        };
+        let (want, got) = (run(false), run(true));
+        // (r0: even, the branch leaves at once; odd, the body runs on, the count goes round)
+        assert_eq!(want.0[0], 399);
+        assert!(got.2 > 100, "compiled code ran {} instructions inside the rep loop", got.2);
+        assert_eq!((want.0, want.1), (got.0, got.1));
     }
 
     /// A core whose JIT the host refused (`Cpu::jit_refused`) asks for no other and runs
@@ -7799,6 +7925,7 @@ pub struct LineX {
 fn route_of(insn: &Instruction, alu4: &Option<Alu4>, bittest: &Option<BitTest>) -> u16 {
     let name = insn.entry.name;
     match name {
+            _ if name.starts_with("pi:") => ROUTE_PI,
             // `[++R=R]` / `[R++=R]`, the table's classes too (one executed `h[r9++=r0] = r0.h`
             // as an immediate increment); before route 19, whose `++=` test would take it so
             _ if insn.entry.len == 4 && idx_inc(insn.raw).is_some() => 32,
@@ -7924,6 +8051,7 @@ fn sreg_list_mask(list: &str) -> Option<u16> {
 /// The route of the generic, syntax-keyed executor (`exec_syntax`).
 const ROUTE_SYNTAX: u16 = 30;
 const ROUTE_FPU: u16 = 31;
+const ROUTE_PI: u16 = 42;
 
 #[derive(Clone, Copy, Debug)]
 enum Base { Reg(u8), Sp }

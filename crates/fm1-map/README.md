@@ -55,7 +55,7 @@ scale played from the bottom jumps. *MIDI IN* and *auto* play every note at its 
 | knob 8 (CC 77) | MASTER (volume) |
 | pads bank A, top row | FX, ENV, LFO, GLO |
 | pads bank A, bottom row | PLAY, REC, SEQ, ARP |
-| pads bank B, top row | SCL, EDIT, SAVE, HOME |
+| pads bank B, top row | SEL, EDIT, SAVE, HOME |
 | pads bank B, bottom row | OCT−, OCT+, keys mode, record |
 | keys | *auto*: MIDI IN at their own pitch, on channel 1 as played (SLOOP's selected track: `--midi-ch 16`, or the plugin's MIDI channel 16); the panel's keys while a function pad is held |
 | joystick, sustain | the firmware's MIDI IN |
@@ -87,7 +87,7 @@ to `relative` in the profile (if they turn the wrong way or jump, try `relative-
 ```
 
 - `src`: `ch` (1–16, left out: any), and one of `note`, `notes` [lo, hi], `cc`, `bend`.
-- `to`: a button (`OCT-` `OCT+` `FX` `SCL` `ENV` `LFO` `EDIT` `GLO` `HOME` `SAVE` `ARP` `SEQ`
+- `to`: a button (`OCT-` `OCT+` `FX` `SEL` `ENV` `LFO` `EDIT` `GLO` `HOME` `SAVE` `ARP` `SEQ`
   `PLAY` `REC`), an encoder (`SELECT` `PRESETS` `ALGORITHM` `KNOB1`–`KNOB4`), `MASTER`, `keys`
   (a key zone), `key:C4` (one key), `midi` (to MIDI IN), `ignore`, or the front end's own
   `keys-mode`, `record`, `labels`.
