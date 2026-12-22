@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Replay pi32v2-isa's CC0 FM-1 captures on the fallback decoder (Python 3.11+).
+"""Replay pi32v2-isa's CC0 FM-1 captures on the table, corpus and raw decoders (Python 3.11+).
 
 With the checkout at gen_pi32v2.REV:
     python3 tools/pi32v2_cases.py ../pi32v2-isa > /tmp/fm1.cases
     FM1_CASES=/tmp/fm1.cases cargo test -p fm1-core --test pi32v2 -- --nocapture
 
-The small checked-in fixtures are selected lines of this output. No vendor
+pi32v2.cases and pi32v2-corpus.cases contain selected lines of this output. No vendor
 tools, generated expectations or Python imports from the checkout are needed.
 """
 import json

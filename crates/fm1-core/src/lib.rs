@@ -573,6 +573,35 @@ impl Cpu {
         self.fetch_at(bus, self.pc)
     }
 
+    /// Select the executor before computing pair boundaries or flag liveness.
+    fn predecode(&self, insn: Instruction) -> (Instruction, Pre) {
+        let alu4 = if insn.entry.len == 4 { decode_alu4(insn.raw) } else { None };
+        let bittest = if insn.entry.name.starts_with("if") { decode_bittest(insn.raw, insn.entry.len) } else { None };
+        let route = route_of(&insn, &alu4, &bittest);
+        let syntax = canon_syntax(insn.entry);
+        let mut fast = if route == ROUTE_SYNTAX { fast_of(&insn, syntax) } else { fast_raw(route, &insn, &alu4, &bittest) };
+        if route == ROUTE_SYNTAX && syntax == "R = cnum" {
+            // the core number is fixed per core, and so is this core's cache
+            if let Some(sl) = insn.entry.slots.first() {
+                fast = Some(Fast::MovI { d: (sl.value(insn.raw) as u8) & 15, v: self.core_id });
+            }
+        }
+        // A corpus class can identify the word without an executor for it.
+        // Leave the decoder name, raw routes and micro-ops alone. Cache the
+        // table operands and pair bit only for the remaining 4-byte forms.
+        let fallback = if route == ROUTE_SYNTAX && fast.is_none() && insn.entry.len == 4 {
+            pi32v2_exec::decode(insn.raw, insn.addr).filter(|pi| pi.entry.len == insn.entry.len)
+        } else {
+            None
+        };
+        let (syntax, route, insn) = match fallback {
+            Some(pi) => (canon_syntax(pi.entry), ROUTE_PI, pi),
+            None => (syntax, route, insn),
+        };
+        let pair_head = insn.entry.syntax.trim_end().ends_with('#');
+        (insn, Pre { route, fast, alu4, bittest, pair_head, syntax })
+    }
+
     fn fetch_at<B: Bus>(&mut self, bus: &mut B, pc: u32) -> Result<usize, CoreError> {
         if self.icache.is_empty() {
             self.icache = vec![Line::EMPTY; ICACHE_LINES];
@@ -597,28 +626,11 @@ impl Cpu {
         }
         self.decodes += 1;
         let insn = decode_any(win, pc).map_err(CoreError::Decode)?;
-        // Keep the corpus class for disassembly. On execution its four carry
-        // rotate classes need the same operands and handler as the other counts.
-        let insn = match insn.entry.name {
-            "r_mov_r_ltcgt_i" | "r_mov_r_ltcgt_i_l4" | "r_mov_r_ltcgt_r" | "r15_r14_ltcge_i" =>
-                pi32v2_exec::decode(win, pc).unwrap_or(insn),
-            _ => insn,
-        };
-        let alu4 = if insn.entry.len == 4 { decode_alu4(insn.raw) } else { None };
-        let bittest = if insn.entry.name.starts_with("if") { decode_bittest(insn.raw, insn.entry.len) } else { None };
-        let route = route_of(&insn, &alu4, &bittest);
-        let syntax = canon_syntax(insn.entry);
-        let mut fast = if route == ROUTE_SYNTAX { fast_of(&insn, syntax) } else { fast_raw(route, &insn, &alu4, &bittest) };
-        if route == ROUTE_SYNTAX && syntax == "R = cnum" {
-            // the core number is fixed per core, and so is this core's cache
-            if let Some(sl) = insn.entry.slots.first() {
-                fast = Some(Fast::MovI { d: (sl.value(insn.raw) as u8) & 15, v: self.core_id });
-            }
-        }
+        let (insn, mut pre) = self.predecode(insn);
         // (in RAM too: the block ends come from the following instructions, and RAM blocks are
         // checked against memory before each entry; code that rewrote only an if-block's body
         // in place, keeping its head, would go unnoticed by `step`'s line cache)
-        if route == 14 {
+        if pre.route == 14 {
             if let Some(blk) = decode_if_block(insn.raw) {
                 let next_pc = pc + insn.entry.len as u32;
                 let then_end = self.block_end(bus, next_pc, blk.then_units);
@@ -626,16 +638,15 @@ impl Cpu {
                 let (rk, rv) = rhs_kind(blk.rhs);
                 let (td, ed) = (then_end.wrapping_sub(next_pc), else_end.wrapping_sub(then_end));
                 if td <= 0xffff && ed <= 0xffff {
-                    fast = Some(Fast::IfBlk {
+                    pre.fast = Some(Fast::IfBlk {
                         a: blk.reg as u8, rk, fam: blk.fam as u8, alt: blk.alt,
                         has_else: blk.else_units > 0, rv, then_d: td as u16, else_d: ed as u16,
                     });
                 }
             }
         }
-        let pair_head = insn.entry.syntax.trim_end().ends_with('#');
-        let pre = Pre { route, fast, alu4, bittest, pair_head, syntax };
-        let fast = fast.map(Fast::specialise);
+        let pair_head = pre.pair_head;
+        let fast = pre.fast.map(Fast::specialise);
         // (a predicated block without an else part is a conditional jump: no careful path)
         let flags_live = fast.is_some_and(|f| f.sets_flags()) && flags_read_later(bus, pc + insn.entry.len as u32);
         let careful = pair_head || matches!(fast, Some(Fast::IfBlk { has_else: true, .. })) || flags_live;
@@ -3030,6 +3041,13 @@ impl Cpu {
             let hi = bus.fetch32(pc + 4) as u64;
             let Ok(insn) = decode_any((hi << 32) | lo, pc) else { return pc };
             pc += insn.entry.len as u32;
+            // A fitted comparison class can cover both an e5 word and its
+            // f5 parallel head without a trailing # in the corpus syntax.
+            let insn = if insn.entry.len == 4 && insn.raw & 0xf000 == 0xf000 {
+                self.predecode(insn).0
+            } else {
+                insn
+            };
             if insn.entry.syntax.trim_end().ends_with('#') {
                 // a dual-issue pair (`x #` + the next instruction) is one unit
                 // (memset at 0x02042f0e: `{ r2 -= 1 #; b[r3++=1] = r1; goto }` = 2 units)
@@ -5184,6 +5202,39 @@ mod tests {
         assert_eq!(cpu.rets, 6);
         assert_eq!(cpu.pc, (6i64 + (-4171104i64)) as u32);
     }
+    #[test]
+    fn corpus_fallback_preserves_existing_executors() {
+        let mut cpu = Cpu::new(0);
+        let mut ram = FlatRam::new(vec![0; 0x1000]);
+        for e in fm1_isa::ISA {
+            if e.len != 4 { continue; }
+            for &word in e.samples {
+                let Ok(insn) = decode_any(word, 0) else { continue };
+                if insn.entry.name.starts_with("pi:") { continue; }
+                let (_, pre) = cpu.predecode(insn.clone());
+                if pre.route != ROUTE_PI { continue; }
+                // A new syntax executor should take precedence over a table handler.
+                assert!(matches!(cpu.exec_syntax(&mut ram, &insn, 4), Ok(None)),
+                    "existing executor for {word:x} {}", insn.entry.name);
+            }
+        }
+    }
+
+    #[test]
+    fn corpus_comparison_head_counts_as_one_unit_with_its_load() {
+        let mut cpu = Cpu::new(0);
+        let mut ram = FlatRam::new(vec![0; 0x100]);
+        // r_mov_any_r_lt_r_v omits the # on this corpus word.
+        ram.write32(0, 0x4143_f53b);
+        ram.write16(4, 0x6230);
+        assert_eq!(cpu.block_end(&mut ram, 0, 1), 6);
+        cpu.step(&mut ram).unwrap();
+        assert!(cpu.pair_pending.is_some());
+        cpu.step(&mut ram).unwrap();
+        assert_eq!(cpu.pc, 6);
+        assert!(cpu.pair_pending.is_none());
+    }
+
     #[test]
     fn unsupported_class_halts() {
         // `a0 00` = swi 0 — no semantics yet; must halt, not nop-slide

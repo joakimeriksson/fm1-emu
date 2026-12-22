@@ -42,12 +42,20 @@ fn hardware() {
     let extra = std::env::var("FM1_CASES")
         .ok()
         .map(|p| std::fs::read_to_string(p).unwrap());
+    let saved = include_str!("pi32v2.cases");
+    let corpus = include_str!("pi32v2-corpus.cases");
+    let forms: std::collections::BTreeSet<_> = saved
+        .lines()
+        .map(|line| line.split_whitespace().nth(1).unwrap())
+        .collect();
     let mut cpu = Cpu::new(0);
     let mut count = 0;
-    for line in extra
-        .as_deref()
-        .unwrap_or(include_str!("pi32v2.cases"))
+    let cases = extra.as_deref().unwrap_or(saved);
+    let overlap = if extra.is_none() { corpus } else { "" };
+    for (line, corpus_hit) in cases
         .lines()
+        .map(|l| (l, false))
+        .chain(overlap.lines().map(|l| (l, true)))
     {
         let t: Vec<_> = line.split_whitespace().collect();
         let pc = hex(t[3]);
@@ -56,16 +64,31 @@ fn hardware() {
             mem.write8(pc + (i / 2) as u32, hex(&t[2][i..i + 2]) as u8);
         }
         let win = mem.read32(pc) as u64 | (mem.read32(pc + 4) as u64) << 32;
-        let name = decode_info(win, pc).and_then(|(_, name)| name.strip_prefix("pi:"));
-        if t[1] == "rmw.and.invr" {
-            // Same captures, now handled by the raw memory micro-op.
-            assert!(name.is_none(), "{line}");
-        } else {
-            if extra.is_some() && name.is_none() {
-                continue;
-            }
-            assert_eq!(name, Some(t[1]), "{line}");
+        let decoded = decode_info(win, pc);
+        // Keep every table hit. Also replay the same captured forms when
+        // their operands select a corpus class or a raw decoder.
+        if extra.is_some()
+            && !forms.contains(t[1])
+            && !decoded.is_some_and(|(_, name)| name.starts_with("pi:"))
+        {
+            continue;
         }
+        let name = decoded.expect(line).1;
+        if corpus_hit {
+            assert_eq!(
+                fm1_isa::decode_win_cached(win, pc).unwrap().entry.name,
+                name,
+                "{line}"
+            );
+        } else if extra.is_none() {
+            if t[1] == "rmw.and.invr" {
+                assert!(!name.starts_with("pi:"), "{line}");
+            } else {
+                assert_eq!(name.strip_prefix("pi:"), Some(t[1]), "{line}");
+            }
+        }
+        let form = fm1_isa::pi32v2_table::decode(win).unwrap();
+        assert_eq!(form.entry.name.strip_prefix("pi:"), Some(t[1]), "{line}");
         cpu.pc = pc;
         cpu.flags = hex(t[5]);
         cpu.regs = std::array::from_fn(|i| hex(t[7 + i]));
