@@ -549,12 +549,11 @@ const I64_SHR_U: u8 = 0x88;
 const I64_CONST: u8 = 0x42;
 const I64_EQZ: u8 = 0x50;
 const I64_NE: u8 = 0x52;
-const I64_LOAD: u8 = 0x29;
-const I64_STORE: u8 = 0x37;
 const I64_ADD: u8 = 0x7c;
 const I64_SUB: u8 = 0x7d;
 const I64_MUL: u8 = 0x7e;
 const I64_SHL: u8 = 0x86;
+const I64_OR: u8 = 0x84;
 const I64_SHR_S: u8 = 0x87;
 const I64_EXTEND_I32_S: u8 = 0xac;
 const I64_EXTEND_I32_U: u8 = 0xad;
@@ -611,6 +610,9 @@ const L_FB: u32 = 13;
 const L_STOPI: u32 = 14;
 /// the guest registers held (`Gen::held`)
 const L_REG: u32 = 15;
+/// `Ctx::brk` as the last helper left it: 0 past a check, so an op that stayed in RAM goes by the
+/// next one without a look.
+const L_BRK: u32 = 32;
 
 fn off_reg(r: u8) -> u32 {
     (offset_of!(Cpu, regs) + 4 * (r & 15) as usize) as u32
@@ -680,14 +682,24 @@ struct Gen<'a> {
     stops: bool,
     /// record the exit reason and the memory paths (`Jit::profile`)
     prof: bool,
-    /// guest registers whose value a local (`L_REG` + r) holds here (a bit each). Memory always has
-    /// it too: a store goes to both, so an exit or a helper finds the registers there, and a read
-    /// after it needs no load (which would wait for that store: audio code feeds one op's result
-    /// straight into the next).
-    held: u16,
+    /// Where the guest registers are: a local each (`L_REG` + r). `back` (a region that loops):
+    /// all through the module, the ones it uses (`used`, a bit each) loaded as it is entered
+    /// (`finish`); one written (`wrote`) goes to its local alone, and to memory at the way out, the
+    /// one place every exit goes through; an op of the executor's gets its registers stored before
+    /// and loaded after. Else (one that is soon left again: a load and a store of each on every
+    /// way through would cost more than they save; and core 1's code, whose checks of a runner's
+    /// stop look at memory) from their first use in a block to its end (`held`), a store going to
+    /// memory too.
+    back: bool,
+    /// (bit 16: sp)
+    used: u32,
+    wrote: u32,
+    held: u32,
     /// the ifs open where the block's straight line runs: code inside another one may not run,
-    /// so what it loads is not held after it (`u32::MAX`: not in a block's ops, nothing is held)
+    /// so what it loads is not held after it
     line: u32,
+    /// the block being emitted is a wasm loop of its own (it branches to itself)
+    own_loop: bool,
 }
 
 impl Gen<'_> {
@@ -718,30 +730,82 @@ impl Gen<'_> {
     }
     /// an access to a field of the Cpu (its address on the stack)
     fn mem_op(&mut self, op: u8, align: u32, off: u32) {
-        // (a store to a guest register: its local too)
-        let r = off.wrapping_sub(off_reg(0)) / 4;
-        if op == I32_STORE && r < 16 {
+        // (a store to a guest register: to its local, `back`)
+        let r = if off == off_sp() { 16 } else { off.wrapping_sub(off_reg(0)) / 4 };
+        if op == I32_STORE && r <= 16 {
+            self.used |= 1 << r;
+            self.wrote |= 1 << r;
+            if self.back {
+                self.set(L_REG + r);
+                self.op(DROP); // (the Cpu's address)
+                return;
+            }
             self.tee(L_REG + r);
             if self.nest == self.line {
                 self.held |= 1 << r;
             }
-        } else if op == I64_STORE && r < 16 {
-            self.held &= !(3 << r);
         }
         self.raw_mem_op(op, align, off);
     }
     /// push the guest register r
     fn ld_reg(&mut self, r: u8) {
-        let r = r & 15;
-        if self.held >> r & 1 != 0 {
-            return self.get(L_REG + r as u32);
+        self.ld_held(r as u32 & 15, off_reg(r));
+    }
+    /// push register r (16: sp), at `off` in the Cpu
+    fn ld_held(&mut self, r: u32, off: u32) {
+        self.used |= 1 << r;
+        if self.back || self.held >> r & 1 != 0 {
+            return self.get(L_REG + r);
         }
         self.get(L_CPU);
-        self.mem_op(I32_LOAD, 2, off_reg(r));
+        self.raw_mem_op(I32_LOAD, 2, off);
         if self.nest == self.line {
-            self.tee(L_REG + r as u32);
+            self.tee(L_REG + r);
             self.held |= 1 << r;
         }
+    }
+    /// The registers of `mask`: their locals to memory, or from it.
+    fn regs(&mut self, mask: u32, store: bool) {
+        for r in (0..17u8).filter(|r| mask >> r & 1 != 0) {
+            let off = if r == 16 { off_sp() } else { off_reg(r) };
+            self.get(L_CPU);
+            if store {
+                self.get(L_REG + r as u32);
+                self.raw_mem_op(I32_STORE, 2, off);
+            } else {
+                self.raw_mem_op(I32_LOAD, 2, off);
+                self.set(L_REG + r as u32);
+            }
+        }
+    }
+    /// Leave: with the instructions done, on the stack.
+    fn leave(&mut self) {
+        if !self.back {
+            return self.op(RETURN);
+        }
+        // to the end of the block around it all (`finish`): past the loop
+        self.set(L_DONE);
+        self.op(BR);
+        uleb(&mut self.c, (self.n - self.cur + self.nest) as u64);
+    }
+    /// The module around the code emitted (a loop that never falls through): the registers it
+    /// uses loaded before it and, `back`, the ones it writes stored on the way out.
+    fn finish(mut self) -> Vec<u8> {
+        let code = std::mem::take(&mut self.c);
+        if self.back {
+            self.regs(self.used, false);
+        }
+        self.op(BLOCK);
+        self.op(VOID);
+        self.c.extend_from_slice(&code);
+        self.op(0x00); // unreachable
+        self.op(END);
+        if self.back {
+            self.regs(self.wrote, true);
+        }
+        self.get(L_DONE);
+        self.op(END);
+        module(&self.c)
     }
     /// guest register d = local l
     fn st_reg_from(&mut self, d: u8, l: u32) {
@@ -750,6 +814,9 @@ impl Gen<'_> {
         self.mem_op(I32_STORE, 2, off_reg(d));
     }
     fn ld_field(&mut self, off: u32) {
+        if off == off_sp() {
+            return self.ld_held(16, off);
+        }
         self.get(L_CPU);
         self.mem_op(I32_LOAD, 2, off);
     }
@@ -772,13 +839,13 @@ impl Gen<'_> {
         self.i32c(pc);
         self.mem_op(I32_STORE, 2, off_pc());
         self.done_plus(count);
-        self.op(RETURN);
+        self.leave();
     }
     /// leave with pc = local l
     fn exit_local(&mut self, l: u32, count: u32) {
         self.st_field_from(off_pc(), l);
         self.done_plus(count);
-        self.op(RETURN);
+        self.leave();
     }
     /// continue at the pc in local l (a return, a pc popped, a table branch, a helper's jump):
     /// the region's block there, found in its table, else back to Rust. (Every such jump used
@@ -823,7 +890,12 @@ impl Gen<'_> {
         };
         self.done_plus(count);
         self.set(L_DONE);
-        if last && self.nest == 0 && k == self.cur + 1 {
+        if last && self.nest == self.own_loop as u32 && k == self.cur + 1 {
+            return;
+        }
+        if k == self.cur && self.own_loop {
+            self.op(BR);
+            uleb(&mut self.c, self.nest as u64 - 1);
             return;
         }
         if k > self.cur {
@@ -894,10 +966,13 @@ impl Gen<'_> {
     fn idx(&mut self, i: u32) {
         self.done_plus(i);
     }
-    /// call one of the module's imported helpers (`module`: functions 0..3)
+    /// call one of the module's imported helpers (`module`: functions 0..3); L_BRK after it
     fn call(&mut self, f: u32) {
         self.op(CALL);
         uleb(&mut self.c, f as u64);
+        self.get(L_CTX);
+        self.raw_mem_op(I32_LOAD, 2, OFF_BRK);
+        self.set(L_BRK);
     }
     /// Before instruction `ins` of a block with probe points, at pc: if that is the stop (`L_STOPI`),
     /// the runner's checks between its calls, as at a block's entry: the registers and sp as when
@@ -958,8 +1033,7 @@ impl Gen<'_> {
     /// After an op that may have called the bus: leave if the next tick is due (and, between a
     /// glued pair's two instructions, keep interrupts back until the second has run).
     fn check_brk(&mut self, next_pc: u32, count: u32, hold: bool) {
-        self.get(L_CTX);
-        self.raw_mem_op(I32_LOAD, 2, OFF_BRK);
+        self.get(L_BRK);
         self.if_();
         if hold {
             self.get(L_CPU);
@@ -986,6 +1060,8 @@ impl Gen<'_> {
             None => self.exit_imm(next_pc, count),
         }
         self.end();
+        self.i32c(0);
+        self.set(L_BRK);
     }
 
     /// After a swapped pair: leave if the next tick is due (or code was written) or an interrupt
@@ -993,10 +1069,9 @@ impl Gen<'_> {
     /// `Ctx::irq` is set (none pending, known since the last helper).
     fn pair_end(&mut self, next_pc: u32, count: u32) {
         static PAIR_END: Fast = Fast::Swap { idx: 0 };
-        for off in [OFF_BRK, OFF_IRQ] {
-            self.get(L_CTX);
-            self.raw_mem_op(I32_LOAD, 2, off);
-        }
+        self.get(L_CTX);
+        self.raw_mem_op(I32_LOAD, 2, OFF_IRQ);
+        self.get(L_BRK);
         self.op(I32_OR);
         self.if_();
         self.get(L_CTX);
@@ -1017,8 +1092,27 @@ impl Gen<'_> {
     }
     /// push the register pair p, 64 bits (the low register at the lower address)
     fn ld_pair(&mut self, p: u8) {
-        self.get(L_CPU);
-        self.mem_op(I64_LOAD, 2, off_reg(2 * p));
+        self.ld_reg(2 * p);
+        self.op(I64_EXTEND_I32_U);
+        self.ld_reg(2 * p + 1);
+        self.op(I64_EXTEND_I32_U);
+        self.i64c(32);
+        self.op(I64_SHL);
+        self.op(I64_OR);
+    }
+    /// the register pair p = the 64 bits on the stack
+    fn st_pair(&mut self, p: u8) {
+        self.set(L_OPRES);
+        for (r, shift) in [(2 * p, 0), (2 * p + 1, 32)] {
+            self.get(L_CPU);
+            self.get(L_OPRES);
+            if shift != 0 {
+                self.i64c(shift);
+                self.op(I64_SHR_U);
+            }
+            self.op(I32_WRAP_I64);
+            self.mem_op(I32_STORE, 2, off_reg(r));
+        }
     }
     /// local val = local a + local b + the carry on the stack (0 or 1); `flags`: and cpu.flags
     /// from it, `add_flags`'s (N 8, Z 4, C 2, V 1)
@@ -1196,6 +1290,23 @@ impl Gen<'_> {
         }
     }
 
+    /// A window a power of two long at a multiple of that (the RAM: 1 MiB at 0x01c00000): local
+    /// off = the address's offset in it, and on the stack whether it lies inside and aligned
+    /// (one that is not goes to the bus, which knows). False: another window, nothing done.
+    fn one_test(&mut self, base: u32, len: u32, w: u8) -> bool {
+        if !len.is_power_of_two() || len < 4096 || !base.is_multiple_of(len) {
+            return false;
+        }
+        self.get(L_ADDR);
+        self.i32c(base);
+        self.op(I32_XOR);
+        self.tee(L_OFF);
+        self.i32c(!(len - 1) | (w as u32 - 1));
+        self.op(I32_AND);
+        self.op(I32_EQZ);
+        true
+    }
+
     /// local val = load(w, signed) at guest address local addr: inline RAM / XIP (the Soc's fast
     /// paths: the word or halfword must lie inside), else the bus.
     fn load(&mut self, w: u8, signed: bool, idx: u32) {
@@ -1209,6 +1320,15 @@ impl Gen<'_> {
         };
         let align = match w { 4 => 2, 2 => 1, _ => 0 };
         for (gbase, len, host) in [(mem.ram_base, mem.ram_len, mem.ram as u32), (mem.xip_base, mem.xip_len, mem.xip as u32)] {
+            if self.one_test(gbase, len, w) {
+                self.if_();
+                self.count(if gbase == mem.ram_base { 0 } else { 1 });
+                self.get(L_OFF);
+                self.raw_mem_op(ld, align, host);
+                self.set(L_VAL);
+                self.op(ELSE);
+                continue;
+            }
             self.get(L_ADDR);
             self.i32c(gbase);
             self.op(I32_SUB);
@@ -1225,7 +1345,7 @@ impl Gen<'_> {
             self.if_();
             self.count(if gbase == mem.ram_base { 0 } else { 1 });
             self.get(L_OFF);
-            self.mem_op(ld, align, host);
+            self.raw_mem_op(ld, align, host);
             self.set(L_VAL);
             self.op(ELSE);
         }
@@ -1249,20 +1369,22 @@ impl Gen<'_> {
     /// store to a word of RAM code: the bus counts it, see `Bus::code_writes`).
     fn store(&mut self, w: u8, idx: u32) {
         let mem = *self.mem;
-        self.get(L_ADDR);
-        self.i32c(mem.ram_base);
-        self.op(I32_SUB);
-        self.tee(L_OFF);
-        // (RAM shorter than the access: none of it inline, as `load`)
-        self.i32c(mem.ram_len.saturating_sub(w as u32));
-        self.op(if mem.ram_len < w as u32 { I32_LT_U } else { I32_LE_U });
-        if w == 2 {
-            // an odd halfword goes the Soc's merging way
+        if !self.one_test(mem.ram_base, mem.ram_len, w) {
             self.get(L_ADDR);
-            self.i32c(1);
-            self.op(I32_AND);
-            self.op(I32_EQZ);
-            self.op(I32_AND);
+            self.i32c(mem.ram_base);
+            self.op(I32_SUB);
+            self.tee(L_OFF);
+            // (RAM shorter than the access: none of it inline, as `load`)
+            self.i32c(mem.ram_len.saturating_sub(w as u32));
+            self.op(if mem.ram_len < w as u32 { I32_LT_U } else { I32_LE_U });
+            if w == 2 {
+                // an odd halfword goes the Soc's merging way
+                self.get(L_ADDR);
+                self.i32c(1);
+                self.op(I32_AND);
+                self.op(I32_EQZ);
+                self.op(I32_AND);
+            }
         }
         self.if_();
         if mem.ram_code.is_null() {
@@ -1273,7 +1395,7 @@ impl Gen<'_> {
             self.get(L_OFF);
             self.i32c(2);
             self.op(I32_SHR_U);
-            self.mem_op(I32_LOAD8_U, 0, mem.ram_code as u32);
+            self.raw_mem_op(I32_LOAD8_U, 0, mem.ram_code as u32);
             self.op(I32_EQZ);
         }
         self.if_();
@@ -1345,8 +1467,12 @@ fn compile<B: Bus>(blocks: &[(usize, u32, Vec<crate::BOp>)], swaps: &[(Fast, Fas
         nest: 0,
         stops,
         prof,
+        back: !stops && blocks.iter().any(|b| loops(b.1, &b.2)),
+        used: 0,
+        wrote: 0,
         held: 0,
-        line: u32::MAX,
+        line: 0,
+        own_loop: false,
     };
     // loop { block_{n-1} { .. block_0 { br_table cur } code_0 } code_1 .. } code_{n-1} }: a br
     // to depth k from the innermost block lands on code_k; code_k reaches the loop through the
@@ -1370,12 +1496,34 @@ fn compile<B: Bus>(blocks: &[(usize, u32, Vec<crate::BOp>)], swaps: &[(Fast, Fas
         g.op(END);
         g.cur = k as u32;
         g.nest = 0;
+        g.own_loop = branch_to(ops) == Some(*pc0);
+        if g.own_loop {
+            g.op(LOOP);
+            g.op(VOID);
+            g.nest = 1;
+        }
+        (g.line, g.held) = (g.nest, 0);
         block::<B>(&mut g, *pc0, ops);
+        if g.own_loop {
+            g.end(); // (off its end: into the next block's code)
+        }
     }
     g.op(END); // loop
-    g.op(0x00); // unreachable: every block's code leaves or branches
-    g.op(END);
-    module(&g.c)
+    g.finish()
+}
+
+/// Where the branch that ends a block from pc0 may go (a call: None, it comes back).
+fn branch_to(ops: &[crate::BOp]) -> Option<u32> {
+    match ops.last()?.fast {
+        Fast::BrI { target, .. } | Fast::BrIEq { target, .. } | Fast::BrINe { target, .. } | Fast::BrR { target, .. }
+        | Fast::BitBr { target, .. } | Fast::DecBr { target, .. } | Fast::Goto { target } => Some(target),
+        _ => None,
+    }
+}
+
+/// Does the block end in a branch back, to its own start or before it: a loop?
+fn loops(pc0: u32, ops: &[crate::BOp]) -> bool {
+    branch_to(ops).is_some_and(|t| t == pc0)
 }
 
 /// The code of one block of a region.
@@ -1416,7 +1564,7 @@ fn block<B: Bus>(g: &mut Gen<'_>, pc0: u32, ops: &[crate::BOp]) {
         g.op(I32_EQ);
         g.if_();
         for r in 0..16u8 {
-            g.ld_reg(r);
+            g.ld_field(off_reg(r));
             g.ld_field(off_probe(r as u32));
             g.op(I32_EQ);
             if r > 0 {
@@ -1490,7 +1638,6 @@ fn block_ops<B: Bus>(g: &mut Gen<'_>, pc0: u32, ops: &[crate::BOp], probe: bool,
     let mut pc = pc0;
     let mut ended = false;
     let mut last_bus = false;
-    (g.held, g.line) = (0, g.nest);
     let total = insns(ops);
     let mut done = 0u32;
     // each op with the pc and index of its instruction; a swapped pair as its two, the second
@@ -2432,7 +2579,6 @@ fn block_ops<B: Bus>(g: &mut Gen<'_>, pc0: u32, ops: &[crate::BOp], probe: bool,
         // fell off the end of the prefix
         g.goto(pc, total, true);
     }
-    (g.held, g.line) = (0, u32::MAX);
     last_bus
 }
 
@@ -2456,7 +2602,7 @@ fn insns(ops: &[crate::BOp]) -> u32 {
 fn compile_rep<B: Bus>(ops: &[crate::BOp], swaps: &[(Fast, Fast, u8)], pc0: u32, mem: &JitMem, prof: bool) -> Vec<u8> {
     let total = insns(ops);
     let end = pc0 + ops.iter().map(|o| o.len as u32).sum::<u32>();
-    let mut g = Gen { c: Vec::with_capacity(64 * ops.len()), mem, swaps, index: Default::default(), table: None, pred: None, cur: 0, n: 1, nest: 0, stops: false, prof, held: 0, line: u32::MAX };
+    let mut g = Gen { c: Vec::with_capacity(64 * ops.len()), mem, swaps, index: Default::default(), table: None, pred: None, cur: 0, n: 1, nest: 0, stops: false, prof, back: true, used: 0, wrote: 0, held: 0, line: 0, own_loop: false };
     g.op(LOOP);
     g.op(VOID);
     g.done_plus(total);
@@ -2487,9 +2633,7 @@ fn compile_rep<B: Bus>(ops: &[crate::BOp], swaps: &[(Fast, Fast, u8)], pc0: u32,
     g.op(BR);
     uleb(&mut g.c, 0);
     g.op(END);
-    g.op(0x00);
-    g.op(END);
-    module(&g.c)
+    g.finish()
 }
 
 /// An op whose flags a later instruction reads (`BOp::flags`): the adds and subtracts here, anything
@@ -2550,7 +2694,6 @@ fn pair_op(g: &mut Gen<'_>, raw: u32) -> bool {
     match raw & 0xff {
         0xf8 | 0xfc | 0xfe => {
             let ext = if (raw >> 28) & 1 != 0 { I64_EXTEND_I32_S } else { I64_EXTEND_I32_U };
-            g.get(L_CPU);
             if raw & 0xff != 0xf8 {
                 g.ld_pair(p);
             }
@@ -2564,15 +2707,14 @@ fn pair_op(g: &mut Gen<'_>, raw: u32) -> bool {
                 0xfc => g.op(I64_ADD),
                 _ => g.op(I64_SUB),
             }
-            g.mem_op(I64_STORE, 2, off_reg(2 * p));
+            g.st_pair(p);
         }
         // (a count of 0 is 64, op 1 the saturating shift: the executor's)
         0xd0 if n != 0 && (raw >> 26) & 3 != 1 => {
-            g.get(L_CPU);
             g.ld_pair(p);
             g.i64c(n as i64);
             g.op(match (raw >> 26) & 3 { 0 => I64_SHL, 2 => I64_SHR_U, _ => I64_SHR_S });
-            g.mem_op(I64_STORE, 2, off_reg(2 * p));
+            g.st_pair(p);
         }
         0xde => {
             // the pair shifted and saturated into one register
@@ -2610,13 +2752,27 @@ fn pair_op(g: &mut Gen<'_>, raw: u32) -> bool {
 /// An op through the interpreter's executor (`h_op`), its flags set; true: it may have used the bus.
 fn exec_op(g: &mut Gen<'_>, other: Fast, idx: u32, next_pc: u32, count: u32) -> bool {
     let p: &'static Fast = Box::leak(Box::new(other));
+    // (one it writes is stored before too: it may leave it as it is)
+    // (sp too: `regs_rw` does not tell)
+    let (reads, writes) = other.regs_rw().map_or((u32::MAX, u32::MAX), |(r, w)| (r as u32 | 1 << 16, w as u32 | 1 << 16));
+    let (reads, writes) = (reads & 0x1_ffff, writes & 0x1_ffff);
+    if g.back {
+        g.regs(reads | writes, true);
+    }
+    g.used |= reads | writes;
+    g.wrote |= writes;
     g.get(L_CTX);
     g.i32c(p as *const Fast as u32);
     g.idx(idx);
     g.i32c(next_pc);
     g.call(F_OP);
-    g.held = 0; // (it may have changed any)
-    g.c.push(LOCAL_TEE);
+    g.c.push(LOCAL_SET);
+    uleb(&mut g.c, L_OPRES as u64);
+    if g.back {
+        g.regs(writes, false);
+    }
+    g.held &= !writes;
+    g.c.push(LOCAL_GET);
     uleb(&mut g.c, L_OPRES as u64);
     g.c.push(I64_CONST);
     sleb(&mut g.c, 32);
@@ -3052,9 +3208,9 @@ fn module(body: &[u8]) -> Vec<u8> {
     ex.extend_from_slice(&[0x00, F_RUN as u8]);
     section(&mut m, 7, &ex);
     // code: locals a, b, addr, val, off, done, cur (i32), the op result (i64), fa, fb (f32),
-    // the probe points' stop, the 16 guest registers (i32)
+    // the probe points' stop, the 16 guest registers and sp, brk (i32)
     let mut f = Vec::new();
-    f.extend_from_slice(&[4, 7, T_I32, 1, T_I64, 2, T_F32, 17, T_I32]);
+    f.extend_from_slice(&[4, 7, T_I32, 1, T_I64, 2, T_F32, 19, T_I32]);
     f.extend_from_slice(body);
     let mut code = Vec::new();
     uleb(&mut code, 1);
