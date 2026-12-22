@@ -156,6 +156,7 @@ fn nz(f: u32, x: u64, bits: u32) -> u32 {
 // Selection has no side effects. An unmodelled first match stays a decode error.
 type Handler = fn(&mut X, &Ops, &mut dyn Bus);
 
+mod dsp;
 mod multiply;
 
 fn handler(base: usize) -> Option<Handler> {
@@ -250,7 +251,7 @@ fn handler(base: usize) -> Option<Handler> {
             let src = if o.v(b'm') != 0 { s >> 16 } else { s & 0xffff };
             x.wh(o.r(b'r'), o.high(b'n'), src);
         },
-        _ => return multiply::handler(base),
+        _ => return multiply::handler(base).or_else(|| dsp::handler(base)),
     })
 }
 
@@ -267,7 +268,16 @@ pub(super) fn decode(win: u64, addr: u32) -> Option<Instruction> {
 
 pub(super) fn writes_flags(insn: &Instruction) -> bool {
     let base = table::form_of(insn.entry).unwrap().base;
-    multiply::writes_carry(base)
+    matches!(
+        base,
+        id::SAT8_U_RHRH
+            | id::SAT8_S_RHRH
+            | id::SAT8_U_RR
+            | id::SAT8_S_RR
+            | id::XCHG_PR
+            | id::XCHG_PR_SAT
+            | id::XCHG_RRR_SAT
+    ) || multiply::writes_carry(base)
         || matches!(
             base,
             id::INSERT_RRRIIRII
