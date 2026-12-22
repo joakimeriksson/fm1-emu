@@ -3289,4 +3289,53 @@ mod tests {
         }
     }
 
+    /// The ops whose flags are read later (`BOp::flags`), and the saturating add and subtract
+    /// (route 39), against the executor: registers and flags, with every alias of the registers,
+    /// carry in set and clear, and the edges of the signed and unsigned ranges.
+    #[test]
+    fn flags_and_saturating_ops_match_the_executor() {
+        use crate::Op;
+        let mut seed = 0x1357_9bdf_2468_ace1u64;
+        let mut rnd = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed >> 16) as u32 };
+        let edges = [0u32, 1, 2, 31, 32, 0x7fff_ffff, 0x8000_0000, 0x8000_0001, 0xffff_ffff, 0xffff_fffe];
+        let (mut cases, all) = (vec![], [Op::Add, Op::Sub, Op::RSub, Op::Or, Op::Xor, Op::And, Op::AndNot, Op::Mul, Op::Shl, Op::Shr, Op::Sar]);
+        for (d, a, b) in [(0u8, 1u8, 2u8), (1, 1, 2), (2, 1, 2), (0, 1, 1), (1, 1, 1)] {
+            for &op in &all {
+                cases.push((Fast::Alu3 { d, a, b, op }, true));
+                cases.push((Fast::Alu2 { d, b, op }, true));
+                for rk in 0..3 { cases.push((Fast::A4 { d, s: a, op, rk, rv: if rk == 1 { 0x8000_0001 } else { b as u32 } }, true)); }
+                for v in [0, 1, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff] {
+                    cases.push((Fast::Alu3I { d, a, v, op }, true));
+                    cases.push((Fast::Alu2I { d, v, op }, true));
+                }
+            }
+            for v in [0, 1, 0x8000_0000, 0xffff_fffc] { cases.push((Fast::AddRI { d, s: a, v }, true)); }
+            for sub in [false, true] {
+                cases.push((Fast::AddC { d, a, b, sub }, true));
+                cases.push((Fast::AddC { d, a, b, sub }, false));
+                cases.push((Fast::Raw { route: 39, raw: (d as u32) << 28 | (b as u32) << 24 | (a as u32) << 20 | (sub as u32) << 19 }, false));
+            }
+        }
+        let mut bus = Memory::new();
+        let mem = bus.jit_mem().unwrap();
+        let mut jit = Jit::new(false).unwrap();
+        for (j, (fast, flags)) in cases.into_iter().enumerate() {
+            let code = hot(&mut jit, j, 0, &[BOp { flags, ..op(fast) }], &mem);
+            for i in 0..160 {
+                let mut cpu = Cpu::new(0);
+                for r in &mut cpu.regs { *r = rnd(); }
+                if i < 100 { (cpu.regs[1], cpu.regs[2]) = (edges[i / 10], edges[i % 10]); }
+                cpu.flags = rnd() & 15;
+                let mut want = Cpu::new(0);
+                (want.regs, want.flags) = (cpu.regs, cpu.flags);
+                let before = cpu.regs;
+                want.exec_fast(&mut Memory::new(), fast, 2);
+                assert_eq!(unsafe { run(code, &mut cpu, &mut bus, &mem, 0, 1, false) }.0, 1, "{fast:?}");
+                assert_eq!(cpu.regs, want.regs, "{fast:?} from {before:x?}");
+                if flags {
+                    assert_eq!(cpu.flags, want.flags, "{fast:?}'s flags from {before:x?}");
+                }
+            }
+        }
+    }
 }

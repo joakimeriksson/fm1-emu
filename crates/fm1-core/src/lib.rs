@@ -7615,6 +7615,37 @@ mod tests {
         assert_eq!((want.0, want.1), (got.0, got.1));
     }
 
+    /// A rep loop compiled whole (`Jit::rep_entry`) against the interpreter, on the clock: the
+    /// body from the loop's start to 0xe (a swapped pair whose store is to RAM or to a peripheral,
+    /// an add, nops), 1 to 32 laps, random budgets and tick deadlines, an interrupt pending or
+    /// raised by the store. The same calls, each stopping at the same instruction, and the same state.
+    #[cfg(native_jit)]
+    #[test]
+    fn a_rep_loop_compiled_whole_matches_the_interpreter() {
+        let xip = clocked_loop(false);
+        let before = |cpu: &mut Cpu, round: u32, x: u64| {
+            if cpu.pair_pending.is_none() && round % 7 == 0 {
+                cpu.regs[0] = round & 0x3ff;
+            }
+            if cpu.pc == 0x0200_0000 && cpu.rep_end == 0 && cpu.pair_pending.is_none() && cpu.hold_irq == 0 {
+                (cpu.rep_start, cpu.rep_end, cpu.rep_reg, cpu.rep_count) = (cpu.pc, 0x0200_000e, None, 1 + (x >> 24) as u32 % 32);
+            }
+        };
+        for setup in CLOCKED_SETUPS {
+            let mut inside = 0;
+            for seed in 1..=6u64 {
+                let (want, got) = (drive_clocked(&xip, false, setup, seed, &before), drive_clocked(&xip, true, setup, seed, &before));
+                inside += got.5;
+                for (i, (w, g)) in want.0.iter().zip(&got.0).enumerate() {
+                    assert_eq!(w, g, "call {i} ({setup:?}, seed {seed})");
+                }
+                assert_eq!((want.1, &want.2, want.3), (got.1, &got.2, got.3), "{setup:?}, seed {seed}");
+            }
+            // (compiled prefixes alone run 6,500 at most; whole loops are AArch64's code only)
+            assert!(inside > if cfg!(target_arch = "aarch64") { 8000 } else { 0 }, "{setup:?}: compiled code ran {inside} instructions inside the loop");
+        }
+    }
+
     /// A core whose JIT the host refused (`Cpu::jit_refused`) asks for no other and runs
     /// interpreted with `jit_on` set, to the interpreter's result. (That `jit::Jit::new` failing
     /// sets it is not run here: nothing on a test host refuses the mapping.)

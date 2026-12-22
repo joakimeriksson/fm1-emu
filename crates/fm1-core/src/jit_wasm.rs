@@ -2699,9 +2699,34 @@ pub fn int_selftest() -> u32 {
             ops.push(Fast::BitExt { d, s: a, p, l, signed: true });
             ops.push(Fast::BitIns { d, s: a, p, l });
         }
+        // the saturating add and subtract, add and subtract with carry
+        for sub in [false, true] {
+            ops.push(Fast::Raw { route: 39, raw: (d as u32) << 28 | (b as u32) << 24 | (a as u32) << 20 | (sub as u32) << 19 });
+            ops.push(Fast::AddC { d, a, b, sub });
+        }
     }
-    for fast in ops {
-        let bop = crate::BOp { fast, len: 2, careful: false, pair_head: false, glue: false, flags: false };
+    // the 64-bit pair ops (`pair_op`), in any registers
+    for low in [0xd0u32, 0xde, 0xf8, 0xfc, 0xfe] {
+        for _ in 0..12 {
+            ops.push(Fast::Raw { route: 21, raw: rnd() & 0xffff_0000 | 0xe100 | low });
+        }
+    }
+    let plain = ops.len();
+    // ops whose flags are read later (`flags_op`)
+    for (d, a, b) in [(0u8, 1u8, 2u8), (1, 1, 2), (0, 1, 1), (2, 1, 2)] {
+        for op in [Op::Add, Op::Sub, Op::And, Op::Shl] {
+            ops.push(Fast::Alu3 { d, a, b, op });
+            ops.push(Fast::Alu2 { d, b, op });
+            ops.push(Fast::Alu3I { d, a, v: 0x8000_0000, op });
+            ops.push(Fast::A4 { d, s: a, op, rk: 2, rv: b as u32 });
+        }
+        ops.push(Fast::AddRI { d, s: a, v: 0xffff_fffc });
+        ops.push(Fast::AddC { d, a, b, sub: false });
+        ops.push(Fast::AddC { d, a, b, sub: true });
+    }
+    for (o, fast) in ops.into_iter().enumerate() {
+        let flags = o >= plain;
+        let bop = crate::BOp { fast, len: 2, careful: false, pair_head: false, glue: false, flags };
         let m = compile::<NoBus>(&[(0, 0x0200_0000, vec![bop])], &[], &mem, false, false);
         let [r, w, o] = helpers::<NoBus>(false);
         // SAFETY: a plain byte slice; the host copies it before returning
@@ -2717,18 +2742,19 @@ pub fn int_selftest() -> u32 {
             cpu.regs[1] = x;
             cpu.regs[2] = y;
             let mut want = Cpu::new(0x0200_0000);
-            want.regs = cpu.regs;
+            cpu.flags = rnd() & 15;
+            (want.regs, want.flags) = (cpu.regs, cpu.flags);
             want.exec_fast(&mut bus, fast, 0x0200_0002);
             want.pc = 0x0200_0002;
             // SAFETY: `f` is the module just installed, built for NoBus
             let k = unsafe { run::<NoBus>(f, 0, &mut cpu, &mut bus, 0, 1 << 20, false) }.0;
-            if k != 1 || cpu.regs != want.regs || cpu.pc != want.pc {
+            if k != 1 || cpu.regs != want.regs || cpu.pc != want.pc || (flags && cpu.flags != want.flags) {
                 let d = match fast {
                     Fast::Un { d, .. } | Fast::Div { d, .. } | Fast::Alu3 { d, .. } | Fast::A4 { d, .. }
                     | Fast::BitExt { d, .. } | Fast::BitIns { d, .. } => d as usize,
                     _ => 0,
                 };
-                fail(format!("{fast:?}"), x, y, format!("ran {k}, r{d} {:08x}, the executor {:08x}", cpu.regs[d], want.regs[d]));
+                fail(format!("{fast:?}"), x, y, format!("ran {k}, r{d} {:08x} flags {:x}, the executor {:08x} {:x}", cpu.regs[d], cpu.flags, want.regs[d], want.flags));
             }
         }
     }
