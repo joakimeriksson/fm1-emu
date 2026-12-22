@@ -2696,6 +2696,9 @@ impl Cpu {
                 }
                 return Ok(Some(None));
             }
+            // LLVM's trap starts with 23 00. An FM-1 reports vector 1, EMU_MSG bit 1
+            // (pi32v2-isa hw/fm1-2026-10-24-app2). Only this encoding was measured.
+            "btbclr" if insn.raw as u16 == 0x0023 => return Ok(bus.illegal(self.core_id).then_some(None)),
             "ssync" | "btbclr" | "iflush [R]" | "flush [R]" | "flushinv [R]" => return Ok(Some(None)),
             // the carry, psr bit 1 (pi32v2-isa cc.set: only C changes)
             "cc = #i" => { self.flags = (self.flags & !F_C) | if v(self, 0)? != 0 { F_C } else { 0 }; return Ok(Some(None)); }
@@ -5291,6 +5294,21 @@ mod tests {
         match cpu.step(&mut ram) {
             Err(CoreError::Unsupported { name, .. }) => assert_eq!(name, "iff_pair_eq_ill"),
             other => panic!("expected Unsupported, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn btbclr_only_traps_on_the_measured_encoding() {
+        // The class has three variable bits. Keep the other seven as they were.
+        let mut cpu = Cpu::new(0);
+        let mut ram = FlatRam::new(vec![0x23, 0x00, 0xf7, 0x9f]); // LLVM trap, including its goto
+        assert!(matches!(cpu.step(&mut ram), Err(CoreError::Unsupported { name: "btbclr", .. })));
+        assert_eq!(cpu.pc, 0);
+        for bits in 1..8 {
+            ram.write16(0, 0x23 | (bits << 2));
+            cpu.pc = 0;
+            cpu.step(&mut ram).unwrap();
+            assert_eq!(cpu.pc, 2);
         }
     }
 
@@ -9109,6 +9127,7 @@ fn fast_of(insn: &Instruction, s: &'static str) -> Option<Fast> {
         "rti" => return Some(Fast::Rti),
         "R = R + R + c" => return Some(Fast::AddC { d: r(0)?, a: r(1)?, b: r(2)?, sub: false }),
         "R = R - R - !c" => return Some(Fast::AddC { d: r(0)?, a: r(1)?, b: r(2)?, sub: true }),
+        "btbclr" if insn.raw as u16 == 0x0023 => return None, // exec_syntax raises the exception
         "ssync" | "btbclr" | "iflush [R]" | "flush [R]" | "flushinv [R]" => return Some(Fast::Nop),
         "[R+#i] &= ~R" => return Some(Fast::MemA4 { b: r(0)?, off: v(1)? as i32, op: Op::AndNot, rk: 0, rv: r(2)? as u32 }),
         _ if s.starts_with("[--sp] = {") => {
