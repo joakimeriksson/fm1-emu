@@ -7240,6 +7240,27 @@ mod tests {
     }
 
     #[test]
+    fn strict_float_mac_costs_the_multiply_and_the_add_or_subtract() {
+        let mut cpu = Cpu::new(0);
+        let mut ram = FlatRam::new(vec![0; 8]);
+        let mut ticks = |word| {
+            ram.write32(0, word);
+            let slot = cpu.fetch(&mut ram).unwrap();
+            let line = cpu.icache[slot];
+            op_cost8(&line.fast.unwrap(), line.len, false, false)
+        };
+        // r1 = r1 * r2 (f), then r0 = r0 +/- r1 (f). Compare the arithmetic
+        // alone: a parallel load or store is charged separately.
+        let mul = ticks(0x1212_e53f);
+        let add = ticks(0x0100_e53f);
+        let sub = ticks(0x0101_e53f);
+        for head in [0xe53f, 0xf53f] {
+            assert_eq!(ticks(0x0217_0000 | head), mul + add); // r0 += r1 * r2 (f)
+            assert_eq!(ticks(0x0218_0000 | head), mul + sub); // r0 -= r1 * r2 (f)
+        }
+    }
+
+    #[test]
     fn strict_costs_of_a_swapped_pair_match_step() {
         // `cost_model`: a pair the block builder swaps (`Fast::Swap`) costs what its two
         // instructions cost stepped one at a time (once the head's class times two, or `_ => 5`)
@@ -8172,6 +8193,7 @@ impl Cond {
 /// multiply(-accumulate) ~3.2. `taken`: it left its fall-through; `back`: to a lower address. Not in
 /// it: XIP's cache (fm1_soc's `XipCache`) and load-use stalls.
 fn op_cost8(f: &Fast, len: u8, taken: bool, back: bool) -> u32 {
+    const FP_ARITH: u32 = 11;
     let br = if back { 38 } else { 52 };
     let mask = |m: u16| m.count_ones();
     let range = |n: u8| (n as u32).saturating_sub(3);       // {rN-r4}: N - 3 registers
@@ -8197,7 +8219,10 @@ fn op_cost8(f: &Fast, len: u8, taken: bool, back: bool) -> u32 {
         Fast::Goto { .. } | Fast::GotoR { .. } | Fast::Tb { .. } => if back { 38 } else { 42 },
         Fast::BrI { .. } | Fast::BrR { .. } | Fast::BrIEq { .. } | Fast::BrINe { .. } | Fast::BitBr { .. }
         | Fast::DecBr { .. } => if taken { br } else { 7 },
-        Fast::FOp { op: 0..=2, .. } => 11,
+        Fast::FOp { op: 0..=2, .. } => FP_ARITH,
+        // On AC791N, madd.f / msub.f take as long as mul.f then add.f / sub.f
+        // (pi32v2-isa hw/smk37-2026-12-10-fp-pairs). Keep the FM-1 clock scale.
+        Fast::FOp { op: 7 | 8, .. } => 2 * FP_ARITH,
         Fast::FOp { op: 3, .. } => 21,
         Fast::FOp { .. } => 9,
         // the 64-bit products and multiply-accumulates (`f8 e1` rP = rA * rB, `fc e1` +=, `fe e1` -=)
