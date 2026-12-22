@@ -130,6 +130,18 @@ impl Asm {
     pub fn sub(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.e(0x4b00_0000 | rm << 16 | rn << 5 | rd); }
     pub fn sub_lsl(&mut self, rd: Reg, rn: Reg, rm: Reg, sh: u32) { self.e(0x4b00_0000 | rm << 16 | sh << 10 | rn << 5 | rd); }
     pub fn subs(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.e(0x6b00_0000 | rm << 16 | rn << 5 | rd); }
+    pub fn adds(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.e(0x2b00_0000 | rm << 16 | rn << 5 | rd); }
+    pub fn adcs(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.e(0x3a00_0000 | rm << 16 | rn << 5 | rd); }
+    pub fn sbcs(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.e(0x7a00_0000 | rm << 16 | rn << 5 | rd); }
+    pub fn sub_x(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.e(0xcb00_0000 | rm << 16 | rn << 5 | rd); }
+    /// x(rt) = NZCV in bits 31..28
+    pub fn mrs_nzcv(&mut self, rt: Reg) { self.e(0xd53b_4200 | rt); }
+    pub fn msr_nzcv(&mut self, rt: Reg) { self.e(0xd51b_4200 | rt); }
+    /// w(rd) = w(rn) ^ 0x7fffffff
+    pub fn eor_mask31(&mut self, rd: Reg, rn: Reg) { self.e(0x5200_0000 | 30 << 10 | rn << 5 | rd); }
+    /// x(rn) against w(rm) sign- or zero-extended
+    pub fn cmp_x_sxtw(&mut self, rn: Reg, rm: Reg) { self.e(0xeb20_c000 | rm << 16 | rn << 5 | ZR); }
+    pub fn cmp_x_uxtw(&mut self, rn: Reg, rm: Reg) { self.e(0xeb20_4000 | rm << 16 | rn << 5 | ZR); }
     pub fn cmp(&mut self, rn: Reg, rm: Reg) { self.subs(ZR, rn, rm); }
     pub fn cmp_x(&mut self, rn: Reg, rm: Reg) { self.e(0xeb00_0000 | rm << 16 | rn << 5 | ZR); }
     pub fn neg(&mut self, rd: Reg, rm: Reg) { self.sub(rd, ZR, rm); }

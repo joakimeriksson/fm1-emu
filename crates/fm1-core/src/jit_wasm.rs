@@ -1215,6 +1215,8 @@ fn block_ops<B: Bus>(g: &mut Gen<'_>, pc0: u32, ops: &[crate::BOp], probe: bool)
         let count = idx + 1;
         let mut bus_used = false;
         match op.fast {
+            // its flags are read later: the interpreter's executor, which sets them
+            f if op.flags => bus_used = exec_op(g, f, idx, next_pc, count),
             Fast::Nop => {}
             Fast::MovI { d, v } => {
                 g.get(L_CPU);
@@ -2025,28 +2027,7 @@ fn block_ops<B: Bus>(g: &mut Gen<'_>, pc0: u32, ops: &[crate::BOp], probe: bool)
                 ended = true;
             }
             // ---- everything else: the interpreter's executor for this one op
-            other => {
-                let p: &'static Fast = Box::leak(Box::new(other));
-                g.get(L_CTX);
-                g.i32c(p as *const Fast as u32);
-                g.idx(idx);
-                g.i32c(next_pc);
-                g.call(F_OP);
-                g.c.push(LOCAL_TEE);
-                uleb(&mut g.c, L_OPRES as u64);
-                g.c.push(I64_CONST);
-                sleb(&mut g.c, 32);
-                g.op(I64_SHR_U);
-                g.op(I64_EQZ);
-                g.op(I32_EQZ);
-                g.if_();
-                g.get(L_OPRES);
-                g.op(I32_WRAP_I64);
-                g.set(L_VAL);
-                g.jump_local(L_VAL, count, 7);
-                g.end();
-                bus_used = true;
-            }
+            other => bus_used = exec_op(g, other, idx, next_pc, count),
         }
         if ended {
             break;
@@ -2074,6 +2055,30 @@ fn block_ops<B: Bus>(g: &mut Gen<'_>, pc0: u32, ops: &[crate::BOp], probe: bool)
         // fell off the end of the prefix
         g.goto(pc, ops.len() as u32, true);
     }
+}
+
+/// An op through the interpreter's executor (`h_op`), its flags set; true: it may have used the bus.
+fn exec_op(g: &mut Gen<'_>, other: Fast, idx: u32, next_pc: u32, count: u32) -> bool {
+    let p: &'static Fast = Box::leak(Box::new(other));
+    g.get(L_CTX);
+    g.i32c(p as *const Fast as u32);
+    g.idx(idx);
+    g.i32c(next_pc);
+    g.call(F_OP);
+    g.c.push(LOCAL_TEE);
+    uleb(&mut g.c, L_OPRES as u64);
+    g.c.push(I64_CONST);
+    sleb(&mut g.c, 32);
+    g.op(I64_SHR_U);
+    g.op(I64_EQZ);
+    g.op(I32_EQZ);
+    g.if_();
+    g.get(L_OPRES);
+    g.op(I32_WRAP_I64);
+    g.set(L_VAL);
+    g.jump_local(L_VAL, count, 7);
+    g.end();
+    true
 }
 
 /// The FPU ops `block` computes inline: the binary + - * / fmin fmax, the conversions ftoi /
@@ -2145,7 +2150,7 @@ pub fn int_selftest() -> u32 {
         }
     }
     for fast in ops {
-        let bop = crate::BOp { fast, len: 2, careful: false, pair_head: false, glue: false };
+        let bop = crate::BOp { fast, len: 2, careful: false, pair_head: false, glue: false, flags: false };
         let m = compile::<NoBus>(&[(0, 0x0200_0000, vec![bop])], &mem, false, false);
         let [r, w, o] = helpers::<NoBus>(false);
         // SAFETY: a plain byte slice; the host copies it before returning
@@ -2220,7 +2225,7 @@ pub fn fop_selftest() -> u32 {
     for op in (0..=0xffu8).filter(|&op| fop_inline(op)) {
         for (d, a, b) in [(0u8, 1u8, 2u8), (1, 1, 2), (0, 1, 1), (2, 1, 2)] {
             let fast = Fast::FOp { d, a, b, op };
-            let bop = crate::BOp { fast, len: 4, careful: false, pair_head: false, glue: false };
+            let bop = crate::BOp { fast, len: 4, careful: false, pair_head: false, glue: false, flags: false };
             // the instruction word (fm1-isa's fpu.rs): `3f e5 b2 b3`, binary b2 = a << 4 | op,
             // b3 = d << 4 | b; unary b2 = op, b3 = d << 4 | a
             let (b2, b3) = if op <= 6 { (a << 4 | op, d << 4 | b) } else { (op, d << 4 | a) };
@@ -2324,7 +2329,7 @@ fn exits_selftest() -> u32 {
             unsafe { SELFTEST_DETAIL += &format!("{what}\n"); }
         }
     };
-    let bop = |fast| crate::BOp { fast, len: 2, careful: false, pair_head: false, glue: false };
+    let bop = |fast| crate::BOp { fast, len: 2, careful: false, pair_head: false, glue: false, flags: false };
     let build = |blocks: &[(usize, u32, Vec<crate::BOp>)], mem: &JitMem| {
         let m = compile::<Probe>(blocks, mem, false, false);
         let [r, w, o] = helpers::<Probe>(false);

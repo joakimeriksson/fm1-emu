@@ -799,6 +799,33 @@ impl Cpu {
                 }
             }
             let limit = if stretch { bound } else { budget };
+            // at the start of a rep loop's body: the loop compiled whole (`Jit::rep_entry`), as
+            // many laps as fit; it leaves at a lap's start, inside one (a tick due), or done
+            #[cfg(native_jit)]
+            if careful && self.rep_end != 0 && pc == self.rep_start && self.jit_on && !outside && self.rep_reg.is_none() && self.only_construct() {
+                if let Some(mem) = jit_mem {
+                    let end = self.rep_end;
+                    let code = self.jit.as_mut().and_then(|j| j.rep_entry::<B>(id, &self.bops[start as usize..(start + len) as usize], &self.swaps, pc, end, &mem));
+                    if let Some(code) = code {
+                        let extra = if n == 0 { 0 } else { 1 };
+                        sync!();
+                        // SAFETY: code was compiled for this bus type and memory map
+                        let (k, _, _) = unsafe { jit::run(code, self, bus, &mem, extra, limit - n, true) };
+                        if self.profile { self.jit_entries += 1; self.jit_insns += k as u64; }
+                        if k > 0 {
+                            n += k;
+                            pc = self.pc;
+                            careful = self.rep_end != 0 || self.hold_irq != 0;
+                            if self.rep_end == 0 && bus.irq_pending() {
+                                // (as the careful path stops when its last lap ends the loop)
+                                self.insn_count += (n - synced) as u64;
+                                return Ok((n, false));
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
             // (careful: inside a then-part or a rep loop with nothing else in progress, where a
             // compiled prefix that cannot reach the construct's end still runs: `prefix_inside`)
             #[cfg(native_jit)]
@@ -1453,25 +1480,27 @@ impl Cpu {
             let slot = self.fetch_at(bus, p)?;
             let l = self.icache[slot];
             let Some(f) = l.fast else { break };
-            let mut op = BOp { fast: f, len: l.len, careful: l.careful, pair_head: l.pair_head, glue: false };
+            // (an op that is careful only for its flags runs plainly: the interpreter sets them
+            // always, and compiled code does for one marked `flags`)
+            let construct = |l: &Line| l.pair_head || matches!(l.fast, Some(Fast::IfBlk { has_else: true, .. }));
+            let mut op = BOp { fast: f, len: l.len, careful: construct(&l), pair_head: l.pair_head, glue: false, flags: l.flags_live };
             let q = p + l.len as u32;
             glued = false;
-            // (a head whose flags are read later keeps the careful path: the JITs do not set them)
-            if l.pair_head && !l.flags_live && !f.may_jump() && !matches!(f, Fast::IfBlk { .. }) && code(bus, q) {
+            if l.pair_head && !f.may_jump() && !matches!(f, Fast::IfBlk { .. }) && code(bus, q) {
                 let ts = self.fetch_at(bus, q)?;
                 let t = self.icache[ts];
-                if let (Some(tf), false, false) = (t.fast, t.pair_head, t.careful) {
+                if let (Some(tf), false, false) = (t.fast, t.pair_head, construct(&t)) {
                     if let (Some((_, hw)), Some((tr, tw))) = (f.regs_rw(), tf.regs_rw()) {
                         if hw & (tr | tw) == 0 && !matches!(tf, Fast::IfBlk { .. }) {
                             op.careful = false;
                             op.glue = true;
                             glued = true;
-                        } else if f.swappable_with(tf) {
+                        } else if !l.flags_live && !t.flags_live && f.swappable_with(tf) {
                             // the second reads what the head writes: one op for both, the
                             // second first (`exec_careful_op`; careful, the compilers keep away)
                             self.swaps.push((f, tf, l.len));
                             let idx = self.swaps.len() as u32 - 1;
-                            self.bops.push(BOp { fast: Fast::Swap { idx }, len: l.len + t.len, careful: true, pair_head: true, glue: false });
+                            self.bops.push(BOp { fast: Fast::Swap { idx }, len: l.len + t.len, careful: true, pair_head: true, glue: false, flags: false });
                             p = q + t.len as u32;
                             instructions += 2;
                             if tf.may_jump() {
@@ -2061,7 +2090,8 @@ impl Cpu {
         match f {
             Fast::SetIe { on: false } => self.ie = false,
             Fast::IcfgRd { d } => self.regs[(d & 15) as usize] = self.icfg(),
-            _ => unreachable!("exec_quiet: {f:?}"),
+            // (registers and flags only: no bus to reach)
+            _ => { self.exec_fast(&mut NoBus, f, 0); }
         }
     }
 
@@ -7840,6 +7870,9 @@ struct BOp {
     /// one after the other they give the pair's result, so the plain path (and compiled code)
     /// runs it like any op. The careful path still runs it as a pair (`pair_head` stays set).
     glue: bool,
+    /// a later instruction reads the flags this one sets (`Line::flags_live`): compiled code,
+    /// which drops an op's flags otherwise, sets them for this one.
+    flags: bool,
 }
 
 impl Fast {
@@ -7903,10 +7936,9 @@ impl Fast {
             // the 64-bit pair ops (`exec_raw`'s arm 21, whose forms these are): the pair at bits 29..31,
             // or the one register a pair is shifted into (`de` / `df`), from the pair at bits 21..23,
             // the registers at bits 20..23 and 24..27, or itself. With these a pair that has one as
-            // its head can be glued, and compiled code then runs it (SHRUB's filters and voices are
-            // such pairs, with a load or store after the head). Glued only: a pair op is never
-            // swapped, as head (`reg_only` has no `Raw`) or as tail (`reads_flags` holds for every
-            // `Raw`). A form not listed here has no registers, so its pair stays on the careful path
+            // its head can be glued, or swapped, and compiled code then runs it (SHRUB's filters and
+            // voices are such pairs, with a load or store after the head). A form not listed here
+            // has no registers, so its pair stays on the careful path
             Fast::Raw { route: 21, raw } => {
                 let (p, q, a, b) = (((raw >> 29) & 7) as u8, ((raw >> 21) & 7) as u8, (raw >> 20) as u8, (raw >> 24) as u8);
                 let pair = |p: u8| m(2 * p) | m(2 * p + 1);
@@ -7920,6 +7952,13 @@ impl Fast {
                     0xf6 => (pair(q) | m(b), pair(p)),
                     _ => return None,
                 }
+            }
+            // the other raw forms that work on registers only (`raw_reg_only`), d at bits 28..31:
+            // rev8 / rev16 / revs and sat16 (22, 34) from the register at 24..27, the saturating
+            // add and subtract (39) from those at 20..23 and 24..27, `Dsp`'s (41) from those and d
+            Fast::Raw { route, raw } if raw_reg_only(route, raw) => {
+                let (d, a, b) = ((raw >> 28) as u8, (raw >> 20) as u8, (raw >> 24) as u8);
+                (match route { 22 | 34 => m(b), 39 => m(a) | m(b), _ => m(a) | m(b) | m(d) }, m(d))
             }
             Fast::IfBlk { .. } | Fast::SetIe { .. } | Fast::IcfgWr { .. } | Fast::Raw { .. } | Fast::Swap { .. } => return None,
         })
@@ -7942,7 +7981,7 @@ impl Fast {
 
     /// Does this op work on registers only (no bus, sp, rets, special register or jump)?
     fn reg_only(&self) -> bool {
-        matches!(self, Fast::Mov { .. } | Fast::MovI { .. } | Fast::Alu3 { .. } | Fast::Alu3I { .. }
+        matches!(self, Fast::Raw { route, raw } if raw_reg_only(*route, *raw)) || matches!(self, Fast::Mov { .. } | Fast::MovI { .. } | Fast::Alu3 { .. } | Fast::Alu3I { .. }
             | Fast::Alu2 { .. } | Fast::Alu2I { .. } | Fast::A4 { .. } | Fast::AddRI { .. } | Fast::ShlI { .. }
             | Fast::SarI { .. } | Fast::Ext { .. } | Fast::BitExt { .. } | Fast::BitIns { .. } | Fast::Mov2 { .. }
             | Fast::Mov2I { .. } | Fast::Un { .. } | Fast::MinMax { .. } | Fast::FOp { .. } | Fast::AddC { .. })
@@ -7956,6 +7995,8 @@ impl Fast {
     /// new one has to say: `swappable_with` is only sound if this is right.
     fn sets_flags(&self) -> bool {
         match *self {
+            // (the saturating add and subtract set none)
+            Fast::Raw { route: 39, .. } => false,
             Fast::Alu3 { .. } | Fast::Alu3I { .. } | Fast::Alu2 { .. } | Fast::Alu2I { .. } | Fast::A4 { .. }
             | Fast::ShlI { .. } | Fast::SarI { .. } | Fast::Ext { .. } | Fast::BitExt { .. } | Fast::BitIns { .. } => true,
             Fast::AddRI { .. } | Fast::Raw { .. } | Fast::Swap { .. } | Fast::AddC { .. } => true,
@@ -7981,10 +8022,11 @@ impl Fast {
     }
 
     /// Does this op read the arithmetic flags? No micro-op does (`addc` / `subc` and `psr` reads
-    /// are `step`'s), but `Raw` and `Swap` may (neither is ever swapped). Every op is listed, as
+    /// are `step`'s), but `Raw` and `Swap` may (`Raw` but for its register forms, `raw_reg_only`; neither is ever swapped). Every op is listed, as
     /// for `sets_flags`, so a new one has to say.
     fn reads_flags(&self) -> bool {
         match *self {
+            Fast::Raw { route, raw } if raw_reg_only(route, raw) => false,
             Fast::Raw { .. } | Fast::Swap { .. } | Fast::AddC { .. } => true,
             Fast::PushSregs { mask } => mask & SREG_PSR != 0,
             Fast::PushRegs { .. } | Fast::PopRegs { .. } | Fast::PopSregs { .. } | Fast::Rti => false,
@@ -8005,10 +8047,11 @@ impl Fast {
     }
 
     /// Does this op touch only the CPU (no bus, no clock, no interrupt window) and never jump?
-    /// `cli` and `R = icfg`: compiled code calls `Cpu::exec_quiet` for them, not the executor.
+    /// `cli`, `R = icfg` and the register ops: compiled code calls `Cpu::exec_quiet` for them, not
+    /// the executor.
     #[cfg(native_jit)]
     fn quiet(&self) -> bool {
-        matches!(self, Fast::SetIe { on: false } | Fast::IcfgRd { .. })
+        matches!(self, Fast::SetIe { on: false } | Fast::IcfgRd { .. }) || self.reg_only()
     }
 
     /// May this op change pc to anything but the next instruction?
@@ -8504,6 +8547,31 @@ fn head_dest(insn: &Instruction, pre: &Pre) -> [(usize, u32); 2] {
 /// (popcnt, which writes nothing, excepted), 34 sat16, 39 the saturating add / subtract, 41 the
 /// DSP forms and 40 (one byte of it); for 21, the 64-bit pair ops, the pair at bits 29..31
 /// (`de` / `df`, a pair shifted into one register: bits 28..31).
+/// Is this raw form (`Cpu::exec_raw`) one that reads and writes only registers, and at most sets
+/// flags: the 64-bit pair ops `regs_rw` lists, rev8 / rev16 / revs (not popcnt, which writes
+/// nothing), sat16, the saturating add and subtract, `Dsp`'s?
+fn raw_reg_only(route: u8, raw: u32) -> bool {
+    match route {
+        21 => matches!(raw & 0xff, 0xd0 | 0xd4 | 0xd8 | 0xdc | 0xde | 0xdf | 0xf8 | 0xfc | 0xfe | 0xf6),
+        22 => (raw >> 22) & 3 != 3,
+        34 | 39 | 41 => true,
+        _ => false,
+    }
+}
+
+/// The bus of an op that uses none (`Cpu::exec_quiet`).
+#[cfg(native_jit)]
+struct NoBus;
+#[cfg(native_jit)]
+impl Bus for NoBus {
+    fn read8(&mut self, _: u32) -> u8 { unreachable!() }
+    fn read16(&mut self, _: u32) -> u16 { unreachable!() }
+    fn read32(&mut self, _: u32) -> u32 { unreachable!() }
+    fn write8(&mut self, _: u32, _: u8) { unreachable!() }
+    fn write16(&mut self, _: u32, _: u16) { unreachable!() }
+    fn write32(&mut self, _: u32, _: u32) { unreachable!() }
+}
+
 fn raw_dest(route: u8, raw: u64) -> [(usize, u32); 2] {
     let d = ((raw >> 28) & 0xf) as usize;
     let one = |m: u32| [(d, m), (0, 0)];
