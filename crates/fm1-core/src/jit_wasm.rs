@@ -73,10 +73,19 @@ pub struct Jit {
     /// compile the checks of a runner's stretch at each block's entry (`Cpu::stop_checks`:
     /// core 1, whose runner probes for polling loops)
     pub(crate) stops: bool,
+    /// per block that begins a rep loop's body: the loop compiled whole (`rep_entry`)
+    reps: std::collections::HashMap<usize, RepLoop>,
     /// Direct-mapped by pc: (pc, function, start index, region), what `lookup` found there last.
     /// Most regions end on a pc whose region is known, and `Cpu::run_fast` goes from region to
     /// region through this without a round of its loop.
     cache: Box<[(u32, u32, u32, u32)]>,
+}
+
+/// A rep loop's compiled body with its countdown (`Jit::rep_entry`), for the body that ends at `end`.
+#[derive(Clone, Copy)]
+struct RepLoop {
+    end: u32,
+    code: Entry,
 }
 
 /// Entries of `Jit::cache` (a power of two).
@@ -93,7 +102,7 @@ impl Jit {
     /// Here a region's helper calls count themselves when the core profiles as the region is
     /// compiled: `install`.)
     pub fn new(_profile: bool) -> Option<Jit> {
-        Some(Jit { state: Vec::new(), rinfo: Vec::new(), regions: 0, bytes: 0, bytes_max: 0, drops: 0, resets: 0, blocks: 0, stops: false, cache: vec![(0, 0, 0, 0); CACHE].into_boxed_slice() })
+        Some(Jit { state: Vec::new(), rinfo: Vec::new(), regions: 0, bytes: 0, bytes_max: 0, drops: 0, resets: 0, blocks: 0, stops: false, reps: Default::default(), cache: vec![(0, 0, 0, 0); CACHE].into_boxed_slice() })
     }
 
     fn at(&mut self, id: usize) -> &mut Entry {
@@ -142,9 +151,9 @@ impl Jit {
     /// Compile a region (blocks with their ids; the first is the hot one) and install it: every
     /// block not yet in a region gets this one. `ver`: the bus's count of code-word writes, its
     /// RAM blocks having just been found current. False: it could not be compiled.
-    pub(crate) fn install<B: Bus>(&mut self, blocks: &[(usize, u32, Vec<crate::BOp>)], mem: &JitMem, ver: u64, profile: bool) -> bool {
+    pub(crate) fn install<B: Bus>(&mut self, blocks: &[(usize, u32, Vec<crate::BOp>)], swaps: &[(Fast, Fast, u8)], mem: &JitMem, ver: u64, profile: bool) -> bool {
         COMPILE_BUDGET.fetch_sub(1, Ordering::Relaxed);
-        let m = compile::<B>(blocks, mem, self.stops, profile);
+        let m = compile::<B>(blocks, swaps, mem, self.stops, profile);
         let [r, w, o] = helpers::<B>(profile);
         // SAFETY: a plain byte slice; the host copies it before returning
         let f = unsafe { fm1_jit_compile(m.as_ptr(), m.len(), r, w, o) };
@@ -166,6 +175,51 @@ impl Jit {
         true
     }
 
+    /// The rep loop whose body begins at pc0, block `id` (`ops`: the block's), and ends at `end`,
+    /// compiled once it is hot (as `jit::Jit::rep_entry`): its function and region number (`ram`:
+    /// the block is over RAM, just found current, `ver` the count of code-word writes).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn rep_entry<B: Bus>(&mut self, id: usize, ops: &[crate::BOp], swaps: &[(Fast, Fast, u8)], pc0: u32, end: u32, mem: &JitMem, ver: u64, profile: bool) -> Option<(u32, u32)> {
+        let e = self.reps.entry(id).or_insert(RepLoop { end, code: Entry::Cold(0) });
+        if e.end != end {
+            *e = RepLoop { end, code: Entry::Cold(0) };
+        }
+        match &mut e.code {
+            Entry::In(f, _, r) => return Some((*f, *r)),
+            Entry::No => return None,
+            Entry::Cold(c) => {
+                *c += 1;
+                if *c < HOT || COMPILE_BUDGET.load(Ordering::Relaxed) == 0 {
+                    return None;
+                }
+            }
+        }
+        let mut pc = pc0;
+        let k = ops.iter().take_while(|o| { let go = pc < end; if go { pc += o.len as u32 }; go }).count();
+        let body = &ops[..k];
+        let plain = |o: &crate::BOp| match o.fast {
+            Fast::Swap { idx } => !swaps[idx as usize].1.may_jump(),
+            _ => !o.careful && !o.fast.may_jump(),
+        };
+        let mut code = Entry::No;
+        if k > 0 && pc == end && !body[k - 1].glue && body.iter().all(plain) {
+            COMPILE_BUDGET.fetch_sub(1, Ordering::Relaxed);
+            let m = compile_rep::<B>(body, swaps, pc0, mem, profile);
+            let [r, w, o] = helpers::<B>(profile);
+            // SAFETY: a plain byte slice; the host copies it before returning
+            let f = unsafe { fm1_jit_compile(m.as_ptr(), m.len(), r, w, o) };
+            if f != 0 {
+                self.regions += 1;
+                self.bytes += m.len();
+                let ram: Vec<usize> = if (0x0200_0000..0x0400_0000).contains(&pc0) { vec![] } else { vec![id] };
+                code = Entry::In(f, 0, self.rinfo.len() as u32);
+                self.rinfo.push((ram.into(), ver));
+            }
+        }
+        self.reps.insert(id, RepLoop { end, code });
+        match code { Entry::In(f, _, r) => Some((f, r)), _ => None }
+    }
+
     /// Region `r` ran from RAM that has changed: its blocks are hot again, to be compiled anew.
     pub(crate) fn drop_region(&mut self, r: u32) {
         self.drops += 1;
@@ -174,6 +228,7 @@ impl Jit {
                 *e = Entry::Cold(0);
             }
         }
+        self.reps.retain(|_, l| !matches!(l.code, Entry::In(_, _, q) if q == r));
         self.rinfo[r as usize].0 = Box::new([]);
         for e in self.cache.iter_mut().filter(|e| e.3 == r) {
             *e = (0, 0, 0, 0);
@@ -195,6 +250,7 @@ impl Jit {
         self.resets += 1;
         self.state.clear();
         self.rinfo.clear();
+        self.reps.clear();
         self.cache.fill((0, 0, 0, 0));
     }
 }
@@ -210,6 +266,10 @@ pub struct Ctx {
     synced: u32,
     /// the next tick is due: leave after this instruction
     brk: u32,
+    /// after a swapped pair: an interrupt is pending (0 no, 1 yes, 2 not known since a helper ran)
+    irq: u32,
+    /// it stopped after a swapped pair with an interrupt pending (`run_fast` stops there too)
+    stop: u32,
     /// left inside an if-else block's then-part: its skip (then end, else end, then start), for
     /// `run` to put in `Cpu::pred_skips` as the interpreter has it there (0: none)
     pred: [u32; 3],
@@ -219,16 +279,17 @@ pub struct Ctx {
     hist: [u32; 6],
 }
 
-/// Run compiled code: returns the instructions executed; cpu.pc is set. At most `cap`
+/// Run compiled code: returns the instructions executed, and whether it stopped after a swapped
+/// pair with an interrupt pending; cpu.pc is set. At most `cap`
 /// instructions, as far as whole blocks go (the caller's budget, as the interpreter keeps it).
 ///
 /// # Safety
 /// `f` and `start` must be a region's as `Jit::lookup` or `Jit::cached` gives them (or a module
 /// the host just installed), compiled for this bus type and memory map.
-pub(crate) unsafe fn run<B: Bus>(f: u32, start: u32, cpu: &mut Cpu, bus: &mut B, extra: u32, cap: u32) -> u32 {
+pub(crate) unsafe fn run<B: Bus>(f: u32, start: u32, cpu: &mut Cpu, bus: &mut B, extra: u32, cap: u32) -> (u32, bool) {
     // instructions this call may run: their ticks ((k - 1) + extra) must all fit tick_room
     let limit = (bus.tick_room() + 1).saturating_sub(extra as u64).min(1 << 30).min(cap as u64) as u32;
-    let mut ctx = Ctx { cpu: cpu as *mut Cpu, bus: bus as *mut B as *mut (), extra, synced: 0, brk: 0, pred: [0; 3], reason: 0, hist: [0; 6] };
+    let mut ctx = Ctx { cpu: cpu as *mut Cpu, bus: bus as *mut B as *mut (), extra, synced: 0, brk: 0, irq: 2, stop: 0, pred: [0; 3], reason: 0, hist: [0; 6] };
     // SAFETY: on wasm32 a function pointer is its index in the function table, where the host
     // installed this block's `run` with exactly this signature
     let code: extern "C" fn(*mut Cpu, *mut Ctx, u32, u32) -> u32 = unsafe { std::mem::transmute(f as usize) };
@@ -252,7 +313,7 @@ pub(crate) unsafe fn run<B: Bus>(f: u32, start: u32, cpu: &mut Cpu, bus: &mut B,
             bus.add_ticks((need - ctx.synced) as u64);
         }
     }
-    k
+    (k, ctx.stop != 0)
 }
 
 // ------------------------------------------------------------------ helpers called from generated code
@@ -280,6 +341,7 @@ extern "C" fn h_read<B: Bus>(ctx: *mut Ctx, addr: u32, idx: u32, w: u32) -> u32 
     let bus = unsafe { &mut *(ctx.bus as *mut B) };
     unsafe { sync(ctx, bus, idx) };
     stop_io(ctx);
+    ctx.irq = 2;
     let v = match w {
         1 => bus.read8(addr) as u32,
         2 => bus.read16(addr) as u32,
@@ -297,6 +359,7 @@ extern "C" fn h_write<B: Bus>(ctx: *mut Ctx, addr: u32, v: u32, idx: u32, w: u32
     let bus = unsafe { &mut *(ctx.bus as *mut B) };
     unsafe { sync(ctx, bus, idx) };
     stop_io(ctx);
+    ctx.irq = 2;
     let code = bus.code_writes();
     match w {
         1 => bus.write8(addr, v as u8),
@@ -318,8 +381,16 @@ extern "C" fn h_op<B: Bus, const PROF: bool>(ctx: *mut Ctx, op: *const Fast, idx
     let ctx = unsafe { &mut *ctx };
     let bus = unsafe { &mut *(ctx.bus as *mut B) };
     let cpu = unsafe { &mut *ctx.cpu };
+    if let Fast::Swap { .. } = unsafe { *op } {
+        // (`Gen::pair_end`: after a swapped pair, as jit.rs's `h_pair`: leave if the next tick is
+        // due, code was written or an interrupt is pending; the last stops `run_fast` too)
+        let p = bus.irq_pending();
+        (ctx.irq, ctx.stop) = (p as u32, p as u32);
+        return (ctx.brk != 0 || p) as u64;
+    }
     unsafe { sync(ctx, bus, idx) };
     stop_io(ctx);
+    ctx.irq = 2;
     if PROF {
         cpu.profile_helper(unsafe { &*op });
     }
@@ -419,6 +490,16 @@ const I32_WRAP_I64: u8 = 0xa7;
 const I64_SHR_U: u8 = 0x88;
 const I64_CONST: u8 = 0x42;
 const I64_EQZ: u8 = 0x50;
+const I64_NE: u8 = 0x52;
+const I64_LOAD: u8 = 0x29;
+const I64_STORE: u8 = 0x37;
+const I64_ADD: u8 = 0x7c;
+const I64_SUB: u8 = 0x7d;
+const I64_MUL: u8 = 0x7e;
+const I64_SHL: u8 = 0x86;
+const I64_SHR_S: u8 = 0x87;
+const I64_EXTEND_I32_S: u8 = 0xac;
+const I64_EXTEND_I32_U: u8 = 0xad;
 const F32_REINTERPRET_I32: u8 = 0xbe;
 const I32_REINTERPRET_F32: u8 = 0xbc;
 const SELECT: u8 = 0x1b;
@@ -480,6 +561,15 @@ fn off_sp() -> u32 {
 fn off_rets() -> u32 {
     offset_of!(Cpu, rets) as u32
 }
+fn off_flags() -> u32 {
+    offset_of!(Cpu, flags) as u32
+}
+fn off_rep_count() -> u32 {
+    offset_of!(Cpu, rep_count) as u32
+}
+fn off_rep_end() -> u32 {
+    offset_of!(Cpu, rep_end) as u32
+}
 fn off_pc() -> u32 {
     offset_of!(Cpu, pc) as u32
 }
@@ -496,6 +586,7 @@ fn off_hold() -> u32 {
     offset_of!(Cpu, hold_irq) as u32
 }
 const OFF_BRK: u32 = offset_of!(Ctx, brk) as u32;
+const OFF_IRQ: u32 = offset_of!(Ctx, irq) as u32;
 const OFF_PRED: u32 = offset_of!(Ctx, pred) as u32;
 const OFF_REASON: u32 = offset_of!(Ctx, reason) as u32;
 const OFF_HIST: u32 = offset_of!(Ctx, hist) as u32;
@@ -512,6 +603,8 @@ struct Gen<'a> {
     /// lengths all as constants in its code, so none of them may change, nor the memory move,
     /// while a Cpu with regions compiled on that bus runs on it
     mem: &'a JitMem,
+    /// `Cpu::swaps`: the pairs of the `Fast::Swap` ops
+    swaps: &'a [(Fast, Fast, u8)],
     /// the region's blocks by start pc -> index
     index: std::collections::HashMap<u32, u32>,
     /// the same as a table in memory for jumps to a pc known only at run time (`jump_local`):
@@ -804,6 +897,100 @@ impl Gen<'_> {
         self.end();
     }
 
+    /// After a swapped pair: leave if the next tick is due (or code was written) or an interrupt
+    /// is pending, as the careful path stops there. Nothing to call while neither `Ctx::brk` nor
+    /// `Ctx::irq` is set (none pending, known since the last helper).
+    fn pair_end(&mut self, next_pc: u32, count: u32) {
+        static PAIR_END: Fast = Fast::Swap { idx: 0 };
+        for off in [OFF_BRK, OFF_IRQ] {
+            self.get(L_CTX);
+            self.mem_op(I32_LOAD, 2, off);
+        }
+        self.op(I32_OR);
+        self.if_();
+        self.get(L_CTX);
+        self.i32c(&PAIR_END as *const Fast as u32);
+        self.i32c(0);
+        self.i32c(0);
+        self.call(F_OP);
+        self.op(I32_WRAP_I64);
+        self.if_();
+        self.reason(8);
+        self.exit_imm(next_pc, count);
+        self.end();
+        self.end();
+    }
+    fn i64c(&mut self, v: i64) {
+        self.op(I64_CONST);
+        sleb(&mut self.c, v);
+    }
+    /// push the register pair p, 64 bits (the low register at the lower address)
+    fn ld_pair(&mut self, p: u8) {
+        self.get(L_CPU);
+        self.mem_op(I64_LOAD, 2, off_reg(2 * p));
+    }
+    /// local val = local a + local b + the carry on the stack (0 or 1); `flags`: and cpu.flags
+    /// from it, `add_flags`'s (N 8, Z 4, C 2, V 1)
+    fn add_carry(&mut self, flags: bool) {
+        self.get(L_A);
+        self.get(L_B);
+        self.op(I32_ADD);
+        self.op(I32_ADD);
+        self.set(L_VAL);
+        if !flags {
+            return;
+        }
+        self.get(L_CPU);
+        // N
+        self.get(L_VAL);
+        self.i32c(31);
+        self.op(I32_SHR_U);
+        self.i32c(3);
+        self.op(I32_SHL);
+        // Z
+        self.get(L_VAL);
+        self.op(I32_EQZ);
+        self.i32c(2);
+        self.op(I32_SHL);
+        self.op(I32_OR);
+        // C: the carry out of bit 31, (a & b) | ((a | b) & !r)
+        self.get(L_A);
+        self.get(L_B);
+        self.op(I32_AND);
+        self.get(L_A);
+        self.get(L_B);
+        self.op(I32_OR);
+        self.get(L_VAL);
+        self.i32c(u32::MAX);
+        self.op(I32_XOR);
+        self.op(I32_AND);
+        self.op(I32_OR);
+        self.i32c(31);
+        self.op(I32_SHR_U);
+        self.i32c(1);
+        self.op(I32_SHL);
+        self.op(I32_OR);
+        // V
+        self.get(L_A);
+        self.get(L_VAL);
+        self.op(I32_XOR);
+        self.get(L_B);
+        self.get(L_VAL);
+        self.op(I32_XOR);
+        self.op(I32_AND);
+        self.i32c(31);
+        self.op(I32_SHR_U);
+        self.op(I32_OR);
+        self.mem_op(I32_STORE, 2, off_flags());
+    }
+    /// local b = !local b
+    fn not_b(&mut self) {
+        self.get(L_B);
+        self.i32c(u32::MAX);
+        self.op(I32_XOR);
+        self.set(L_B);
+    }
+
     /// push alu(op, local a, local b)
     fn alu(&mut self, op: Op) {
         match op {
@@ -1051,13 +1238,14 @@ fn helpers<B: Bus>(profile: bool) -> [u32; 3] {
     ]
 }
 
-/// The module for a region: blocks (id, start pc, plain micro-ops: none careful), the hot one
+/// The module for a region: blocks (id, start pc, plain micro-ops and swapped pairs), the hot one
 /// first.
-fn compile<B: Bus>(blocks: &[(usize, u32, Vec<crate::BOp>)], mem: &JitMem, stops: bool, prof: bool) -> Vec<u8> {
+fn compile<B: Bus>(blocks: &[(usize, u32, Vec<crate::BOp>)], swaps: &[(Fast, Fast, u8)], mem: &JitMem, stops: bool, prof: bool) -> Vec<u8> {
     let n = blocks.len() as u32;
     let mut g = Gen {
         c: Vec::with_capacity(64 * blocks.iter().map(|b| b.2.len()).sum::<usize>()),
         mem,
+        swaps,
         index: blocks.iter().enumerate().map(|(k, b)| (b.1, k as u32)).collect(),
         table: jump_table(blocks),
         pred: None,
@@ -1100,7 +1288,7 @@ fn compile<B: Bus>(blocks: &[(usize, u32, Vec<crate::BOp>)], mem: &JitMem, stops
 /// The code of one block of a region.
 fn block<B: Bus>(g: &mut Gen<'_>, pc0: u32, ops: &[crate::BOp]) {
     // the whole block must fit the call's limit, else back to Rust before running any of it
-    g.done_plus(ops.len() as u32);
+    g.done_plus(insns(ops));
     g.get(L_LIMIT);
     g.op(I32_GT_U);
     g.if_();
@@ -1189,10 +1377,10 @@ fn block<B: Bus>(g: &mut Gen<'_>, pc0: u32, ops: &[crate::BOp]) {
         // checks before each instruction after the first; the block as ever otherwise
         g.get(L_STOPI);
         g.if_();
-        block_ops::<B>(g, pc0, ops, true);
+        block_ops::<B>(g, pc0, ops, true, false);
         g.end();
     }
-    block_ops::<B>(g, pc0, ops, false);
+    block_ops::<B>(g, pc0, ops, false, false);
 }
 
 /// The longest block with probe points (`block`): each point is a test of every register, and
@@ -1203,11 +1391,32 @@ const PROBE_OPS: usize = 4;
 
 /// The ops of a block from pc0 and its way out; `probe`: with the runner's checks at the stop
 /// pc (`Gen::probe_point`) before each instruction after the first.
-fn block_ops<B: Bus>(g: &mut Gen<'_>, pc0: u32, ops: &[crate::BOp], probe: bool) {
+/// `rep`: a rep loop's body (`compile_rep`): no way out at its end, where the countdown comes; true
+/// says its last op may have used the bus, unlooked at.
+fn block_ops<B: Bus>(g: &mut Gen<'_>, pc0: u32, ops: &[crate::BOp], probe: bool, rep: bool) -> bool {
     let mut pc = pc0;
     let mut ended = false;
-    for (i, op) in ops.iter().enumerate() {
-        let idx = i as u32;
+    let mut last_bus = false;
+    let total = insns(ops);
+    let mut done = 0u32;
+    // each op with the pc and index of its instruction; a swapped pair as its two, the second
+    // first (the pair rule's result: jit.rs's `emit_ops`)
+    let steps: Vec<(crate::BOp, u32, u32, Pair)> = ops.iter().flat_map(|op| {
+        let (at, idx) = (pc, done);
+        pc += op.len as u32;
+        if let Fast::Swap { idx: s } = op.fast {
+            done += 2;
+            let (head, tail, hlen) = g.swaps[s as usize];
+            let part = |fast, len| crate::BOp { fast, len, careful: false, pair_head: false, glue: false, flags: false };
+            vec![(part(tail, op.len - hlen), at + hlen as u32, idx + 1, Pair::Second), (part(head, hlen), at, idx, Pair::Head(pc))]
+        } else {
+            done += 1;
+            vec![(*op, at, idx, Pair::No)]
+        }
+    }).collect();
+    for (op, at, idx, pair) in &steps {
+        let idx = *idx;
+        pc = *at;
         if probe && idx > 0 {
             g.probe_point(pc, idx);
         }
@@ -1216,8 +1425,40 @@ fn block_ops<B: Bus>(g: &mut Gen<'_>, pc0: u32, ops: &[crate::BOp], probe: bool)
         let mut bus_used = false;
         match op.fast {
             // its flags are read later: the interpreter's executor, which sets them
-            f if op.flags => bus_used = exec_op(g, f, idx, next_pc, count),
+            f if op.flags => bus_used = flags_op(g, f, idx, next_pc, count),
             Fast::Nop => {}
+            Fast::AddC { d, a, b, sub } => addc(g, d, a, b, sub, false),
+            // the saturating add and subtract: on overflow the end the first operand's sign is on
+            Fast::Raw { route: 39, raw } => {
+                let sub = raw & 0x8_0000 != 0;
+                g.ld_reg((raw >> 20) as u8 & 15);
+                g.set(L_A);
+                g.ld_reg((raw >> 24) as u8 & 15);
+                g.set(L_B);
+                g.get(L_A);
+                g.get(L_B);
+                g.op(if sub { I32_SUB } else { I32_ADD });
+                g.set(L_VAL);
+                g.get(L_CPU);
+                g.get(L_A);
+                g.i32c(31);
+                g.op(I32_SHR_S);
+                g.i32c(0x7fff_ffff);
+                g.op(I32_XOR);
+                g.get(L_VAL);
+                g.get(L_A);
+                g.get(L_VAL);
+                g.op(I32_XOR);
+                g.get(L_B);
+                g.get(if sub { L_A } else { L_VAL });
+                g.op(I32_XOR);
+                g.op(I32_AND);
+                g.i32c(0);
+                g.op(I32_LT_S);
+                g.op(SELECT);
+                g.mem_op(I32_STORE, 2, off_reg((raw >> 28) as u8));
+            }
+            Fast::Raw { route: 21, raw } if pair_op(g, raw) => {}
             Fast::MovI { d, v } => {
                 g.get(L_CPU);
                 g.i32c(v);
@@ -1955,7 +2196,7 @@ fn block_ops<B: Bus>(g: &mut Gen<'_>, pc0: u32, ops: &[crate::BOp], probe: bool)
                 g.if_();
                 g.goto(then_end, count, false);
                 g.end();
-                if i + 1 == ops.len() {
+                if count == total {
                     // an empty then-part
                     g.goto(else_end, count, true);
                     ended = true;
@@ -2032,7 +2273,28 @@ fn block_ops<B: Bus>(g: &mut Gen<'_>, pc0: u32, ops: &[crate::BOp], probe: bool)
         if ended {
             break;
         }
-        if bus_used && !op.fast.may_jump() {
+        match *pair {
+            Pair::Second => {
+                last_bus = bus_used;
+                pc = next_pc;
+                continue;
+            }
+            Pair::Head(end) => {
+                if rep {
+                    // (inside a rep loop nothing stops after a pair but a tick that is due)
+                    if last_bus && idx + 2 < total {
+                        g.check_brk(end, idx + 2, false);
+                    }
+                } else {
+                    g.pair_end(end, idx + 2);
+                }
+                pc = end;
+                continue;
+            }
+            Pair::No => {}
+        }
+        last_bus = bus_used;
+        if bus_used && !op.fast.may_jump() && !(rep && count == total) {
             g.check_brk(next_pc, count, op.glue);
         }
         pc = next_pc;
@@ -2051,10 +2313,182 @@ fn block_ops<B: Bus>(g: &mut Gen<'_>, pc0: u32, ops: &[crate::BOp], probe: bool)
             break;
         }
     }
-    if !ended {
+    if !ended && !rep {
         // fell off the end of the prefix
-        g.goto(pc, ops.len() as u32, true);
+        g.goto(pc, total, true);
     }
+    last_bus
+}
+
+/// A step of `block_ops`: an op, or an instruction of a swapped pair (the second runs first; the
+/// head with the pc after the pair).
+#[derive(Clone, Copy)]
+enum Pair {
+    No,
+    Second,
+    Head(u32),
+}
+
+/// Instructions in these ops (a swapped pair is two).
+fn insns(ops: &[crate::BOp]) -> u32 {
+    ops.iter().map(|o| if matches!(o.fast, Fast::Swap { .. }) { 2 } else { 1 }).sum()
+}
+
+/// The module for a rep loop whose body is `ops` from pc0 (`Jit::rep_entry`), entered at the body's
+/// start with the loop in progress: laps while they fit the limit, each counted down as `finish`
+/// does. It leaves inside a lap (a tick due), at a lap's start, or with the loop done.
+fn compile_rep<B: Bus>(ops: &[crate::BOp], swaps: &[(Fast, Fast, u8)], pc0: u32, mem: &JitMem, prof: bool) -> Vec<u8> {
+    let total = insns(ops);
+    let end = pc0 + ops.iter().map(|o| o.len as u32).sum::<u32>();
+    let mut g = Gen { c: Vec::with_capacity(64 * ops.len()), mem, swaps, index: Default::default(), table: None, pred: None, cur: 0, n: 1, nest: 0, stops: false, prof };
+    g.op(LOOP);
+    g.op(VOID);
+    g.done_plus(total);
+    g.get(L_LIMIT);
+    g.op(I32_GT_U);
+    g.if_();
+    g.reason(1);
+    g.exit_imm(pc0, 0);
+    g.end();
+    let last_bus = block_ops::<B>(&mut g, pc0, ops, false, true);
+    g.done_plus(total);
+    g.set(L_DONE);
+    g.get(L_CPU);
+    g.ld_field(off_rep_count());
+    g.i32c(u32::MAX);
+    g.op(I32_ADD);
+    g.tee(L_A);
+    g.mem_op(I32_STORE, 2, off_rep_count());
+    g.get(L_A);
+    g.op(I32_EQZ);
+    g.if_();
+    g.st_field_from(off_rep_end(), L_A); // (0)
+    g.exit_imm(end, 0);
+    g.end();
+    if last_bus {
+        g.check_brk(pc0, 0, false);
+    }
+    g.op(BR);
+    uleb(&mut g.c, 0);
+    g.op(END);
+    g.op(0x00);
+    g.op(END);
+    module(&g.c)
+}
+
+/// An op whose flags a later instruction reads (`BOp::flags`): the adds and subtracts here, anything
+/// else through the executor; true: it may have used the bus.
+fn flags_op(g: &mut Gen<'_>, fast: Fast, idx: u32, next_pc: u32, count: u32) -> bool {
+    let (d, a, rk, rv, op) = match fast {
+        Fast::Alu3 { d, a, b, op } => (d, a, 0, b as u32, op),
+        Fast::Alu3I { d, a, v, op } => (d, a, 1, v, op),
+        Fast::Alu2 { d, b, op } => (d, d, 0, b as u32, op),
+        Fast::Alu2I { d, v, op } => (d, d, 1, v, op),
+        Fast::AddRI { d, s, v } => (d, s, 1, v, Op::Add),
+        Fast::A4 { d, s, op, rk, rv } => (d, s, rk, rv, op),
+        Fast::AddC { d, a, b, sub } => {
+            addc(g, d, a, b, sub, true);
+            return false;
+        }
+        _ => return exec_op(g, fast, idx, next_pc, count),
+    };
+    if !matches!(op, Op::Add | Op::Sub) {
+        return exec_op(g, fast, idx, next_pc, count);
+    }
+    g.rhs(rk, rv);
+    g.ld_reg(a);
+    g.set(L_A);
+    let sub = matches!(op, Op::Sub);
+    if sub {
+        g.not_b();
+    }
+    g.i32c(sub as u32);
+    g.add_carry(true);
+    g.st_reg_from(d, L_VAL);
+    false
+}
+
+/// rD = rA + rB + c, or rA - rB - !c; `flags`: and the flags after it.
+fn addc(g: &mut Gen<'_>, d: u8, a: u8, b: u8, sub: bool, flags: bool) {
+    g.ld_reg(a);
+    g.set(L_A);
+    g.ld_reg(b);
+    g.set(L_B);
+    if sub {
+        g.not_b();
+    }
+    g.ld_field(off_flags());
+    g.i32c(1);
+    g.op(I32_SHR_U);
+    g.i32c(1);
+    g.op(I32_AND);
+    g.add_carry(flags);
+    g.st_reg_from(d, L_VAL);
+}
+
+/// The 64-bit pair op `raw` (route 21) without its flags, where it has code of its own.
+fn pair_op(g: &mut Gen<'_>, raw: u32) -> bool {
+    let (p, q) = (((raw >> 29) & 7) as u8, ((raw >> 21) & 7) as u8);
+    let (a, b) = (((raw >> 20) & 0xf) as u8, ((raw >> 24) & 0xf) as u8);
+    let n = (raw >> 16) & 0xf | ((raw >> 24) & 3) << 4;
+    match raw & 0xff {
+        0xf8 | 0xfc | 0xfe => {
+            let ext = if (raw >> 28) & 1 != 0 { I64_EXTEND_I32_S } else { I64_EXTEND_I32_U };
+            g.get(L_CPU);
+            if raw & 0xff != 0xf8 {
+                g.ld_pair(p);
+            }
+            g.ld_reg(a);
+            g.op(ext);
+            g.ld_reg(b);
+            g.op(ext);
+            g.op(I64_MUL);
+            match raw & 0xff {
+                0xf8 => {}
+                0xfc => g.op(I64_ADD),
+                _ => g.op(I64_SUB),
+            }
+            g.mem_op(I64_STORE, 2, off_reg(2 * p));
+        }
+        // (a count of 0 is 64, op 1 the saturating shift: the executor's)
+        0xd0 if n != 0 && (raw >> 26) & 3 != 1 => {
+            g.get(L_CPU);
+            g.ld_pair(p);
+            g.i64c(n as i64);
+            g.op(match (raw >> 26) & 3 { 0 => I64_SHL, 2 => I64_SHR_U, _ => I64_SHR_S });
+            g.mem_op(I64_STORE, 2, off_reg(2 * p));
+        }
+        0xde => {
+            // the pair shifted and saturated into one register
+            let signed = raw & 0x0800_0000 != 0;
+            g.get(L_CPU);
+            g.ld_pair(q);
+            g.i64c(n as i64);
+            g.op(if signed { I64_SHR_S } else { I64_SHR_U });
+            g.set(L_OPRES);
+            if signed {
+                g.get(L_OPRES);
+                g.i64c(63);
+                g.op(I64_SHR_S);
+                g.op(I32_WRAP_I64);
+                g.i32c(0x7fff_ffff);
+                g.op(I32_XOR);
+            } else {
+                g.i32c(u32::MAX);
+            }
+            g.get(L_OPRES);
+            g.op(I32_WRAP_I64);
+            g.get(L_OPRES);
+            g.op(I32_WRAP_I64);
+            g.op(if signed { I64_EXTEND_I32_S } else { I64_EXTEND_I32_U });
+            g.get(L_OPRES);
+            g.op(I64_NE);
+            g.op(SELECT);
+            g.mem_op(I32_STORE, 2, off_reg((raw >> 28) as u8));
+        }
+        _ => return false,
+    }
+    true
 }
 
 /// An op through the interpreter's executor (`h_op`), its flags set; true: it may have used the bus.
@@ -2151,7 +2585,7 @@ pub fn int_selftest() -> u32 {
     }
     for fast in ops {
         let bop = crate::BOp { fast, len: 2, careful: false, pair_head: false, glue: false, flags: false };
-        let m = compile::<NoBus>(&[(0, 0x0200_0000, vec![bop])], &mem, false, false);
+        let m = compile::<NoBus>(&[(0, 0x0200_0000, vec![bop])], &[], &mem, false, false);
         let [r, w, o] = helpers::<NoBus>(false);
         // SAFETY: a plain byte slice; the host copies it before returning
         let f = unsafe { fm1_jit_compile(m.as_ptr(), m.len(), r, w, o) };
@@ -2170,7 +2604,7 @@ pub fn int_selftest() -> u32 {
             want.exec_fast(&mut bus, fast, 0x0200_0002);
             want.pc = 0x0200_0002;
             // SAFETY: `f` is the module just installed, built for NoBus
-            let k = unsafe { run::<NoBus>(f, 0, &mut cpu, &mut bus, 0, 1 << 20) };
+            let k = unsafe { run::<NoBus>(f, 0, &mut cpu, &mut bus, 0, 1 << 20) }.0;
             if k != 1 || cpu.regs != want.regs || cpu.pc != want.pc {
                 let d = match fast {
                     Fast::Un { d, .. } | Fast::Div { d, .. } | Fast::Alu3 { d, .. } | Fast::A4 { d, .. }
@@ -2231,7 +2665,7 @@ pub fn fop_selftest() -> u32 {
             let (b2, b3) = if op <= 6 { (a << 4 | op, d << 4 | b) } else { (op, d << 4 | a) };
             bus.0 = [0; 16];
             bus.0[..4].copy_from_slice(&[0x3f, 0xe5, b2, b3]);
-            let m = compile::<NoBus>(&[(0, 0x0200_0000, vec![bop])], &mem, false, false);
+            let m = compile::<NoBus>(&[(0, 0x0200_0000, vec![bop])], &[], &mem, false, false);
             let [r, w, o] = helpers::<NoBus>(false);
             // SAFETY: a plain byte slice; the host copies it before returning
             let f = unsafe { fm1_jit_compile(m.as_ptr(), m.len(), r, w, o) };
@@ -2259,7 +2693,7 @@ pub fn fop_selftest() -> u32 {
                 want.exec_fast(&mut bus, fast, 0x0200_0004);
                 want.pc = 0x0200_0004;
                 // SAFETY: `f` is the module just installed, built for NoBus
-                let k = unsafe { run::<NoBus>(f, 0, &mut cpu, &mut bus, 0, 1 << 20) };
+                let k = unsafe { run::<NoBus>(f, 0, &mut cpu, &mut bus, 0, 1 << 20) }.0;
                 let r = (d & 15) as usize;
                 if k != 1 || cpu.regs != want.regs || cpu.pc != want.pc {
                     fail(op, d, a, b, x, y, format!("ran {k}, r{r} {:08x}, the executor {:08x}", cpu.regs[r], want.regs[r]));
@@ -2331,7 +2765,7 @@ fn exits_selftest() -> u32 {
     };
     let bop = |fast| crate::BOp { fast, len: 2, careful: false, pair_head: false, glue: false, flags: false };
     let build = |blocks: &[(usize, u32, Vec<crate::BOp>)], mem: &JitMem| {
-        let m = compile::<Probe>(blocks, mem, false, false);
+        let m = compile::<Probe>(blocks, &[], mem, false, false);
         let [r, w, o] = helpers::<Probe>(false);
         // SAFETY: a plain byte slice; the host copies it before returning
         unsafe { fm1_jit_compile(m.as_ptr(), m.len(), r, w, o) }
@@ -2346,7 +2780,7 @@ fn exits_selftest() -> u32 {
         let mut cpu = Cpu::new(PC);
         (cpu.regs[1], cpu.regs[2], cpu.regs[3]) = (0x1234, Probe::RAM + 8, 4);
         // SAFETY: `f` is the module just installed (0: the host could not), built for Probe
-        let k = if f == 0 { 0 } else { unsafe { run::<Probe>(f, 0, &mut cpu, &mut bus, 0, 1 << 20) } };
+        let k = if f == 0 { 0 } else { unsafe { run::<Probe>(f, 0, &mut cpu, &mut bus, 0, 1 << 20) }.0 };
         let want = if flagged { (1, PC + 2, 0) } else { (2, PC + 4, 99) };
         check((k, cpu.pc, cpu.regs[4]) == want && cpu.regs[2] == Probe::RAM + 12 && bus.stores == 1,
             format!("a helper's store to a {} word: ran {k} to pc {:08x}, r4 {}, {} stores", if flagged { "code" } else { "data" }, cpu.pc, cpu.regs[4], bus.stores));
@@ -2363,7 +2797,7 @@ fn exits_selftest() -> u32 {
         let mut cpu = Cpu::new(PC + 2);
         cpu.rets = rets;
         // SAFETY: as above
-        let k = if f == 0 { 0 } else { unsafe { run::<Probe>(f, 0, &mut cpu, &mut bus, 0, 1 << 20) } };
+        let k = if f == 0 { 0 } else { unsafe { run::<Probe>(f, 0, &mut cpu, &mut bus, 0, 1 << 20) }.0 };
         check((k, cpu.pc, cpu.regs[4]) == want, format!("a return to {rets:08x}: ran {k} to pc {:08x}, r4 {}", cpu.pc, cpu.regs[4]));
     }
     // `r0 = [r2]`, `r0 = [r3]`, `[r2] = r1`: r2 the RAM's base, r3 the XIP's, the windows one
@@ -2384,7 +2818,7 @@ fn exits_selftest() -> u32 {
                 let mut cpu = Cpu::new(PC);
                 (cpu.regs[1], cpu.regs[2], cpu.regs[3]) = (0x4433_2211, Probe::RAM, Probe::XIP);
                 // SAFETY: as above
-                let k = if f == 0 { 0 } else { unsafe { run::<Probe>(f, 0, &mut cpu, &mut bus, 0, 1 << 20) } };
+                let k = if f == 0 { 0 } else { unsafe { run::<Probe>(f, 0, &mut cpu, &mut bus, 0, 1 << 20) }.0 };
                 check(k == 1, format!("{fast:?} with windows of {len}: ran {k}"));
                 *g = cpu.regs[0];
             }

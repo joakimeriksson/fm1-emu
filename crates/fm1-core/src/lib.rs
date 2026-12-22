@@ -934,6 +934,35 @@ impl Cpu {
                     }
                 }
             }
+            // (a rep loop's body, as the native JIT above)
+            #[cfg(target_arch = "wasm32")]
+            if careful && self.rep_end != 0 && pc == self.rep_start && self.jit_on && !outside && self.rep_reg.is_none()
+                && self.pred_skips.is_empty() && self.pair_pending.is_none() && self.hold_irq == 0 {
+                if let Some(mem) = jit_mem {
+                    let (end, ver, profile) = (self.rep_end, bus.code_writes().unwrap_or(u64::MAX), self.profile);
+                    let code = self.wjit.as_mut().and_then(|j| j.rep_entry::<B>(id, &self.bops[start as usize..(start + len) as usize], &self.swaps, pc, end, &mem, ver, profile));
+                    if let Some((f, r)) = code {
+                        if self.wasm_region_ok(bus, r) {
+                            let extra = if n == 0 { 0 } else { 1 };
+                            sync!();
+                            // SAFETY: code was compiled for this bus type and memory map
+                            let (k, _) = unsafe { jit_wasm::run(f, 0, self, bus, extra, limit - n) };
+                            if self.profile { self.jit_entries += 1; self.jit_insns += k as u64; }
+                            if k > 0 {
+                                n += k;
+                                pc = self.pc;
+                                careful = self.rep_end != 0 || self.hold_irq != 0;
+                                interpreted = true;
+                                if self.rep_end == 0 && bus.irq_pending() {
+                                    self.insn_count += (n - synced) as u64;
+                                    return Ok((n, false));
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
             #[cfg(target_arch = "wasm32")]
             if self.jit_on && !outside && !careful {
                 if let Some(mem) = jit_mem {
@@ -959,7 +988,7 @@ impl Cpu {
                             let ver = bus.code_writes().unwrap_or(u64::MAX);
                             // (profiling as the core is now: core 1 gets the flag after its release)
                             let profile = self.profile;
-                            let ok = !region.is_empty() && self.wjit.as_mut().is_some_and(|j| j.install::<B>(&region, &mem, ver, profile));
+                            let ok = !region.is_empty() && self.wjit.as_mut().is_some_and(|j| j.install::<B>(&region, &self.swaps, &mem, ver, profile));
                             if !ok {
                                 if let Some(j) = self.wjit.as_mut() {
                                     j.refuse(id);
@@ -979,7 +1008,7 @@ impl Cpu {
                         let open = stretch && whole && self.wjit.as_ref().is_some_and(|j| j.stops);
                         let cap = if open { budget - n } else { limit - n };
                         // SAFETY: code was compiled for this bus type and memory map
-                        let k = unsafe { jit_wasm::run(code, at, self, bus, extra, cap) };
+                        let (k, stop) = unsafe { jit_wasm::run(code, at, self, bus, extra, cap) };
                         if self.profile { self.jit_entries += 1; self.jit_insns += k as u64; }
                         if k > 0 {
                             n += k;
@@ -992,6 +1021,11 @@ impl Cpu {
                                 interpreted = true;
                             }
                             pc = self.pc;
+                            if stop {
+                                // a swapped pair ended with an interrupt pending (`exec_careful_op`)
+                                self.insn_count += (n - synced) as u64;
+                                return Ok((n, false));
+                            }
                             // (it left between the two instructions of a glued pair, or inside an
                             // if-else block's then-part)
                             careful = self.hold_irq != 0 || !self.pred_skips.is_empty();
@@ -1007,13 +1041,17 @@ impl Cpu {
                                 }
                                 sync!();
                                 // SAFETY: as above; n > 0: the first instruction's tick is due
-                                let k = unsafe { jit_wasm::run(f, at, self, bus, 1, limit - n) };
+                                let (k, stop) = unsafe { jit_wasm::run(f, at, self, bus, 1, limit - n) };
                                 if self.profile { self.jit_entries += 1; self.jit_insns += k as u64; }
                                 if k == 0 {
                                     break;
                                 }
                                 n += k;
                                 pc = self.pc;
+                                if stop {
+                                    self.insn_count += (n - synced) as u64;
+                                    return Ok((n, false));
+                                }
                                 careful = self.hold_irq != 0 || !self.pred_skips.is_empty();
                             }
                             continue;
@@ -1318,7 +1356,11 @@ impl Cpu {
                 continue;
             }
             let all = &self.bops[start as usize..(start + len) as usize];
-            let mut ops: Vec<BOp> = all.iter().take_while(|o| !o.careful).copied().collect();
+            let mut ops: Vec<BOp> = all.iter().take_while(|o| match o.fast {
+                // (a swapped pair joins unless its second instruction jumps, as in jit.rs)
+                Fast::Swap { idx } => !self.swaps[idx as usize].1.may_jump(),
+                _ => !o.careful,
+            }).copied().collect();
             let (all_len, tail) = (all.len(), all.get(ops.len()).copied());
             // an if-else block at the end, its then-part plain: compiled with the then-part in
             // tow (`jit_wasm`'s IfBlk), going on at the else part or past it
