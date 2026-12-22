@@ -66,6 +66,11 @@ def records(hw, table):
                 if "pair_b" in r:
                     p = r["pair_b"]
                     addrs.append(regs[p["b"]] + p["n"])
+                if name in {"rmw.shl3.r", "rmw.shl3.i", "rmw.and.invr"}:
+                    # Include the target even for a write of the old value.
+                    v = r["values"]
+                    offset = (v["n"] ^ 32) - 32
+                    addrs.append(regs[v["r"]] + 4 * offset)
                 initial = {}
                 for addr in addrs:
                     addr &= ~3

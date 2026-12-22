@@ -1564,8 +1564,19 @@ impl Cpu {
     /// cases).
     fn pair_commit(&mut self, pending: Option<([u32; 16], [u32; 16])>) {
         if let Some((new, wrote)) = pending {
+            // A table head records its exact write masks during execution.
+            // If it follows another head, hold both results until the tail,
+            // as pair_hold does after a regular head. The older write wins.
+            let dst = if let Some((held, masks)) = &mut self.pair_pending {
+                for i in 0..16 {
+                    masks[i] |= wrote[i];
+                }
+                held
+            } else {
+                &mut self.regs
+            };
             for i in 0..16 {
-                self.regs[i] = (self.regs[i] & !wrote[i]) | (new[i] & wrote[i]);
+                dst[i] = (dst[i] & !wrote[i]) | (new[i] & wrote[i]);
             }
         }
     }
@@ -1595,7 +1606,7 @@ impl Cpu {
             reads: flags_read(insn.entry.syntax),
             writes: sets || (line.fast.is_none() && writes_psr_flags(s))
                 || (x.pre.route == ROUTE_PI && pi32v2_exec::writes_flags(&insn)),
-            all: writes_psr_flags(s),
+            all: writes_psr_flags(s) || (x.pre.route == ROUTE_PI && pi32v2_exec::writes_all(&insn)),
             dropped: sets && !line.careful && line.fast.is_some_and(jit_drops_flags),
             psr_push: s.starts_with("[--sp] = {psr"),
             psr_pop: s.starts_with("{psr") && s.ends_with("= [sp++]"),
@@ -4720,7 +4731,7 @@ fn decode_alu4(raw: u64) -> Option<Alu4> {
             })
         }
         // `6e e8`: `[R+#i] <<= R` / `>>= R` / `>>>= R`, the register twin of `6c e8` (op bits
-        // 16-17 as there: 0 <<, 2 >>, 3 >>>; 1 is the vendor's saturating `<<<=`, not taken).
+        // 16-17 as there: 0 <<, 2 >>, 3 >>>; 1 goes to rmw.shl3.r in pi32v2_exec).
         // No corpus had one; BB1 2.1.1's `6e e8 0a 01` [r0+8] >>= r1 halted the emulator. The
         // layout checked on 64 encodings against the vendor objdump (`6f e8` is unknown to it).
         0xe8 if matches!(b0, 0x64 | 0x68 | 0x6e) => {
@@ -4728,6 +4739,7 @@ fn decode_alu4(raw: u64) -> Option<Alu4> {
                 (0x64, 0) => Op::Or,
                 (0x64, 1) => Op::Xor,
                 (0x64, 2) => Op::And,
+                (0x64, 3) => Op::AndNot,
                 (0x68, 0) => Op::Add,
                 (0x68, 2) => Op::Sub,
                 (0x6e, 0) => Op::Shl,
@@ -5334,7 +5346,7 @@ mod tests {
     #[test]
     fn mem_shift_by_register() {
         // `6e e8 0a 01` [r0+8] >>= r1 (BB1 2.1.1's, the first seen) ; `6e e8 00 05` [r0+0] <<= r5 ;
-        // `6e e8 0f 71` [r7+12] >>>= r1 ; `6e e8 01 01` [r0+0] <<<= r1 is not decoded
+        // `6e e8 0f 71` [r7+12] >>>= r1 ; `6e e8 01 01` [r0+0] <<<= r1 uses the table
         let mut mem = vec![0u8; 0x100];
         mem[..12].copy_from_slice(&[0x6e, 0xe8, 0x0a, 0x01, 0x6e, 0xe8, 0x00, 0x05, 0x6e, 0xe8, 0x0f, 0x71]);
         mem[0x40..0x44].copy_from_slice(&0x0000_0081u32.to_le_bytes());
@@ -5355,7 +5367,20 @@ mod tests {
         cpu.step(&mut ram).unwrap();
         assert_eq!(ram.read32(0x5c), 0xffff_fff0, "[r7+12] >>>= r1: arithmetic");
         assert_eq!(cpu.pc, 12);
-        assert!(decode_alu4(0x0101_e86e).is_none(), "the saturating <<<= is not taken");
+        assert!(decode_alu4(0x0101_e86e).is_none());
+        assert_eq!(decode_info(0x0101_e86e, 0), Some((4, "pi:rmw.shl3.r")));
+    }
+
+    #[test]
+    fn mem_and_not_uses_a_micro_op_for_every_offset() {
+        for words in -32i32..32 {
+            let win = 0x1803_e864 | ((words as u64 & 63) << 18);
+            let insn = decode_any(win, 0).unwrap();
+            let alu = decode_alu4(win);
+            let route = route_of(&insn, &alu, &None);
+            assert!(matches!(fast_raw(route, &insn, &alu, &None),
+                Some(Fast::MemA4 { b: 1, off, op: Op::AndNot, rk: 0, rv: 8 }) if off == 4 * words));
+        }
     }
 
     #[test]
@@ -7218,10 +7243,10 @@ mod tests {
     impl Bus for Clocked {
         fn read8(&mut self, a: u32) -> u8 { self.r8(a) }
         fn read16(&mut self, a: u32) -> u16 { let a = a & !1; u16::from_le_bytes([self.r8(a), self.r8(a + 1)]) }
-        fn read32(&mut self, a: u32) -> u32 { u32::from_le_bytes([self.r8(a), self.r8(a + 1), self.r8(a + 2), self.r8(a + 3)]) }
+        fn read32(&mut self, a: u32) -> u32 { u32::from_le_bytes(std::array::from_fn(|i| self.r8(a.wrapping_add(i as u32)))) }
         fn write8(&mut self, a: u32, v: u8) { self.w8(a, v) }
-        fn write16(&mut self, a: u32, v: u16) { for (i, b) in v.to_le_bytes().into_iter().enumerate() { self.w8(a + i as u32, b) } }
-        fn write32(&mut self, a: u32, v: u32) { for (i, b) in v.to_le_bytes().into_iter().enumerate() { self.w8(a + i as u32, b) } }
+        fn write16(&mut self, a: u32, v: u16) { for (i, b) in v.to_le_bytes().into_iter().enumerate() { self.w8(a.wrapping_add(i as u32), b) } }
+        fn write32(&mut self, a: u32, v: u32) { for (i, b) in v.to_le_bytes().into_iter().enumerate() { self.w8(a.wrapping_add(i as u32), b) } }
         fn tick(&mut self) -> bool { self.cycles += 1; self.cycles >= self.next_due }
         fn irq_pending(&self) -> bool { self.irq }
         fn tick_room(&self) -> u64 { self.next_due.saturating_sub(self.cycles + 1) }
@@ -7974,9 +7999,8 @@ fn route_of(insn: &Instruction, alu4: &Option<Alu4>, bittest: &Option<BitTest>) 
             _ if insn.entry.len == 4 && matches!((insn.raw >> 8) & 0xff, 0xe1 | 0xf1)
                 && matches!(insn.raw & 0xff, 0xd0 | 0xd8 | 0xf8 | 0xfc | 0xfe | 0xf6)
                 && insn.entry.syntax.starts_with('r') && has(insn.entry.syntax, "_r") => 21,
-            // the 64-bit pair forms `d4` / `dc` / `de` / `df` only as `pre_table_raw` vets them: the
-            // table's entries on those bytes include the carry rotates (`r15_r14 <c>= #i`, bit 27),
-            // which stay unsupported
+            // Only the plain pair forms vetted by pre_table_raw belong here.
+            // Carry rotates share these bytes but have a different flag input.
             "pair_op_raw" => 21,
             _ if (insn.entry.len == 4 && (insn.raw & 0xffff) == 0xe070) || (insn.raw & 0xffff) == 0xf070 => 22,
             "testset_b_r" | "testset_r" => 23,
