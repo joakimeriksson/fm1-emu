@@ -44,7 +44,11 @@ fn hardware() {
         .map(|p| std::fs::read_to_string(p).unwrap());
     let mut cpu = Cpu::new(0);
     let mut count = 0;
-    for line in extra.as_deref().unwrap_or(include_str!("pi32v2.cases")).lines() {
+    for line in extra
+        .as_deref()
+        .unwrap_or(include_str!("pi32v2.cases"))
+        .lines()
+    {
         let t: Vec<_> = line.split_whitespace().collect();
         let pc = hex(t[3]);
         let mut mem = Memory::default();
@@ -82,9 +86,11 @@ fn hardware() {
                 }
             }
         }
-        cpu.step(&mut mem).unwrap_or_else(|e| panic!("{line} {e:?}"));
+        cpu.step(&mut mem)
+            .unwrap_or_else(|e| panic!("{line} {e:?}"));
         if cpu.pair_pending.is_some() {
-            cpu.step(&mut mem).unwrap_or_else(|e| panic!("{line} {e:?}"))
+            cpu.step(&mut mem)
+                .unwrap_or_else(|e| panic!("{line} {e:?}"))
         }
         assert_eq!(cpu.pc, hex(t[4]), "{line}");
         assert_eq!(cpu.regs, regs, "{line}");
@@ -160,4 +166,68 @@ fn chained_heads_follow_the_core_pair_rule() {
     cpu.step(&mut mem).unwrap();
     assert_eq!(cpu.regs[2], 0xe221_5678);
     assert!(cpu.pair_pending.is_none());
+}
+
+#[test]
+fn carry_rotate_counts_and_corpus_words() {
+    // All four corpus classes, plus the same register/immediate forms
+    // outside the corpus. Rotate one bit at a time as a reference.
+    let mut cpu = Cpu::new(0);
+    let mut mem = Memory::default();
+    let mut checked = 0;
+    for form in fm1_isa::pi32v2_table::FORMS {
+        let e = &form.entry;
+        if !e.name.starts_with("pi:cycc.") {
+            continue;
+        }
+        let pair = e.name.starts_with("pi:cycc.p");
+        let bits = if pair { 64 } else { 32 };
+        for hi in 0..=0xffffu64 {
+            let word = (hi << 16) | (e.match_ & 0xffff);
+            if word & e.mask != e.match_ {
+                continue;
+            }
+            checked += 1;
+            let reg = |key| {
+                form.fields
+                    .iter()
+                    .find(|f| f.name == key)
+                    .unwrap()
+                    .value(word) as usize
+            };
+            mem.write32(0, word as u32);
+            cpu.pc = 0;
+            cpu.regs = std::array::from_fn(|i| 0x8123_4500 + 17 * i as u32);
+            cpu.flags = fm1_core::F_C;
+            let d = reg(b'r');
+            let mut value = if pair {
+                cpu.regs[d] as u64 | (cpu.regs[d + 1] as u64) << 32
+            } else {
+                cpu.regs[reg(b's')] as u64
+            };
+            let n = match form.fields.iter().find(|f| f.name == b'n') {
+                Some(f) => f.value(word) as u32,
+                None => (cpu.regs[reg(if pair { b's' } else { b't' })] & 255).min(bits),
+            };
+            let mut c = 1;
+            for _ in 0..n {
+                (value, c) = (value >> 1 | c << (bits - 1), value & 1);
+            }
+            let flags = cpu.flag_audit(&mut mem, 0).unwrap();
+            assert_eq!(flags.reads, fm1_core::F_C);
+            assert!(flags.writes && !flags.all && !flags.dropped);
+            cpu.step(&mut mem).unwrap();
+            assert_eq!(cpu.pair_pending.is_some(), e.name.ends_with(".p"));
+            if cpu.pair_pending.is_some() {
+                mem.write16(4, 0x6230); // r0 = [r3+8], the head wins any overlap
+                cpu.step(&mut mem).unwrap();
+            }
+            assert_eq!(cpu.regs[d], value as u32, "{word:x}");
+            if pair {
+                assert_eq!(cpu.regs[d + 1], (value >> 32) as u32, "{word:x}");
+            }
+            assert_eq!(cpu.flags & fm1_core::F_C != 0, c != 0, "{word:x}");
+        }
+    }
+    assert_eq!(checked, 25_856);
 }

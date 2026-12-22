@@ -277,7 +277,7 @@ pub(super) fn writes_all(insn: &Instruction) -> bool {
 
 pub(super) fn writes_flags(insn: &Instruction) -> bool {
     let base = table::form_of(insn.entry).unwrap().base;
-    base == id::FCMP_RR
+    matches!(base, id::FCMP_RR | id::CYCC_RRI | id::CYCC_RRR | id::CYCC_PI | id::CYCC_PR)
         || matches!(
             base,
             id::SAT8_U_RHRH
