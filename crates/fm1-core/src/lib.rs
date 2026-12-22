@@ -7641,8 +7641,11 @@ mod tests {
                 }
                 assert_eq!((want.1, &want.2, want.3), (got.1, &got.2, got.3), "{setup:?}, seed {seed}");
             }
-            // (compiled prefixes alone run 6,500 at most; whole loops are AArch64's code only)
-            assert!(inside > if cfg!(target_arch = "aarch64") { 8000 } else { 0 }, "{setup:?}: compiled code ran {inside} instructions inside the loop");
+            // (AArch64's code alone runs whole loops: compiled prefixes run 6,500 at most there, and
+            // the x86-64 JIT may run none of this body)
+            if cfg!(target_arch = "aarch64") {
+                assert!(inside > 8000, "{setup:?}: compiled code ran {inside} instructions inside the loop");
+            }
         }
     }
 
