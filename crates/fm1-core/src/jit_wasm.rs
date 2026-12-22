@@ -88,6 +88,9 @@ struct RepLoop {
     code: Entry,
 }
 
+/// `Jit::cache`'s region number of one that is always current.
+const ALWAYS: u32 = u32::MAX;
+
 /// Entries of `Jit::cache` (a power of two).
 const CACHE: usize = 1 << 12;
 
@@ -125,7 +128,9 @@ impl Jit {
     pub(crate) fn lookup(&mut self, id: usize, pc: u32) -> (Option<(u32, u32, u32)>, bool) {
         match *self.at(id) {
             Entry::In(f, k, r) => {
-                self.cache[(pc >> 1) as usize & (CACHE - 1)] = (pc, f, k, r);
+                // (a region without RAM blocks is always current: none to check)
+                let check = if self.rinfo[r as usize].0.is_empty() { ALWAYS } else { r };
+                self.cache[(pc >> 1) as usize & (CACHE - 1)] = (pc, f, k, check);
                 (Some((f, k, r)), false)
             }
             Entry::No => (None, false),
@@ -334,7 +339,7 @@ pub(crate) unsafe fn run<B: Bus>(f: u32, start: u32, cpu: &mut Cpu, bus: &mut B,
                 break;
             }
             let Some((f, at, r)) = cpu.wjit.as_ref().and_then(|j| j.cached(cpu.pc)) else { break };
-            if !cpu.wasm_region_ok(bus, r) {
+            if r != ALWAYS && !cpu.wasm_region_ok(bus, r) {
                 break;
             }
             // SAFETY: as above
@@ -445,6 +450,9 @@ extern "C" fn h_op<B: Bus, const PROF: bool>(ctx: *mut Ctx, op: *const Fast, idx
     }
     let code = bus.code_writes();
     let j = cpu.exec_fast(bus, unsafe { *op }, next_pc);
+    if let Fast::SetIe { on: true } = unsafe { *op } {
+        ctx.irq = bus.irq_pending() as u32;
+    }
     // (a store of the op's to a word of RAM code: leave, as after `h_write`'s)
     if bus.next_tick_due() || bus.code_writes() != code {
         ctx.brk = 1;
@@ -492,6 +500,7 @@ const BR_IF: u8 = 0x0d;
 const BR_TABLE: u8 = 0x0e;
 const RETURN: u8 = 0x0f;
 const CALL: u8 = 0x10;
+const DROP: u8 = 0x1a;
 const LOCAL_GET: u8 = 0x20;
 const LOCAL_SET: u8 = 0x21;
 const LOCAL_TEE: u8 = 0x22;
@@ -986,7 +995,7 @@ impl Gen<'_> {
         static PAIR_END: Fast = Fast::Swap { idx: 0 };
         for off in [OFF_BRK, OFF_IRQ] {
             self.get(L_CTX);
-            self.mem_op(I32_LOAD, 2, off);
+            self.raw_mem_op(I32_LOAD, 2, off);
         }
         self.op(I32_OR);
         self.if_();
@@ -1663,6 +1672,27 @@ fn block_ops<B: Bus>(g: &mut Gen<'_>, pc0: u32, ops: &[crate::BOp], probe: bool,
                 g.get(L_CPU);
                 g.i32c(0);
                 g.mem_op(I32_STORE8, 0, offset_of!(Cpu, ie) as u32);
+            }
+            Fast::SetIe { on: true } if !g.stops => {
+                // `sti` opens the bus's interrupt window: nothing to do while none is pending,
+                // known since the last helper (`Ctx::irq`; time stands still in between), and most
+                // follow another `sti`, a critical section's end. (Not in core 1's code: there it
+                // ends a runner's stretch, `stop_io`.)
+                static STI: Fast = Fast::SetIe { on: true };
+                g.get(L_CPU);
+                g.i32c(1);
+                g.mem_op(I32_STORE8, 0, offset_of!(Cpu, ie) as u32);
+                g.get(L_CTX);
+                g.raw_mem_op(I32_LOAD, 2, OFF_IRQ);
+                g.if_();
+                g.get(L_CTX);
+                g.i32c(&STI as *const Fast as u32);
+                g.idx(idx);
+                g.i32c(next_pc);
+                g.call(F_OP);
+                g.op(DROP);
+                g.end();
+                bus_used = true;
             }
             Fast::Mov2 { dh, dl, sh, sl } => {
                 // both read before either is written
