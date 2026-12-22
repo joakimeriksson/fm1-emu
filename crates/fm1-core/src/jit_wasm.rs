@@ -279,6 +279,19 @@ pub struct Ctx {
     hist: [u32; 6],
 }
 
+impl Cpu {
+    #[cold]
+    fn profile_exit(&mut self, ctx: &mut Ctx, k: u32) {
+        let r = (ctx.reason as usize).min(self.exit_hist.len() - 1);
+        self.exit_hist[r] += 1;
+        self.exit_insns[r] += k as u64;
+        ctx.reason = 0;
+        for (h, c) in self.mem_hist.iter_mut().zip(std::mem::take(&mut ctx.hist)) {
+            *h += c as u64;
+        }
+    }
+}
+
 /// Run compiled code: returns the instructions executed, and whether it stopped after a swapped
 /// pair with an interrupt pending; cpu.pc is set. At most `cap`
 /// instructions, as far as whole blocks go (the caller's budget, as the interpreter keeps it).
@@ -286,19 +299,55 @@ pub struct Ctx {
 /// # Safety
 /// `f` and `start` must be a region's as `Jit::lookup` or `Jit::cached` gives them (or a module
 /// the host just installed), compiled for this bus type and memory map.
-pub(crate) unsafe fn run<B: Bus>(f: u32, start: u32, cpu: &mut Cpu, bus: &mut B, extra: u32, cap: u32) -> (u32, bool) {
+///
+/// `chain`: then straight on to the region at the pc it left at, while one is known there
+/// (`Jit::cached`) and nothing the caller looks at between two calls has come up: a tick due, code
+/// written, an interrupt after a swapped pair, a pair or then-part left open, a stretch's stop. The
+/// regions run share one `Ctx`: their ticks are paid at the end, or at a helper, as in one region.
+/// (A round of `run_fast`'s loop for each was a fifth of the time in the browser.)
+pub(crate) unsafe fn run<B: Bus>(f: u32, start: u32, cpu: &mut Cpu, bus: &mut B, extra: u32, cap: u32, chain: bool) -> (u32, bool) {
     // instructions this call may run: their ticks ((k - 1) + extra) must all fit tick_room
     let limit = (bus.tick_room() + 1).saturating_sub(extra as u64).min(1 << 30).min(cap as u64) as u32;
     let mut ctx = Ctx { cpu: cpu as *mut Cpu, bus: bus as *mut B as *mut (), extra, synced: 0, brk: 0, irq: 2, stop: 0, pred: [0; 3], reason: 0, hist: [0; 6] };
+    type Code = extern "C" fn(*mut Cpu, *mut Ctx, u32, u32) -> u32;
     // SAFETY: on wasm32 a function pointer is its index in the function table, where the host
     // installed this block's `run` with exactly this signature
-    let code: extern "C" fn(*mut Cpu, *mut Ctx, u32, u32) -> u32 = unsafe { std::mem::transmute(f as usize) };
-    let k = code(cpu as *mut Cpu, &mut ctx, limit, start);
+    let code: Code = unsafe { std::mem::transmute(f as usize) };
+    let mut k = code(cpu as *mut Cpu, &mut ctx, limit, start);
     if cpu.profile {
-        cpu.exit_hist[(ctx.reason as usize).min(cpu.exit_hist.len() - 1)] += 1;
-        cpu.exit_insns[(ctx.reason as usize).min(cpu.exit_insns.len() - 1)] += k as u64;
-        for (h, c) in cpu.mem_hist.iter_mut().zip(ctx.hist) {
-            *h += c as u64;
+        cpu.profile_exit(&mut ctx, k);
+    }
+    if chain && k > 0 {
+        let (mut limit, mut synced) = (limit, 0);
+        while ctx.brk | ctx.stop | ctx.pred[0] | cpu.hold_irq as u32 == 0 {
+            if ctx.synced != synced {
+                // a helper ran: it may have brought the next event nearer
+                synced = ctx.synced;
+                limit = (bus.tick_room() + 1 + synced as u64).saturating_sub(extra as u64).min(1 << 30).min(cap as u64) as u32;
+            }
+            if k >= limit {
+                break;
+            }
+            // a stretch: not where the runner wants a look, nor into a block that may hold its stop
+            // pc (no block is as long as this)
+            if cpu.stop_pc != 0 && (cpu.stop_io != 0 || k + crate::STRETCH_ROOM >= cap || cpu.stop_pc.wrapping_sub(cpu.pc) < 256) {
+                break;
+            }
+            let Some((f, at, r)) = cpu.wjit.as_ref().and_then(|j| j.cached(cpu.pc)) else { break };
+            if !cpu.wasm_region_ok(bus, r) {
+                break;
+            }
+            // SAFETY: as above
+            let code: Code = unsafe { std::mem::transmute(f as usize) };
+            ctx.extra = extra + k;
+            let more = code(cpu as *mut Cpu, &mut ctx, limit - k, at);
+            if cpu.profile {
+                cpu.profile_exit(&mut ctx, more);
+            }
+            if more == 0 {
+                break; // (its first block does not fit)
+            }
+            k += more;
         }
     }
     if ctx.pred[0] != 0 {
@@ -652,6 +701,13 @@ impl Gen<'_> {
         self.c.push(I32_CONST);
         sleb(&mut self.c, v as i32 as i64);
     }
+    /// an access through a pointer that is not the Cpu's (`Ctx`, the guest's memory, a table)
+    fn raw_mem_op(&mut self, op: u8, align: u32, off: u32) {
+        self.c.push(op);
+        uleb(&mut self.c, align as u64);
+        uleb(&mut self.c, off as u64);
+    }
+    /// an access to a field of the Cpu (its address on the stack)
     fn mem_op(&mut self, op: u8, align: u32, off: u32) {
         // (a store to a guest register: its local too)
         let r = off.wrapping_sub(off_reg(0)) / 4;
@@ -663,9 +719,7 @@ impl Gen<'_> {
         } else if op == I64_STORE && r < 16 {
             self.held &= !(3 << r);
         }
-        self.c.push(op);
-        uleb(&mut self.c, align as u64);
-        uleb(&mut self.c, off as u64);
+        self.raw_mem_op(op, align, off);
     }
     /// push the guest register r
     fn ld_reg(&mut self, r: u8) {
@@ -813,7 +867,7 @@ impl Gen<'_> {
         if self.prof {
             self.get(L_CTX);
             self.i32c(r);
-            self.mem_op(I32_STORE, 2, OFF_REASON);
+            self.raw_mem_op(I32_STORE, 2, OFF_REASON);
         }
     }
     /// profiling: ctx.hist[i] += 1
@@ -821,10 +875,10 @@ impl Gen<'_> {
         if self.prof {
             self.get(L_CTX);
             self.get(L_CTX);
-            self.mem_op(I32_LOAD, 2, OFF_HIST + 4 * i);
+            self.raw_mem_op(I32_LOAD, 2, OFF_HIST + 4 * i);
             self.i32c(1);
             self.op(I32_ADD);
-            self.mem_op(I32_STORE, 2, OFF_HIST + 4 * i);
+            self.raw_mem_op(I32_STORE, 2, OFF_HIST + 4 * i);
         }
     }
     /// push the helpers' instruction index of op i of this block
@@ -896,7 +950,7 @@ impl Gen<'_> {
     /// glued pair's two instructions, keep interrupts back until the second has run).
     fn check_brk(&mut self, next_pc: u32, count: u32, hold: bool) {
         self.get(L_CTX);
-        self.mem_op(I32_LOAD, 2, OFF_BRK);
+        self.raw_mem_op(I32_LOAD, 2, OFF_BRK);
         self.if_();
         if hold {
             self.get(L_CPU);
@@ -911,13 +965,13 @@ impl Gen<'_> {
             Some((te, ee, ts)) => {
                 self.get(L_CTX);
                 self.i32c(te);
-                self.mem_op(I32_STORE, 2, OFF_PRED);
+                self.raw_mem_op(I32_STORE, 2, OFF_PRED);
                 self.get(L_CTX);
                 self.i32c(ee);
-                self.mem_op(I32_STORE, 2, OFF_PRED + 4);
+                self.raw_mem_op(I32_STORE, 2, OFF_PRED + 4);
                 self.get(L_CTX);
                 self.i32c(ts);
-                self.mem_op(I32_STORE, 2, OFF_PRED + 8);
+                self.raw_mem_op(I32_STORE, 2, OFF_PRED + 8);
                 self.exit_imm(next_pc, count);
             }
             None => self.exit_imm(next_pc, count),
@@ -1218,9 +1272,9 @@ impl Gen<'_> {
         self.get(L_OFF);
         self.get(L_VAL);
         match w {
-            4 => self.mem_op(I32_STORE, 2, mem.ram as u32),
-            2 => self.mem_op(I32_STORE16, 1, mem.ram as u32),
-            _ => self.mem_op(I32_STORE8, 0, mem.ram as u32),
+            4 => self.raw_mem_op(I32_STORE, 2, mem.ram as u32),
+            2 => self.raw_mem_op(I32_STORE16, 1, mem.ram as u32),
+            _ => self.raw_mem_op(I32_STORE8, 0, mem.ram as u32),
         }
         self.op(ELSE);
         self.count(4);
@@ -2637,7 +2691,7 @@ pub fn int_selftest() -> u32 {
             want.exec_fast(&mut bus, fast, 0x0200_0002);
             want.pc = 0x0200_0002;
             // SAFETY: `f` is the module just installed, built for NoBus
-            let k = unsafe { run::<NoBus>(f, 0, &mut cpu, &mut bus, 0, 1 << 20) }.0;
+            let k = unsafe { run::<NoBus>(f, 0, &mut cpu, &mut bus, 0, 1 << 20, false) }.0;
             if k != 1 || cpu.regs != want.regs || cpu.pc != want.pc {
                 let d = match fast {
                     Fast::Un { d, .. } | Fast::Div { d, .. } | Fast::Alu3 { d, .. } | Fast::A4 { d, .. }
@@ -2726,7 +2780,7 @@ pub fn fop_selftest() -> u32 {
                 want.exec_fast(&mut bus, fast, 0x0200_0004);
                 want.pc = 0x0200_0004;
                 // SAFETY: `f` is the module just installed, built for NoBus
-                let k = unsafe { run::<NoBus>(f, 0, &mut cpu, &mut bus, 0, 1 << 20) }.0;
+                let k = unsafe { run::<NoBus>(f, 0, &mut cpu, &mut bus, 0, 1 << 20, false) }.0;
                 let r = (d & 15) as usize;
                 if k != 1 || cpu.regs != want.regs || cpu.pc != want.pc {
                     fail(op, d, a, b, x, y, format!("ran {k}, r{r} {:08x}, the executor {:08x}", cpu.regs[r], want.regs[r]));
@@ -2813,7 +2867,7 @@ fn exits_selftest() -> u32 {
         let mut cpu = Cpu::new(PC);
         (cpu.regs[1], cpu.regs[2], cpu.regs[3]) = (0x1234, Probe::RAM + 8, 4);
         // SAFETY: `f` is the module just installed (0: the host could not), built for Probe
-        let k = if f == 0 { 0 } else { unsafe { run::<Probe>(f, 0, &mut cpu, &mut bus, 0, 1 << 20) }.0 };
+        let k = if f == 0 { 0 } else { unsafe { run::<Probe>(f, 0, &mut cpu, &mut bus, 0, 1 << 20, false) }.0 };
         let want = if flagged { (1, PC + 2, 0) } else { (2, PC + 4, 99) };
         check((k, cpu.pc, cpu.regs[4]) == want && cpu.regs[2] == Probe::RAM + 12 && bus.stores == 1,
             format!("a helper's store to a {} word: ran {k} to pc {:08x}, r4 {}, {} stores", if flagged { "code" } else { "data" }, cpu.pc, cpu.regs[4], bus.stores));
@@ -2830,7 +2884,7 @@ fn exits_selftest() -> u32 {
         let mut cpu = Cpu::new(PC + 2);
         cpu.rets = rets;
         // SAFETY: as above
-        let k = if f == 0 { 0 } else { unsafe { run::<Probe>(f, 0, &mut cpu, &mut bus, 0, 1 << 20) }.0 };
+        let k = if f == 0 { 0 } else { unsafe { run::<Probe>(f, 0, &mut cpu, &mut bus, 0, 1 << 20, false) }.0 };
         check((k, cpu.pc, cpu.regs[4]) == want, format!("a return to {rets:08x}: ran {k} to pc {:08x}, r4 {}", cpu.pc, cpu.regs[4]));
     }
     // `r0 = [r2]`, `r0 = [r3]`, `[r2] = r1`: r2 the RAM's base, r3 the XIP's, the windows one
@@ -2851,7 +2905,7 @@ fn exits_selftest() -> u32 {
                 let mut cpu = Cpu::new(PC);
                 (cpu.regs[1], cpu.regs[2], cpu.regs[3]) = (0x4433_2211, Probe::RAM, Probe::XIP);
                 // SAFETY: as above
-                let k = if f == 0 { 0 } else { unsafe { run::<Probe>(f, 0, &mut cpu, &mut bus, 0, 1 << 20) }.0 };
+                let k = if f == 0 { 0 } else { unsafe { run::<Probe>(f, 0, &mut cpu, &mut bus, 0, 1 << 20, false) }.0 };
                 check(k == 1, format!("{fast:?} with windows of {len}: ran {k}"));
                 *g = cpu.regs[0];
             }

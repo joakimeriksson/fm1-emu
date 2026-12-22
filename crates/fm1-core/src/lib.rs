@@ -961,7 +961,7 @@ impl Cpu {
                             let extra = if n == 0 { 0 } else { 1 };
                             sync!();
                             // SAFETY: code was compiled for this bus type and memory map
-                            let (k, _) = unsafe { jit_wasm::run(f, 0, self, bus, extra, limit - n) };
+                            let (k, _) = unsafe { jit_wasm::run(f, 0, self, bus, extra, limit - n, false) };
                             if self.profile { self.jit_entries += 1; self.jit_insns += k as u64; }
                             if k > 0 {
                                 n += k;
@@ -1022,8 +1022,11 @@ impl Cpu {
                         // the instruction: each block of the region runs only while it fits
                         let open = stretch && whole && self.wjit.as_ref().is_some_and(|j| j.stops);
                         let cap = if open { budget - n } else { limit - n };
+                        // (on from region to region: not where a stretch's call ends inside one, and
+                        // not for RAM blocks that only `block_at` can check)
+                        let chain = !self.no_ram_blocks && (open || !stretch);
                         // SAFETY: code was compiled for this bus type and memory map
-                        let (k, stop) = unsafe { jit_wasm::run(code, at, self, bus, extra, cap) };
+                        let (k, stop) = unsafe { jit_wasm::run(code, at, self, bus, extra, cap, chain) };
                         if self.profile { self.jit_entries += 1; self.jit_insns += k as u64; }
                         if k > 0 {
                             n += k;
@@ -1044,31 +1047,6 @@ impl Cpu {
                             // (it left between the two instructions of a glued pair, or inside an
                             // if-else block's then-part)
                             careful = self.hold_irq != 0 || !self.pred_skips.is_empty();
-                            // straight on to the region at pc when its own check is all that is
-                            // left of the way round this loop (`block_at` is pure, and what it
-                            // checks of a RAM block `wasm_region_ok` checks of all the region's);
-                            // not in a stretch, whose calls the loop above bounds. A region that
-                            // does not fit (k = 0) or was dropped: round the loop, as ever
-                            while !stretch && !careful && n < limit && !self.no_ram_blocks && !bus.next_tick_due() {
-                                let Some((f, at, r)) = self.wjit.as_ref().and_then(|j| j.cached(pc)) else { break };
-                                if !self.wasm_region_ok(bus, r) {
-                                    break;
-                                }
-                                sync!();
-                                // SAFETY: as above; n > 0: the first instruction's tick is due
-                                let (k, stop) = unsafe { jit_wasm::run(f, at, self, bus, 1, limit - n) };
-                                if self.profile { self.jit_entries += 1; self.jit_insns += k as u64; }
-                                if k == 0 {
-                                    break;
-                                }
-                                n += k;
-                                pc = self.pc;
-                                if stop {
-                                    self.insn_count += (n - synced) as u64;
-                                    return Ok((n, false));
-                                }
-                                careful = self.hold_irq != 0 || !self.pred_skips.is_empty();
-                            }
                             continue;
                         }
                     }
@@ -1324,7 +1302,8 @@ impl Cpu {
     /// count of code-word writes is the one they were last found current at; else each is checked
     /// (`ram_block_ok`), and a region with one that changed is dropped.
     #[cfg(target_arch = "wasm32")]
-    fn wasm_region_ok<B: Bus>(&mut self, bus: &mut B, r: u32) -> bool {
+    #[inline]
+    pub(crate) fn wasm_region_ok<B: Bus>(&mut self, bus: &mut B, r: u32) -> bool {
         let Some(j) = self.wjit.as_ref() else { return false };
         let (ids, ver) = &j.rinfo[r as usize];
         if ids.is_empty() {
