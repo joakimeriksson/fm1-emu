@@ -551,6 +551,8 @@ const L_FA: u32 = 12;
 const L_FB: u32 = 13;
 /// a block's probe points: the stop pc when it lies inside the block (`block`), else 0
 const L_STOPI: u32 = 14;
+/// the guest registers held (`Gen::held`)
+const L_REG: u32 = 15;
 
 fn off_reg(r: u8) -> u32 {
     (offset_of!(Cpu, regs) + 4 * (r & 15) as usize) as u32
@@ -620,6 +622,14 @@ struct Gen<'a> {
     stops: bool,
     /// record the exit reason and the memory paths (`Jit::profile`)
     prof: bool,
+    /// guest registers whose value a local (`L_REG` + r) holds here (a bit each). Memory always has
+    /// it too: a store goes to both, so an exit or a helper finds the registers there, and a read
+    /// after it needs no load (which would wait for that store: audio code feeds one op's result
+    /// straight into the next).
+    held: u16,
+    /// the ifs open where the block's straight line runs: code inside another one may not run,
+    /// so what it loads is not held after it (`u32::MAX`: not in a block's ops, nothing is held)
+    line: u32,
 }
 
 impl Gen<'_> {
@@ -643,14 +653,32 @@ impl Gen<'_> {
         sleb(&mut self.c, v as i32 as i64);
     }
     fn mem_op(&mut self, op: u8, align: u32, off: u32) {
+        // (a store to a guest register: its local too)
+        let r = off.wrapping_sub(off_reg(0)) / 4;
+        if op == I32_STORE && r < 16 {
+            self.tee(L_REG + r);
+            if self.nest == self.line {
+                self.held |= 1 << r;
+            }
+        } else if op == I64_STORE && r < 16 {
+            self.held &= !(3 << r);
+        }
         self.c.push(op);
         uleb(&mut self.c, align as u64);
         uleb(&mut self.c, off as u64);
     }
     /// push the guest register r
     fn ld_reg(&mut self, r: u8) {
+        let r = r & 15;
+        if self.held >> r & 1 != 0 {
+            return self.get(L_REG + r as u32);
+        }
         self.get(L_CPU);
         self.mem_op(I32_LOAD, 2, off_reg(r));
+        if self.nest == self.line {
+            self.tee(L_REG + r as u32);
+            self.held |= 1 << r;
+        }
     }
     /// guest register d = local l
     fn st_reg_from(&mut self, d: u8, l: u32) {
@@ -1254,6 +1282,8 @@ fn compile<B: Bus>(blocks: &[(usize, u32, Vec<crate::BOp>)], swaps: &[(Fast, Fas
         nest: 0,
         stops,
         prof,
+        held: 0,
+        line: u32::MAX,
     };
     // loop { block_{n-1} { .. block_0 { br_table cur } code_0 } code_1 .. } code_{n-1} }: a br
     // to depth k from the innermost block lands on code_k; code_k reaches the loop through the
@@ -1397,6 +1427,7 @@ fn block_ops<B: Bus>(g: &mut Gen<'_>, pc0: u32, ops: &[crate::BOp], probe: bool,
     let mut pc = pc0;
     let mut ended = false;
     let mut last_bus = false;
+    (g.held, g.line) = (0, g.nest);
     let total = insns(ops);
     let mut done = 0u32;
     // each op with the pc and index of its instruction; a swapped pair as its two, the second
@@ -2317,6 +2348,7 @@ fn block_ops<B: Bus>(g: &mut Gen<'_>, pc0: u32, ops: &[crate::BOp], probe: bool,
         // fell off the end of the prefix
         g.goto(pc, total, true);
     }
+    (g.held, g.line) = (0, u32::MAX);
     last_bus
 }
 
@@ -2340,7 +2372,7 @@ fn insns(ops: &[crate::BOp]) -> u32 {
 fn compile_rep<B: Bus>(ops: &[crate::BOp], swaps: &[(Fast, Fast, u8)], pc0: u32, mem: &JitMem, prof: bool) -> Vec<u8> {
     let total = insns(ops);
     let end = pc0 + ops.iter().map(|o| o.len as u32).sum::<u32>();
-    let mut g = Gen { c: Vec::with_capacity(64 * ops.len()), mem, swaps, index: Default::default(), table: None, pred: None, cur: 0, n: 1, nest: 0, stops: false, prof };
+    let mut g = Gen { c: Vec::with_capacity(64 * ops.len()), mem, swaps, index: Default::default(), table: None, pred: None, cur: 0, n: 1, nest: 0, stops: false, prof, held: 0, line: u32::MAX };
     g.op(LOOP);
     g.op(VOID);
     g.done_plus(total);
@@ -2499,6 +2531,7 @@ fn exec_op(g: &mut Gen<'_>, other: Fast, idx: u32, next_pc: u32, count: u32) -> 
     g.idx(idx);
     g.i32c(next_pc);
     g.call(F_OP);
+    g.held = 0; // (it may have changed any)
     g.c.push(LOCAL_TEE);
     uleb(&mut g.c, L_OPRES as u64);
     g.c.push(I64_CONST);
@@ -2909,9 +2942,9 @@ fn module(body: &[u8]) -> Vec<u8> {
     ex.extend_from_slice(&[0x00, F_RUN as u8]);
     section(&mut m, 7, &ex);
     // code: locals a, b, addr, val, off, done, cur (i32), the op result (i64), fa, fb (f32),
-    // the probe points' stop (i32)
+    // the probe points' stop, the 16 guest registers (i32)
     let mut f = Vec::new();
-    f.extend_from_slice(&[4, 7, T_I32, 1, T_I64, 2, T_F32, 1, T_I32]);
+    f.extend_from_slice(&[4, 7, T_I32, 1, T_I64, 2, T_F32, 17, T_I32]);
     f.extend_from_slice(body);
     let mut code = Vec::new();
     uleb(&mut code, 1);

@@ -410,7 +410,7 @@ impl PlainState {
     }
 }
 
-/// The decoded-instruction cache (`Cpu::fetch_at`) and the block map (`Cpu::block_at`) are
+/// The decoded-instruction cache (`Cpu::fetch_at`) is
 /// direct-mapped on the halfword index: 256K lines cover 512 KiB of XIP code without aliasing
 /// (Felucca's image is 441 KiB; 64K lines re-decoded ~1M times per 6 s). Code below the XIP window
 /// (RAM: ISRs, flash drivers, a firmware's hot loop) has 64K lines of its own after them, so a
@@ -420,6 +420,21 @@ impl PlainState {
 const ICACHE_BITS: u32 = 18;
 const ICACHE_RAM_BITS: u32 = 16;
 const ICACHE_LINES: usize = (1 << ICACHE_BITS) + (1 << ICACHE_RAM_BITS);
+/// The block map has lines enough for all of both: 1 MiB of XIP, and 512 KiB of RAM. Two blocks on
+/// one line evict each other, each time to be built anew and never stay long enough to be
+/// compiled: two of Melodee's routines in RAM lie 256 KiB apart, a tenth of its time.
+const BMAP_BITS: u32 = 19;
+const BMAP_RAM_BITS: u32 = 18;
+const BMAP_LINES: usize = (1 << BMAP_BITS) + (1 << BMAP_RAM_BITS);
+
+#[inline(always)]
+fn bmap_slot(pc: u32) -> usize {
+    if pc < 0x0200_0000 {
+        (1 << BMAP_BITS) + ((pc >> 1) & ((1 << BMAP_RAM_BITS) - 1)) as usize
+    } else {
+        ((pc >> 1) & ((1 << BMAP_BITS) - 1)) as usize
+    }
+}
 
 #[inline(always)]
 fn icache_slot(pc: u32) -> usize {
@@ -1293,7 +1308,7 @@ impl Cpu {
             return Ok(None);
         }
         if !self.bmap.is_empty() {
-            let id = self.bmap[icache_slot(pc)];
+            let id = self.bmap[bmap_slot(pc)];
             if id != 0 {
                 let (bpc, start, len) = self.blocks[id as usize - 1].location();
                 if bpc == pc && (xip || self.ram_block_ok(bus, id as usize - 1)) {
@@ -1481,7 +1496,7 @@ impl Cpu {
         if self.bmap.is_empty() || (!ram_tracked && !(0x0200_0000..0x0400_0000).contains(&pc)) {
             return None;
         }
-        let id = self.bmap[icache_slot(pc)];
+        let id = self.bmap[bmap_slot(pc)];
         if id == 0 || self.blocks[id as usize - 1].pc != pc {
             return None;
         }
@@ -1491,7 +1506,7 @@ impl Cpu {
     #[inline(never)]
     fn build_block<B: Bus>(&mut self, bus: &mut B, pc: u32) -> Result<Option<(usize, u32, u32)>, CoreError> {
         if self.bmap.is_empty() {
-            self.bmap = vec![0; ICACHE_LINES];
+            self.bmap = vec![0; BMAP_LINES];
         }
         if self.bops.len() > 1 << 22 {
             // (cannot happen for one image, but never grow without bound)
@@ -1576,7 +1591,7 @@ impl Cpu {
             self.bver.resize(self.blocks.len() - 1, u64::MAX);
             self.bver.push(bus.code_writes().unwrap_or(u64::MAX));
         }
-        let slot = icache_slot(pc);
+        let slot = bmap_slot(pc);
         self.bmap[slot] = self.blocks.len() as u32;
         Ok(if len == 0 { None } else { Some((self.blocks.len() - 1, start, len)) })
     }
