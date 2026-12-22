@@ -222,6 +222,12 @@ impl Asm {
     pub fn ldp_post(&mut self, rt1: Reg, rt2: Reg, rn: Reg, off: i32) { self.e(0xa8c0_0000 | (((off / 8) as u32) & 0x7f) << 15 | rt2 << 10 | rn << 5 | rt1); }
 
     // ---------------------------------------------------------------- control
+    pub fn stp_w(&mut self, rt1: Reg, rt2: Reg, rn: Reg, off: i32) { self.e(0x2900_0000 | (((off / 4) as u32) & 0x7f) << 15 | rt2 << 10 | rn << 5 | rt1); }
+    pub fn ldp_w(&mut self, rt1: Reg, rt2: Reg, rn: Reg, off: i32) { self.e(0x2940_0000 | (((off / 4) as u32) & 0x7f) << 15 | rt2 << 10 | rn << 5 | rt1); }
+    /// rd = rn ^ (`ones` ones from bit `shift` up)
+    pub fn eor_mask(&mut self, rd: Reg, rn: Reg, ones: u32, shift: u32) { self.e(0x5200_0000 | ((32 - shift) & 31) << 16 | (ones - 1) << 10 | rn << 5 | rd); }
+    /// flags for rn & (every bit from `from` up, and the lowest `low`)
+    pub fn tst_mask_wrapped(&mut self, rn: Reg, from: u32, low: u32) { self.e(0x7200_0000 | ((32 - from) & 31) << 16 | (32 - from + low - 1) << 10 | rn << 5 | ZR); }
     pub fn b(&mut self, l: Label) { self.fixups.push((self.code.len(), l.0, Fix::B26)); self.e(0x1400_0000); }
     pub fn b_cond(&mut self, c: Cond, l: Label) { self.fixups.push((self.code.len(), l.0, Fix::B19)); self.e(0x5400_0000 | c as u32); }
     pub fn cbz(&mut self, rt: Reg, l: Label) { self.fixups.push((self.code.len(), l.0, Fix::B19)); self.e(0x3400_0000 | rt); }
