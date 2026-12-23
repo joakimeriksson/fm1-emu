@@ -2099,7 +2099,7 @@ impl Bus for NoBus {
     fn tick_room(&self) -> u64 { 1 << 40 }
 }
 fn no_mem() -> JitMem {
-    JitMem { ram: std::ptr::null_mut(), ram_base: 0, ram_len: 0, ram_code: std::ptr::null(), xip: std::ptr::null(), xip_base: 0, xip_len: 0 }
+    JitMem { ram: std::ptr::null_mut(), ram_base: 0, ram_len: 0, ram_code: std::ptr::null(), xip: std::ptr::null(), xip_base: 0, xip_len: 0, ram2: std::ptr::null_mut(), ram2_base: 0, ram2_len: 0 }
 }
 
 /// The integer ops computed inline since the float ones (`Un`, `Div`), the shifts by a register
@@ -2220,7 +2220,7 @@ pub fn fop_selftest() -> u32 {
     for op in (0..=0xffu8).filter(|&op| fop_inline(op)) {
         for (d, a, b) in [(0u8, 1u8, 2u8), (1, 1, 2), (0, 1, 1), (2, 1, 2)] {
             let fast = Fast::FOp { d, a, b, op };
-            let bop = crate::BOp { fast, len: 4, careful: false, pair_head: false, glue: false };
+            let bop = crate::BOp { fast, len: 4, careful: false, pair_head: false, glue: false, flags: false };
             // the instruction word (fm1-isa's fpu.rs): `3f e5 b2 b3`, binary b2 = a << 4 | op,
             // b3 = d << 4 | b; unary b2 = op, b3 = d << 4 | a
             let (b2, b3) = if op <= 6 { (a << 4 | op, d << 4 | b) } else { (op, d << 4 | a) };
@@ -2293,7 +2293,7 @@ impl Probe {
     /// (the inline windows: the first `len` bytes of the RAM, the first `xip` of the XIP; a
     /// test may take the flags away: `JitMem::ram_code` null)
     fn mem(&mut self, len: u32, xip: u32) -> JitMem {
-        JitMem { ram: self.ram.as_mut_ptr(), ram_base: Self::RAM, ram_len: len, ram_code: self.code.as_ptr(), xip: self.xip.as_ptr(), xip_base: Self::XIP, xip_len: xip }
+        JitMem { ram: self.ram.as_mut_ptr(), ram_base: Self::RAM, ram_len: len, ram_code: self.code.as_ptr(), xip: self.xip.as_ptr(), xip_base: Self::XIP, xip_len: xip, ram2: std::ptr::null_mut(), ram2_base: 0, ram2_len: 0 }
     }
 }
 impl Bus for Probe {

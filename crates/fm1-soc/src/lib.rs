@@ -35,12 +35,16 @@ pub mod fwsc;
 mod lcd;
 pub mod machine;
 pub mod p33;
+pub mod par;
 pub mod periph;
 mod ram;
 pub mod refill;
 pub mod smk;
+pub mod spin;
+pub mod hle;
 mod spiflash;
 pub mod usb;
+pub mod warm;
 
 pub use lcd::{write_bmp, Lcd};
 pub use periph::{Action, Periph, CPU_HZ, VEC_BASE};
@@ -321,6 +325,16 @@ pub struct Soc {
     /// Plain SFR words: the aligned ones below `SFR_LO_END` in an array (the GPIO and clock
     /// windows, written at every port write), the rest in the map.
     sfr_lo: Vec<u32>,
+    /// `sfr_lo`'s data as compiled code loads it (`Bus::jit_mmio_ptr`; set by `jit_mem`)
+    sfr_lo_addr: usize,
+    /// 1 while compiled code may do a store to GPIO port A's output word itself
+    /// (`Soc::jit_gpio_a`): the FM-1's panel, and no FM1_GPIO_TRACE count to keep
+    pub gpio_fast: u32,
+    /// Counts changes to what the XIP window shows (the image and, past it, the flash
+    /// chip): `sync_xip` after an erase or program, `sfc_reread`. `xip_dirty`: the window
+    /// offsets changed since a copy (an external engine's read-only mapping) last took them.
+    pub xip_gen: u32,
+    pub xip_dirty: Option<(usize, usize)>,
     sfr: std::collections::HashMap<u32, u32, std::hash::BuildHasherDefault<AddrHasher>>,
     /// Core 0 / 1 paused by the other (C0_CON / C1_CON bit 2 pulses, bit 3 resumes).
     paused: [bool; 2],
@@ -360,6 +374,9 @@ pub struct Soc {
     /// and a surviving core 0 would hide. `--cpu1-survives` in the runners, `fm1_cpu1_survives`
     /// for a page.
     pub cpu1_survives: bool,
+    /// a warm list is recorded (`Machine::warm_record`): a core 1 released from now on
+    /// records too
+    pub warm_rec: bool,
     /// core 1 stopped on a fault (`cpu1_survives`): held until a chip reset; the message says
     /// where.
     pub cpu1_fault: Option<String>,
@@ -377,11 +394,19 @@ pub struct Soc {
     /// for the other (`waits`), which the runner hands the machine to. Not set by a runner
     /// that steps the cores itself (fm1-emu's), nor while cpu0 runs alone.
     pub cpu1_running: bool,
+    /// cpu1 runs on the worker thread (`machine::run_threaded`)
+    pub cpu1_threaded: bool,
     /// What each core spins on, with `cpu1_running`: the hardware lock the other core holds
     /// (`lockset` denied) or a byte lock it found taken (`testset`). Set by the instruction,
     /// taken by the runner that acts on it (`machine::run_dual`, `run_cpu1`): the core's next
     /// try sets it again or not.
     pub waits: [Option<Wait>; 2],
+    /// FM1_THREADED_CORE1: the worker's shared state while it runs (`par::service`); 0: none
+    pub par_shared: usize,
+    /// cpu1's runs and its loads and stores outside the RAM so far (`Machine::run` decides
+    /// from them whether a worker thread would pay)
+    pub core1_runs: u64,
+    pub core1_io: u64,
     /// FM1_GPIO_TRACE: GPIO register writes by address (debugging port use).
     pub gpio_writes: Option<std::collections::BTreeMap<u32, u64>>,
     unknown_log: Vec<UnknownAccess>,
@@ -429,6 +454,7 @@ impl Soc {
     /// and reads them back through XIP.
     fn sync_xip(&mut self) {
         let Some((a, b)) = self.flash.changed.take() else { return };
+        self.xip_touch(a.saturating_sub(XIP_FLASH_OFFSET), b.saturating_sub(XIP_FLASH_OFFSET));
         if !self.xip_flash {
             return;
         }
@@ -452,6 +478,18 @@ impl Soc {
                 None => break,
             }
         }
+    }
+
+    /// Window offsets [a, b) may show other bytes now (`xip_gen`, `xip_dirty`).
+    fn xip_touch(&mut self, a: usize, b: usize) {
+        if a >= b {
+            return;
+        }
+        self.xip_gen = self.xip_gen.wrapping_add(1);
+        self.xip_dirty = Some(match self.xip_dirty {
+            Some((x, y)) => (x.min(a), y.max(b)),
+            None => (a, b),
+        });
     }
 
     /// Flash offset `o` is read through the SFC's decryption: CON bit 0, outside the plain
@@ -479,6 +517,7 @@ impl Soc {
         if self.sfc_key.is_none() {
             return;
         }
+        self.xip_touch(0, 32 * self.sfc_from_flash.len());
         for i in 0..self.sfc_from_flash.len() {
             if self.sfc_from_flash[i] {
                 self.xip_block(XIP_FLASH_OFFSET + 32 * i);
@@ -550,17 +589,26 @@ impl Soc {
             ticks: 0,
             periph: Periph::default(),
             sfr_lo: vec![0; (SFR_LO_END / 4) as usize],
+            sfr_lo_addr: 0,
+            gpio_fast: std::env::var_os("FM1_GPIO_TRACE").is_none() as u32,
+            xip_gen: 0,
+            xip_dirty: None,
             sfr: Default::default(),
             paused: [false; 2],
             lock_owner: None,
             cpu1_running: false,
+            cpu1_threaded: false,
             waits: [None; 2],
+            par_shared: 0,
+            core1_runs: 0,
+            core1_io: 0,
             crc: 0,
             rand: 0x9e37_79b9_7f4a_7c15,
             cpu1_release: false,
             cpu1_released_once: false,
             cpu1_idle: false,
             cpu1_survives: false,
+            warm_rec: false,
             cpu1_fault: None,
             audio_trace: std::env::var_os("FM1_AUDIO_TRACE").is_some(),
             refill: refill::Refill::default(),
@@ -781,6 +829,7 @@ impl Soc {
     pub fn set_board(&mut self, board: Board) {
         self.board = board;
         self.periph.board = board;
+        self.gpio_fast = (board == Board::Fm1 && self.gpio_writes.is_none()) as u32;
         self.flash.jedec = if board == Board::Smk37 { [0xeb, 0x60, 0x14] } else { self.flash_part.jedec() };
     }
 
@@ -818,7 +867,14 @@ impl Soc {
             for &w in &half {
                 self.periph.audio.push(((w as i32) >> 8).clamp(-32768, 32767) as i16);
             }
+            self.refill.at_ms = self.periph.ms();
             self.refill.half(adr, &half);
+            if *machine::IRQ_TRACE {
+                let h = half.iter().fold(0u32, |a, &w| a.rotate_left(5) ^ w);
+                let o = machine::HALF_ADR.swap(adr as u64 | (words as u64) << 32, std::sync::atomic::Ordering::Relaxed);
+                machine::HALF_ADR2.store(o, std::sync::atomic::Ordering::Relaxed);
+                eprintln!("HALF {} {:08x} {:08x} {}", self.periph.cycles, adr, h, self.refill.starved);
+            }
             self.refill.buf = half;
         }
     }
@@ -1063,6 +1119,7 @@ impl Soc {
                     None => self.periph.smk.pad_frame(&bytes),
                 }
                 self.sfr_set(addr, 0);
+                self.periph.hst[crate::hle::ST_SPI1_DMA] += 1;
                 self.spi1_done(n);
             }
             _ => self.sfr_set(addr, value),
@@ -1120,6 +1177,8 @@ impl Soc {
     /// then marks the DMA as running, so an interrupt at the start found its handler idle, which
     /// returned without clearing it, again and again.
     fn spi1_done(&mut self, bytes: u32) {
+        self.periph.hst[crate::hle::ST_SPI1] += 1;
+        self.periph.hst[crate::hle::ST_SPI1_BYTES] += bytes as u64;
         let irq = self.sfr_get(0x11d00) & 0x2000 != 0;
         if self.board == Board::Smk37 || irq || self.lcd_timed {
             let baud = self.sfr_get(0x11d04);
@@ -1135,6 +1194,11 @@ impl Soc {
     }
 }
 
+fn rti_service() -> bool {
+    static V: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("FM1_RTI_SERVICE").is_some_and(|v| v != "0"));
+    *V
+}
+
 /// `Soc::lcd_timed` as the native front ends (fm1-live, fm1-emu) take it from the environment: the
 /// timed LCD is part of the realistic mode, on with FM1_STRICT=1 or FM1_LCD_TIMED=1, and
 /// FM1_LCD_INSTANT=1 turns it off again (also under FM1_STRICT). Off by default, so the default
@@ -1146,6 +1210,10 @@ pub fn lcd_timed_from_env() -> bool {
 }
 
 impl Bus for Soc {
+    #[inline]
+    fn poll(&mut self) {
+        crate::par::service(self);
+    }
     fn irq_window(&mut self) {
         if self.periph.any_pending() {
             self.periph.next_due = 0;
@@ -1153,6 +1221,30 @@ impl Bus for Soc {
     }
     fn service(&mut self) {
         self.periph.next_due = 0;
+    }
+    /// `rti` on core 0 (FM1_RTI_SERVICE=1: the old way, `service`): "in an ISR" is updated here,
+    /// as the run loop would before the next block (`cpu0_between`), and the run stops only with
+    /// an interrupt pending, which the end of the handler may now let in. Without one, the run
+    /// loop's stop would have found nothing due (`advance(0)` before the next due tick changes
+    /// nothing but `next_due`, set back to the same `next_event`). Baud Girl returns from ~62,000
+    /// interrupts a second; each was a trip through the run loop.
+    fn rti(&mut self, core: u32, depth: usize) {
+        if core != 0 || rti_service() {
+            return self.service();
+        }
+        self.periph.in_isr = depth > 0;
+        if self.periph.any_pending() {
+            self.periph.next_due = 0;
+        }
+        // the interrupt was taken out of a remembered wait round (`machine::LoopSkip`):
+        // the run loop looks where the handler returns, and skips the wait from there
+        if depth == 0 && self.loop_skip.watch {
+            self.loop_skip.watch = false;
+            self.periph.next_due = 0;
+        }
+    }
+    fn pending_prio(&self) -> Option<Option<u8>> {
+        Some(if self.periph.any_pending() { self.pending_irq().map(|(_, p)| p) } else { None })
     }
 
     /// A word an FM-1 raises the illegal-instruction exception on (fm1-isa's `illegal` classes:
@@ -1171,7 +1263,12 @@ impl Bus for Soc {
 
     fn idle(&mut self, core: u32) {
         if core == 0 {
+            fm1_core::cnt::set_phase(fm1_core::cnt::WAIT);
+            fm1_core::cnt::bump(fm1_core::cnt::IDLE);
+            fm1_core::cnt::ev("idle", self.periph.cycles);
+            let c0 = self.periph.cycles;
             self.periph.idle();
+            fm1_core::cnt::add(fm1_core::cnt::SKIPCYC, self.periph.cycles - c0);
         } else {
             self.cpu1_idle = true; // (a runner stepping core 1 against the SoC: fm1-emu's)
         }
@@ -1180,6 +1277,10 @@ impl Bus for Soc {
     fn spin(&mut self, core: u32, addr: u32) {
         if self.cpu1_running {
             self.waits[core as usize & 1] = Some(Wait::Byte(addr));
+            if core == 0 {
+                // (a micro-op in compiled code: the run stops here, as after a stepped one)
+                self.periph.next_due = 0;
+            }
         }
     }
 
@@ -1188,6 +1289,9 @@ impl Bus for Soc {
             (true, Some(c)) if c != core => {
                 if self.cpu1_running {
                     self.waits[core as usize & 1] = Some(Wait::Lock);
+                    if core == 0 {
+                        self.periph.next_due = 0;
+                    }
                 }
                 false
             }
@@ -1211,7 +1315,43 @@ impl Bus for Soc {
     fn irq_pending(&self) -> bool {
         self.periph.any_pending()
     }
+    /// P33's CON and DAT words (the key-matrix scan's ~0.7 M accesses a second on Baud Girl):
+    /// a read of either is its field (CON without its busy bits, `P33::read`), a write of DAT
+    /// only stores it (`P33::write`; `p33_event` then finds nothing, as no transfer ran). Not
+    /// CON's write, which runs a transfer. (FM1_JIT_MMIO=0: none, through the bus as before.)
+    fn jit_mmio(addr: u32, store: bool) -> Option<(u32, u32)> {
+        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("FM1_JIT_MMIO").map_or(true, |v| v != "0"));
+        if !*ON {
+            return None;
+        }
+        let p33 = std::mem::offset_of!(Soc, p33);
+        let (off, clear) = match (addr, store) {
+            (p33::P33::CON, false) => (p33 + p33::P33::OFF_CON, 0x12),
+            (p33::P33::DAT, _) => (p33 + p33::P33::OFF_DAT, 0),
+            _ => return None,
+        };
+        u32::try_from(off).ok().map(|off| (off, clear))
+    }
+    fn jit_t4() -> Option<fm1_core::JitT4> {
+        if !crate::hle::timer() {
+            return None;
+        }
+        let mut t = crate::periph::Periph::jit_t4_layout();
+        t.block = u32::try_from(std::mem::offset_of!(Soc, periph)).ok()?;
+        let ok = [t.in_isr, t.core1, t.watch, t.isr_watch].iter().all(|&o| o < 4096) && [t.on, t.streak, t.isr_streak].iter().all(|&o| o % 4 == 0 && o < 16384)
+            && [t.cycles, t.base, t.last, t.isr_last, t.hz].iter().all(|&o| o % 8 == 0 && o < 32768);
+        ok.then_some(t)
+    }
+    fn jit_mmio_ptr(addr: u32) -> Option<u32> {
+        // GPIO port A's output word: plain SFR storage, read back around each bit-banged edge
+        // of the key matrix's shift registers (the writes stay with the helper: they clock it)
+        if !crate::hle::timer() || addr != 0x50000 {
+            return None;
+        }
+        u32::try_from(std::mem::offset_of!(Soc, sfr_lo_addr)).ok()
+    }
     fn jit_mem(&mut self) -> Option<fm1_core::JitMem> {
+        self.sfr_lo_addr = self.sfr_lo.as_ptr() as usize;
         Some(fm1_core::JitMem {
             ram: self.ram.as_mut_ptr(),
             ram_base: RAM_BASE,
@@ -1220,6 +1360,10 @@ impl Bus for Soc {
             xip: self.xip.as_ptr(),
             xip_base: XIP_BASE,
             xip_len: self.xip.len() as u32,
+            // SRAM2: plain memory, never marked as code (`code_mark` marks `ram` only)
+            ram2: if sram2_inline() { self.sram2.as_mut_ptr() } else { std::ptr::null_mut() },
+            ram2_base: SRAM2_BASE,
+            ram2_len: if sram2_inline() { self.sram2.len() as u32 } else { 0 },
         })
     }
     fn code_writes(&self) -> Option<u64> {
@@ -1327,6 +1471,19 @@ impl Bus for Soc {
         self.write8_slow(addr, value)
     }
 
+    fn test_set8(&mut self, addr: u32) -> u8 {
+        let o = addr.wrapping_sub(RAM_BASE);
+        if (o as usize) < self.ram.len() && !self.ram.is_code(o) {
+            // atomic: core 1 on a thread of its own takes the same locks (`par::ParBus`)
+            // SAFETY: o lies inside the RAM
+            let b = unsafe { std::sync::atomic::AtomicU8::from_ptr(self.ram.as_mut_ptr().add(o as usize)) };
+            return b.swap(0xff, std::sync::atomic::Ordering::AcqRel);
+        }
+        let old = self.read8(addr);
+        self.write8(addr, 0xff);
+        old
+    }
+
     #[inline(always)]
     fn write16(&mut self, addr: u32, value: u16) {
         if addr & 1 != 0 && self.strict_align && (addr.wrapping_sub(RAM_BASE) as usize) < self.ram.len() {
@@ -1356,9 +1513,146 @@ impl Bus for Soc {
     }
 }
 
+/// FM1_SRAM2_INLINE (default on; 0 off): compiled code reads and writes SRAM2 itself
+/// (`JitMem::ram2`), and the core-1 worker's bus too (`par::ParBus`), instead of through the bus.
+pub(crate) fn sram2_inline() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("FM1_SRAM2_INLINE").map_or(true, |v| v != "0"));
+    *ON
+}
+
+/// Where compiled code finds what a store to GPIO port A's output word (0x50000) changes,
+/// for a store it makes itself (`Soc::jit_gpio_a`). Offsets in bytes; `fast`, `periph` and
+/// `sfr_ptr` from the Soc, `pa_out` and `sr_shift` from the Periph.
+#[derive(Clone, Copy, Debug)]
+pub struct JitGpioA {
+    /// `Soc::gpio_fast` (u32): 0, every store to the helper
+    pub fast: u32,
+    pub periph: u32,
+    /// the port's output (u32) and the key matrix's shift register (u16)
+    pub pa_out: u32,
+    pub sr_shift: u32,
+    /// the pointer to the plain SFR words (`sfr_lo_addr`, set by `jit_mem`): 0x50000's at +0x50000
+    pub sfr_ptr: u32,
+    /// port H's output (u32, from the Periph): a store to 0x501C0 likewise, where its LED lines
+    /// (PH6, PH9) stay as they were
+    pub ph_out: u32,
+}
+
+/// Where compiled code finds P33's port (`Soc::jit_p33`): offsets from the Soc (`p33`) and
+/// from the P33 (the rest; `regs` is the pointer to its register bank).
+#[derive(Clone, Copy, Debug)]
+pub struct JitP33 {
+    pub p33: u32,
+    pub con: u32,
+    pub dat: u32,
+    pub step: u32,
+    pub cmd: u32,
+    pub addr: u32,
+    pub regs: u32,
+}
+
+impl Soc {
+    /// (FM1_JIT_GPIO, default on; 0 off) A store to GPIO port A's output word made by
+    /// compiled code itself, where it changes nothing timed and nothing the matrix shows: the
+    /// LED lines (PA9, PA10) unchanged and no RCLK (PA1) rising edge. It writes the port's word
+    /// (`Periph::pa_out` and the SFR word) and clocks SER (PA4) into the shift register on an
+    /// SRCLK (PA3) rising edge, as `Periph::pa_write` does; every other store goes to the helper.
+    /// The LED time the helper would have credited at each such store is credited at the next
+    /// store it gets (or `led_peek`): the LED lines and the latched columns did not change in
+    /// between, so the sums are the same (`Periph::led_credit`).
+    pub fn jit_gpio_a() -> Option<JitGpioA> {
+        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("FM1_JIT_GPIO").map_or(true, |v| v != "0"));
+        if !*ON {
+            return None;
+        }
+        let (pa_out, sr_shift, ph_out) = crate::periph::Periph::gpio_a_layout();
+        Some(JitGpioA {
+            ph_out,
+            fast: u32::try_from(std::mem::offset_of!(Soc, gpio_fast)).ok()?,
+            periph: u32::try_from(std::mem::offset_of!(Soc, periph)).ok()?,
+            pa_out,
+            sr_shift,
+            sfr_ptr: u32::try_from(std::mem::offset_of!(Soc, sfr_lo_addr)).ok()?,
+        })
+    }
+
+    /// (FM1_JIT_P33, default on; 0 off) P33's CON written by compiled code itself: a
+    /// deselect, a select without a transfer, and the transfers that only shift a command, an
+    /// address or a register read (`P33::write`'s steps 0, 1, a read at 2, and past 2). A
+    /// register write (step 2 of a write command: it may feed the watchdog or reset the chip)
+    /// goes to the helper.
+    pub fn jit_p33() -> Option<JitP33> {
+        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("FM1_JIT_P33").map_or(true, |v| v != "0"));
+        if !*ON {
+            return None;
+        }
+        let l = p33::P33::layout();
+        Some(JitP33 { p33: u32::try_from(std::mem::offset_of!(Soc, p33)).ok()?, ..l })
+    }
+
+    /// (FM1_JIT_SFR, default on; 0 off) Word ranges [lo, hi) whose aligned loads only read
+    /// the SFR word kept for them (`sfr_lo`, through `sfr_lo_addr`), but for one word in each
+    /// (`except`, 0 for none): JL_ANA but its DAC trim measurement, and GPIO port H's output word. With the offset of the
+    /// pointer.
+    pub fn jit_sfr_plain() -> Option<(u32, Vec<(u32, u32, u32)>)> {
+        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("FM1_JIT_SFR").map_or(true, |v| v != "0"));
+        if !*ON {
+            return None;
+        }
+        const _: () = assert!(0x11a00 <= SFR_LO_END);
+        // (port H's output word too: the FM-1's LED lines, plain for every board)
+        Some((u32::try_from(std::mem::offset_of!(Soc, sfr_lo_addr)).ok()?, vec![(0x11900, 0x11a00, 0x11978), (0x501c0, 0x501c4, 0)]))
+    }
+
+    /// (FM1_JIT_SFR as `jit_sfr_plain`) The USB controller's CON1 (0x11804) read by
+    /// compiled code without a cable (the SIE off: CON1 as written, no done bit or data, as
+    /// `Usb::read`): (offset of the Usb from the Soc, of `cable`, of `con1` from the Usb).
+    pub fn jit_usb() -> Option<(u32, u32, u32)> {
+        Self::jit_sfr_plain()?;
+        let (cable, con1) = usb::Usb::layout();
+        Some((u32::try_from(std::mem::offset_of!(Soc, usb)).ok()?, cable, con1))
+    }
+
+    /// (FM1_JIT_ADC, default on; 0 off) The FM-1's SARADC in compiled code (while
+    /// `gpio_fast`: the FM-1's board, whose conversions are instant): reads of CON (its done
+    /// bit) and RES, and CON's writes that `Periph::write` answers without the clock or the
+    /// matrix: no bit 6; an acknowledge (bit 6 without 4) while IRQ 24 is off; a conversion of
+    /// channel 2 and up (the value set for it) that leaves IRQ 24's enable as it was. A
+    /// conversion of a matrix row (channels 0, 1: the key's reading now) or one that changes
+    /// IRQ 24 goes to the helper.
+    pub fn jit_adc() -> Option<JitAdc> {
+        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("FM1_JIT_ADC").map_or(true, |v| v != "0"));
+        if !*ON {
+            return None;
+        }
+        let l = crate::periph::Periph::adc_layout();
+        Some(JitAdc {
+            fast: u32::try_from(std::mem::offset_of!(Soc, gpio_fast)).ok()?,
+            periph: u32::try_from(std::mem::offset_of!(Soc, periph)).ok()?,
+            ..l
+        })
+    }
+}
+
+/// Where compiled code finds the SARADC (`Soc::jit_adc`): `fast`, `periph` from the Soc,
+/// the rest from the Periph (`con` u32, `value` [u16; 16], `done` and `irq` bool, `sample` u16).
+#[derive(Clone, Copy, Debug)]
+pub struct JitAdc {
+    pub fast: u32,
+    pub periph: u32,
+    pub con: u32,
+    pub value: u32,
+    pub done: u32,
+    pub irq: u32,
+    pub sample: u32,
+}
+
 impl Soc {
     #[inline(never)]
     fn read32_slow(&mut self, addr: u32) -> u32 {
+        fm1_core::cnt::bump(fm1_core::cnt::SLOWR);
+        #[cfg(fm1_count)]
+        fm1_core::cnt::hist("slow_read32", (addr & !3) as u64, &(addr & !3));
         match self.region(addr) {
             Region::Xip => {
                 let o = (addr - XIP_BASE) as usize;
@@ -1489,6 +1783,7 @@ impl Soc {
 
     #[inline(never)]
     fn write32_slow(&mut self, addr: u32, value: u32) {
+        fm1_core::cnt::bump(fm1_core::cnt::SLOWW);
         match self.region(addr) {
             Region::Xip | Region::XipFlash => self.log_unknown(addr, 4, true, value), // flash writes go via the ROM
             Region::Ram => self.ram.write32_end(addr - RAM_BASE, value),

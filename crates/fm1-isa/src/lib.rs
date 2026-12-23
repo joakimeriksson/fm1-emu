@@ -237,6 +237,52 @@ fn covers(e: &IsaEntry, win: u64) -> bool {
 
 /// Decode from a zero-extended little-endian window of up to 6 bytes.
 pub fn decode_win(win: u64, addr: u32) -> Result<Instruction, DecodeError> {
+    // FM1_ISA_SCAN=1: the whole table for every decode, as before the indexed decode (for comparisons)
+    static SCAN: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("FM1_ISA_SCAN").is_ok_and(|v| v != "0"));
+    if *SCAN {
+        return decode_win_scan(win, addr);
+    }
+    decode_among(win, addr, candidates(win as u16).iter().map(|&i| &generated_isa::ISA[i as usize]))
+}
+
+/// `decode_win` as it was before the indexed decode: every class of the table looked at. The reference the
+/// indexed scan is tested against.
+pub fn decode_win_scan(win: u64, addr: u32) -> Result<Instruction, DecodeError> {
+    decode_among(win, addr, generated_isa::ISA.iter())
+}
+
+/// The classes of the table a window starting with these two bytes can match, in the
+/// table's order: those whose mask and match agree with them in the low 16 bits. Every class
+/// outside the list fails `(win & mask) == match_` for such a window, so a scan of the list finds
+/// what a scan of the table finds, in the same order. A list is made the first time its two bytes
+/// are met (one pass over the table, what every decode cost before) and kept for the process.
+/// Guest code met for the first time was decoded at ~38 us an instruction on a Cortex-A53: a
+/// note or a screen that ran a few thousand new instructions held the emulator for 20-150 ms.
+fn candidates(low: u16) -> &'static [u16] {
+    static LISTS: std::sync::LazyLock<Vec<std::sync::OnceLock<Box<[u16]>>>> =
+        std::sync::LazyLock::new(|| (0..1 << 16).map(|_| std::sync::OnceLock::new()).collect());
+    // (a list is made from the list of its first byte alone, itself made from the table once: a
+    // tenth of the table to look at, since making the lists was what was left of a first decode)
+    static FIRST: std::sync::LazyLock<Vec<Box<[u16]>>> = std::sync::LazyLock::new(|| {
+        (0..256u64)
+            .map(|b| generated_isa::ISA.iter().enumerate().filter(|(_, e)| (b & e.mask & 0xff) == (e.match_ & 0xff)).map(|(i, _)| i as u16).collect())
+            .collect()
+    });
+    LISTS[low as usize].get_or_init(|| {
+        let low = low as u64;
+        FIRST[low as usize & 0xff]
+            .iter()
+            .copied()
+            .filter(|&i| {
+                let e = &generated_isa::ISA[i as usize];
+                (low & e.mask & 0xffff) == (e.match_ & 0xffff)
+            })
+            .collect()
+    })
+}
+const _: () = assert!(generated_isa::ISA.len() <= u16::MAX as usize);
+
+fn decode_among(win: u64, addr: u32, classes: impl Iterator<Item = &'static IsaEntry>) -> Result<Instruction, DecodeError> {
     // the FPU first: its encodings never appear in the objdump corpora, and the float
     // compares are the integer ones plus a flag bit the corpus masks may not pin down
     for e in fpu::FPU.iter().chain(fpu::FLAG_BRANCH) {
@@ -247,7 +293,7 @@ pub fn decode_win(win: u64, addr: u32) -> Result<Instruction, DecodeError> {
     let mut best: Option<&'static IsaEntry> = None;
     // a word a class's mask takes but `covers` does not: it changes nothing on an FM-1
     let mut nothing = false;
-    for e in generated_isa::ISA {
+    for e in classes {
         if (win & e.mask) == e.match_ && !covers(e, win) {
             nothing = true;
         } else if (win & e.mask) == e.match_ {
@@ -326,6 +372,44 @@ pub fn entry_count() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The indexed scan gives the class the scan of the whole table gives: for every
+    /// sample of every class with each of several tails after it, and for random windows.
+    #[test]
+    fn the_indexed_decode_is_the_table_scan() {
+        let same = |win: u64| {
+            let (a, b) = (decode_win(win, 0), decode_win_scan(win, 0));
+            match (&a, &b) {
+                (Ok(x), Ok(y)) => assert!(std::ptr::eq(x.entry, y.entry), "{win:#x}: {} against {}", x.entry.name, y.entry.name),
+                (Err(_), Err(_)) => {}
+                _ => panic!("{win:#x}: {} against {}", a.is_ok(), b.is_ok()),
+            }
+        };
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut n = 0u64;
+        for (k, e) in generated_isa::ISA.iter().enumerate() {
+            // (every sample of every 7th class, the first three of the others: the scan is slow)
+            let take = if k % 7 == 0 { usize::MAX } else { 3 };
+            for &sample in e.samples.iter().take(take) {
+                let bits = e.len as u32 * 8;
+                for tail in [0, u64::MAX, rnd()] {
+                    let win = if bits >= 48 { sample } else { (sample | tail << bits) & 0xffff_ffff_ffff };
+                    same(win);
+                    n += 1;
+                }
+            }
+        }
+        for _ in 0..200_000 {
+            same(rnd() & 0xffff_ffff_ffff);
+        }
+        assert!(n > 1000);
+    }
 
     fn le(hex: &str) -> Result<Instruction, DecodeError> {
         decode_bytes(&hex::bytes(hex), 0)

@@ -7,3 +7,7 @@ license.workspace = true
 
 [dependencies]
 fm1-isa = { path = "../fm1-isa" }
+
+[lints.rust]
+# (counters for profiling: RUSTFLAGS="--cfg fm1_count" or "--cfg fm1_state")
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fm1_count)", "cfg(fm1_state)"] }

@@ -30,6 +30,10 @@ pub struct Lcd {
     /// pixels received since the last RAMWR (trace aid)
     pub pixels_in_window: u64,
     pub display_on: bool,
+    /// rows [dirty_lo, dirty_hi) hold pixels changed since a viewer last reset the pair
+    /// (to u16::MAX, 0): the port copies only these. Not part of the machine's state.
+    pub dirty_lo: u16,
+    pub dirty_hi: u16,
 }
 
 impl Default for Lcd {
@@ -54,6 +58,8 @@ impl Lcd {
             inverted: false,
             pixels_in_window: 0,
             display_on: false,
+            dirty_lo: 0,
+            dirty_hi: H as u16,
         }
     }
 
@@ -103,6 +109,7 @@ impl Lcd {
             0x28 => self.display_on = false,
             0x01 => {
                 self.fb.fill(0x0000);
+                (self.dirty_lo, self.dirty_hi) = (0, H as u16);
                 self.revision = self.revision.wrapping_add(1);
                 self.display_on = false;
                 self.inverted = false;
@@ -141,6 +148,8 @@ impl Lcd {
         if x < W && y < H && self.fb[y * W + x] != px {
             self.fb[y * W + x] = px;
             self.revision = self.revision.wrapping_add(1);
+            self.dirty_lo = self.dirty_lo.min(y as u16);
+            self.dirty_hi = self.dirty_hi.max(y as u16 + 1);
         }
         // advance through the window
         if self.cursor.0 >= x1 {

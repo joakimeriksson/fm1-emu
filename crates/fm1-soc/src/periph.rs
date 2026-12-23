@@ -198,9 +198,13 @@ pub struct Periph {
     last_cnt_read: u64,
     /// Consecutive close TIMER4 reads outside ISRs (a poll needs 3).
     cnt_streak: u32,
+    /// The same inside ISRs (`fm1_core::JitT4`'s `isr_last` / `isr_streak`): not watched
+    /// (`t4_isr_watch` stays off), kept for the compiled code's layout.
+    isr_cnt_read: u64,
+    isr_streak: u32,
     /// Nothing timed happens before this cycle (0 = recompute): `advance`
     /// returns at once until then.
-    pub(crate) next_due: u64,
+    pub next_due: u64,
     /// At most this many ticks per stretch of compiled code (`tick_room`): with two cores the
     /// JIT must hand back after a slice, or a loop waiting on cpu1 spins until the next event
     /// (up to 2^30 instructions) before cpu1 runs at all.
@@ -321,6 +325,23 @@ pub struct Periph {
     adc_sample: u16,
     /// Scheduled front-panel actions: (cycle, action).
     pub script: VecDeque<(u64, Action)>,
+    /// survey counters (`crate::hle::ST_*`)
+    pub hst: [u64; crate::hle::ST_N],
+    /// (FM1_HLE_SCAN) columns latched in the sweep under way (bit = column), a sweep was
+    /// completed since the last SPI2 transfer began, when the last sweep's first transfer ends,
+    /// the panel is quiet from this cycle on, and a held transfer's hardware end (0: none held)
+    scan_swept: u16,
+    scan_sweep_done: bool,
+    scan_last_start: u64,
+    scan_quiet_from: u64,
+    scan_held_hw: u64,
+    /// `hz` once TIMER4's count has been read through the helper with one tick a cycle; 0:
+    /// compiled code leaves the read to the helper
+    t4_jit_hz: u64,
+    /// `read_t4_count` looks for polls outside ISRs (`skip_idle`); inside them it does
+    /// not (always off: compiled code computes those reads itself)
+    t4_watch: bool,
+    t4_isr_watch: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -391,6 +412,8 @@ impl Default for Periph {
             core1_polls: false,
             last_cnt_read: 0,
             cnt_streak: 0,
+            isr_cnt_read: 0,
+            isr_streak: 0,
             next_due: 0,
             skipped: 0,
             room_cap: u64::MAX,
@@ -431,6 +454,15 @@ impl Default for Periph {
             adc_next: u64::MAX,
             spi2_pending: false,
             spi2_next: u64::MAX,
+            hst: [0; crate::hle::ST_N],
+            scan_swept: 0,
+            scan_sweep_done: false,
+            scan_last_start: 0,
+            scan_quiet_from: 0,
+            scan_held_hw: 0,
+            t4_jit_hz: 0,
+            t4_watch: false,
+            t4_isr_watch: false,
             usb_next: u64::MAX,
             usb_period: 0,
             usb_sof_irq: false,
@@ -670,6 +702,7 @@ impl Periph {
                 self.enc_state[i] = ((s + self.enc_pending[i].signum()) & 3) as u8;
                 self.enc_pending[i] -= self.enc_pending[i].signum();
                 self.enc_next[i] = self.cycles + self.enc_step();
+                self.scan_input_changed();
             }
         }
         while let Some((at, _)) = self.script.front() {
@@ -698,6 +731,8 @@ impl Periph {
             hz: old.hz,
             cycle_ticks: old.cycle_ticks,
             skip_idle: old.skip_idle,
+            hst: old.hst,
+            scan_quiet_from: old.scan_quiet_from,
             room_cap: old.room_cap,
             skipped: old.skipped,
             spi1_wire: old.spi1_wire,
@@ -736,6 +771,9 @@ impl Periph {
 
     pub fn apply(&mut self, a: &Action) {
         self.next_due = 0;
+        if matches!(a, Action::Key { .. } | Action::Enc { .. } | Action::Pressure { .. } | Action::Adc { .. }) {
+            self.scan_input_changed();
+        }
         match *a {
             Action::Key { id, down } => {
                 if self.board == crate::Board::Smk37 {
@@ -957,7 +995,34 @@ impl Periph {
 
     // ---- registers ------------------------------------------------------
 
+    /// where compiled code finds TIMER4's inputs (`Bus::jit_t4`), offsets from `Periph`
+    pub(crate) fn jit_t4_layout() -> fm1_core::JitT4 {
+        use std::mem::offset_of;
+        let o = |x: usize| x as u32;
+        fm1_core::JitT4 {
+            addr: 0x10804,
+            block: 0,
+            cycles: o(offset_of!(Periph, cycles)),
+            base: o(offset_of!(Periph, t4_base)),
+            last: o(offset_of!(Periph, last_cnt_read)),
+            streak: o(offset_of!(Periph, cnt_streak)),
+            isr_last: o(offset_of!(Periph, isr_cnt_read)),
+            isr_streak: o(offset_of!(Periph, isr_streak)),
+            watch: o(offset_of!(Periph, t4_watch)),
+            isr_watch: o(offset_of!(Periph, t4_isr_watch)),
+            in_isr: o(offset_of!(Periph, in_isr)),
+            core1: o(offset_of!(Periph, core1_load)),
+            on: o(offset_of!(Periph, t4_con)),
+            hz: o(offset_of!(Periph, t4_jit_hz)),
+            rate: T4_HZ,
+            close: std::env::var("FM1_HLE_T4_CLOSE").ok().and_then(|v| v.parse().ok()).unwrap_or(64),
+        }
+    }
+
     pub(crate) fn read_t4_count(&mut self) -> u32 {
+        // compiled code may compute the count itself from now on (`jit_t4_layout`)
+        self.t4_jit_hz = if self.cycle_ticks == 1 { self.hz } else { 0 };
+        (self.t4_watch, self.t4_isr_watch) = (self.skip_idle, false);
         if self.t4_con & 1 == 0 {
             return 0;
         }
@@ -981,7 +1046,7 @@ impl Periph {
                 // never past the next event, and at most 20 us at a
                 // time: the loop re-checks its own deadline (an
                 // uncapped jump once crossed a whole boot delay)
-                let next = self.next_event().min(self.cycles + self.hz / 50_000);
+                let next = self.next_event().min(self.cycles + self.hz / 1_000_000 * t4_skip_us());
                 if next > self.cycles + 1 {
                     self.skipped += next - 1 - self.cycles;
                     self.cycles = next - 1;
@@ -1375,9 +1440,19 @@ impl Periph {
     /// (a clock of 0 would divide by it).
     pub fn spi1_start(&mut self, bytes: u32, baud: u32, irq: bool) {
         let clk = (60_000_000 / (baud as u64 + 1)).max(1);
-        let dur = (bytes.max(1) as u64 * 8 * self.hz / clk).max(1);
+        let wire = (bytes.max(1) as u64 * 8 * self.hz / clk).max(1);
+        self.spi1_wire += wire;
+        // (FM1_HLE_LCD) the FM-1's LCD: the transfer ends as soon as its driver can take it
+        let dur = if self.board == crate::Board::Fm1 && crate::hle::lcd() {
+            let d = crate::hle::lcd_div();
+            wire.min(if d == 0 { crate::hle::lcd_cyc() } else { (wire / d).max(crate::hle::lcd_cyc()) })
+        } else {
+            wire
+        };
         self.spi1_done_at = self.cycles + dur;
-        self.spi1_wire += dur;
+        if irq {
+            self.hst[crate::hle::ST_SPI1_IRQ] += 1;
+        }
         if irq {
             self.spi1_irq_at = self.spi1_done_at;
             self.next_due = 0;
@@ -1404,6 +1479,35 @@ impl Periph {
                 None => (clocks as u128 * self.hz as u128 / 48_000_000).min(u64::MAX as u128) as u64,
             };
             self.spi2_next = self.cycles.saturating_add(dur.max(1));
+            self.hst[crate::hle::ST_SPI2_IRQ] += 1;
+            self.scan_held_hw = 0;
+            // (FM1_HLE_SCAN) a new sweep begins: with the panel quiet, at the heartbeat's pace
+            if self.scan_sweep_done && self.board == crate::Board::Fm1 && crate::hle::scan() {
+                self.scan_sweep_done = false;
+                if self.cycles >= self.scan_quiet_from && self.enc_pending.iter().all(|&p| p == 0) {
+                    let at = self.scan_last_start.saturating_add(self.hz / crate::hle::scan_hz());
+                    if at > self.spi2_next {
+                        self.scan_held_hw = self.spi2_next;
+                        self.spi2_next = at;
+                        self.hst[crate::hle::ST_SWEEP_HELD] += 1;
+                    }
+                }
+                self.scan_last_start = self.spi2_next;
+            }
+        } else {
+            self.hst[crate::hle::ST_SPI2_POLL] += 1;
+        }
+    }
+
+    /// the panel's input changed: the key scan runs at hardware pace for a while, and a
+    /// sweep held for the heartbeat starts now (no later than its hardware time)
+    fn scan_input_changed(&mut self) {
+        self.scan_quiet_from = self.cycles.saturating_add(self.hz / 1000 * crate::hle::scan_hold_ms());
+        if self.scan_held_hw != 0 && self.spi2_next != u64::MAX {
+            self.spi2_next = self.scan_held_hw.max(self.cycles + 1);
+            self.scan_last_start = self.spi2_next;
+            self.scan_held_hw = 0;
+            self.next_due = 0;
         }
     }
 
@@ -1419,6 +1523,24 @@ impl Periph {
         }
     }
 
+    /// (`Soc::jit_gpio_a`) the offsets of `pa_out` (u32) and `sr_shift` (u16)
+    pub(crate) fn adc_layout() -> crate::JitAdc {
+        use std::mem::offset_of;
+        crate::JitAdc {
+            fast: 0,
+            periph: 0,
+            con: offset_of!(Periph, adc_con) as u32,
+            value: offset_of!(Periph, adc_value) as u32,
+            done: offset_of!(Periph, adc_done) as u32,
+            irq: offset_of!(Periph, adc_irq) as u32,
+            sample: offset_of!(Periph, adc_sample) as u32,
+        }
+    }
+
+    pub(crate) fn gpio_a_layout() -> (u32, u32, u32) {
+        (std::mem::offset_of!(Periph, pa_out) as u32, std::mem::offset_of!(Periph, sr_shift) as u32, std::mem::offset_of!(Periph, ph_out) as u32)
+    }
+
     fn pa_write(&mut self, v: u32) {
         let old = self.pa_out;
         self.pa_out = v;
@@ -1429,6 +1551,17 @@ impl Periph {
         if old & 2 == 0 && v & 2 != 0 {
             // RCLK rising edge: outputs follow the shift register
             self.sr_latched = self.sr_shift;
+            self.hst[crate::hle::ST_LATCH] += 1;
+            if self.in_isr {
+                self.hst[crate::hle::ST_LATCH_ISR] += 1;
+            }
+            // a sweep: every one of the 11 columns selected (driven low) at least once
+            self.scan_swept |= !self.sr_latched & 0x7ff;
+            if self.scan_swept == 0x7ff {
+                self.scan_swept = 0;
+                self.scan_sweep_done = true;
+                self.hst[crate::hle::ST_SWEEP] += 1;
+            }
         }
     }
 
@@ -1467,10 +1600,12 @@ impl Periph {
     /// Row bits (0..5) pulled low by a closed contact in a selected column.
     fn closed_rows(&self) -> u32 {
         let mut rows = 0u32;
-        for col in 0..11usize {
-            if self.sr_latched & (1 << col) != 0 {
-                continue; // column not selected (active low)
-            }
+        // the selected columns (active low), usually one: called twice per matrix step (Baud
+        // Girl reads the rows ~145,000 times a second), so only those are walked
+        let mut sel = !self.sr_latched & 0x7ff;
+        while sel != 0 {
+            let col = sel.trailing_zeros() as usize;
+            sel &= sel - 1;
             for (row, keys) in KEYMAP.iter().enumerate() {
                 let id = keys[col];
                 if id >= 0 && self.keys_down[id as usize] {
@@ -2084,4 +2219,10 @@ mod tests {
             }
         }
     }
+}
+
+/// FM1_T4_SKIP_US: the longest a polling loop's TIMER4 reads skip at a time (default 20 us).
+pub(crate) fn t4_skip_us() -> u64 {
+    static V: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| std::env::var("FM1_T4_SKIP_US").ok().and_then(|v| v.parse().ok()).unwrap_or(20));
+    *V
 }

@@ -21,10 +21,50 @@
 use crate::flaky::FlakyCore1;
 use crate::fwsc::{self, UsrLayout};
 use crate::{p33, stock_boot, stock_from_package, FlashPart, Region, Soc, Stock, Wait, XipCache, FLASH_SIZE, RAM_BASE, VEC_BASE};
-use fm1_core::{Bus, Cpu, PlainState};
+use fm1_core::{cnt, Bus, Cpu, PlainState};
 
 /// cpu0 runs in slices of this many instructions once cpu1 is running, cpu1 after each.
 pub const SLICE: u32 = 1024;
+
+/// Experiment: cpu0's slice (FM1_SLICE, default `soc_slice`) and cpu1's busy chunk (FM1_CORE1_CHUNK,
+/// default 256). Larger values mean fewer switches between the cores; they change timing.
+fn slice_env() -> Option<u32> {
+    static V: std::sync::LazyLock<Option<u32>> = std::sync::LazyLock::new(|| {
+        std::env::var("FM1_SLICE").ok().and_then(|v| v.parse().ok()).filter(|&v| v >= 64)
+    });
+    *V
+}
+
+/// The slice: FM1_SLICE when set, else `SLICE`.
+pub fn soc_slice(_soc: &Soc) -> u32 {
+    slice_env().unwrap_or(SLICE)
+}
+/// FM1_CORE1_REARM: how many times a core 1 run may start a new idle probe (default 64, was 16;
+/// 0: off). A core 1 that polls between jobs went on running its polling loop for real once 16
+/// were spent (the probes are exact).
+pub(crate) fn core1_rearms() -> u32 {
+    static V: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| {
+        std::env::var("FM1_CORE1_REARM").ok().and_then(|v| v.parse().ok()).unwrap_or(64)
+    });
+    *V
+}
+
+/// `core1_rearms`, times a divider while the key scan is held to its heartbeat (FM1_HLE_SCAN):
+/// with fewer key-scan interrupts core 1's polling loop between jobs runs longer between them,
+/// and with too few probes a run it was run out for real.
+pub(crate) fn core1_rearms_for(soc: &Soc) -> u32 {
+    // (FM1_HLE_SCAN) a key scan held to its heartbeat: as a divider of the hardware's
+    // ~4.5 kHz sweeps
+    let div = if soc.periph.hst[crate::hle::ST_SWEEP_HELD] != 0 { crate::hle::scan_rearm_div() } else { 1 };
+    core1_rearms().saturating_mul(div.min(1 << 16) as u32)
+}
+
+pub(crate) fn core1_chunk() -> u64 {
+    static V: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
+        std::env::var("FM1_CORE1_CHUNK").ok().and_then(|v| v.parse().ok()).filter(|&v| v >= 64).unwrap_or(256)
+    });
+    *V
+}
 
 /// cpu1's view of the SoC: no clock, a budget of ticks instead. `spent`: the ticks its
 /// instructions took, all of them (FM1_STRICT: one that costs more than is left of the budget, or a
@@ -41,6 +81,17 @@ pub struct Core1Bus<'a> {
 }
 
 impl Core1Bus<'_> {
+    #[inline(always)]
+    fn count_io(&mut self, a: u32) {
+        // (not the clock's counters, TIMER5's and the tick's, nor TIMER5's ignored count write:
+        // the worker serves those itself, `par::ParBus`)
+        // nor SRAM2, which the worker reads and writes itself too (`par::ParBus`)
+        if (a.wrapping_sub(RAM_BASE) as usize) >= self.soc.ram.len() && !matches!(a, 0x10904 | 0x1eef0f0)
+            && !(crate::sram2_inline() && (a.wrapping_sub(crate::SRAM2_BASE) as usize) < self.soc.sram2.len())
+        {
+            self.soc.core1_io += 1;
+        }
+    }
     /// A write that reset the chip (PR_PWR) ends cpu1's run at its next tick: cpu0 carries
     /// the reset out at once (`run_blocks`), and cpu1 makes no writes the chip would not.
     #[inline]
@@ -57,12 +108,15 @@ impl Core1Bus<'_> {
 // cpu0's to zero) and `idle` (core 1's sleep, not cpu0's idle skip).
 impl Bus for Core1Bus<'_> {
     fn read8(&mut self, a: u32) -> u8 {
+        self.count_io(a);
         self.soc.core1_read8(a)
     }
     fn read16(&mut self, a: u32) -> u16 {
+        self.count_io(a);
         self.soc.core1_read16(a)
     }
     fn read32(&mut self, a: u32) -> u32 {
+        self.count_io(a);
         let v = self.soc.core1_read32(a);
         if self.soc.periph.core1_polls {
             self.budget = self.budget.min(1); // (`run_cpu1` ends the run there)
@@ -73,14 +127,17 @@ impl Bus for Core1Bus<'_> {
         self.soc.fetch32(a)
     }
     fn write8(&mut self, a: u32, v: u8) {
+        self.count_io(a);
         self.soc.write8(a, v);
         self.stop_at_reset();
     }
     fn write16(&mut self, a: u32, v: u16) {
+        self.count_io(a);
         self.soc.write16(a, v);
         self.stop_at_reset();
     }
     fn write32(&mut self, a: u32, v: u32) {
+        self.count_io(a);
         self.soc.write32(a, v);
         self.stop_at_reset();
     }
@@ -123,10 +180,17 @@ impl Bus for Core1Bus<'_> {
         if !set && self.until == Some(Wait::Lock) {
             self.budget = self.budget.min(1);
         }
+        // denied: the run ends here (a micro-op in compiled code runs on otherwise)
+        if self.soc.waits[1].is_some() {
+            self.budget = self.budget.min(1);
+        }
         got
     }
     fn spin(&mut self, core: u32, addr: u32) {
-        self.soc.spin(core, addr)
+        self.soc.spin(core, addr);
+        if self.soc.waits[1].is_some() {
+            self.budget = self.budget.min(1);
+        }
     }
     fn irq_window(&mut self) {
         // (cpu1's loop looks at its interrupts before every run; a short stretch ends soon)
@@ -265,6 +329,26 @@ impl Bus for Core1Loads<'_> {
 /// to the end of the slice the skip ended in, so the slices are where they would be, and core 1
 /// runs for that last slice (`run_dual`). Not with a core 1 that misreads (`Soc::flaky_core1`):
 /// its skipped rounds would have drawn from the generator.
+///
+/// **FM1_WAIT_IDLE=1 (`free`, not exact; on by default with FM1_HLE_WAIT).** A wait
+/// that only loads is treated as `idle` is. A round a probe has proved, whose instructions all
+/// read only registers, sp and what they load from RAM or the XIP image and write only
+/// registers (`Cpu::loads_only_at`: no store, no peripheral, no call into the bus), is kept as a
+/// `Known`: the registers and sp before each of its instructions, and every word it loaded or
+/// was decoded from, with its value. Whenever cpu0 is later at one of those instructions with
+/// those registers and the words still hold those values, the round is the same fixed point (a
+/// step of such an instruction is a function of the registers, sp and what it loads), so
+/// `run_blocks` skips its rounds up to the next event at once, without stepping, wherever the
+/// block loop looks, and does not count them against the run's instructions (the guest's
+/// instruction count and clock move as if they had run). An interrupt taken out of such a round
+/// asks for a look after its `rti` (`watch`), so the wait is found again where the handler
+/// returns into it. A firmware may wait so for each LCD transfer, for example.
+///
+/// What differs from running the rounds (and from the probes above, which count what they skip):
+/// cpu0's slices and `Machine::run`'s calls end after as many instructions *run*, so while cpu0
+/// waits they span more of the guest's time and core 1 is handed its cycles in longer pieces, up
+/// to the next event (as it is while cpu0 idles). The cycle at which cpu0 leaves the wait and
+/// everything it computes are the same; how the two cores' steps interleave is not.
 pub struct LoopSkip {
     /// FM1_NO_LOOPSKIP: off (for A/B runs; the result is the same)
     pub enabled: bool,
@@ -300,10 +384,66 @@ pub struct LoopSkip {
     /// (0 unless its run ended early there: a lock core 1 holds, a release). `run_dual` takes
     /// it, or drops it where the chip reset in that slice.
     pub(crate) passed: Option<(u64, u32, u32)>,
+    /// skips of a remembered round (no probe), and the cycles they skipped (also in `skipped`)
+    pub fast: u64,
+    pub fast_skipped: u64,
+    /// FM1_WAIT_IDLE (`Machine::start`): rounds remembered and skipped like
+    /// `idle` (see above); off, nothing below is used
+    pub free: bool,
+    /// an interrupt was taken out of a remembered round: look again after its `rti` (`Soc::rti`)
+    pub(crate) watch: bool,
+    known: Vec<Known>,
+    known_next: usize,
+    /// the lowest and highest pc of any remembered round (none: an empty range), looked at
+    /// before the list is
+    known_lo: u32,
+    known_hi: u32,
     // (buffers kept between probes)
     log: Vec<(u32, u32)>,
     seen: Vec<Visit>,
     scratch: Vec<(u32, u32)>,
+    /// the core before each of a probe's steps (None: not a plain state), the words its steps
+    /// loaded, and how many of its bus calls a remembered round may not have
+    states: Vec<Option<PlainState>>,
+    reads: Vec<(u32, u32)>,
+    impure: u32,
+}
+
+/// A round a probe proved and that only loads (see `LoopSkip`). Every instruction of it reads
+/// only registers, sp and what it loads, and writes only registers (`Cpu::loads_only_at`): so
+/// the round is the same from any plain state with these registers and sp, whatever else the
+/// core holds (an interrupt taken out of the wait leaves another return address in reti, a
+/// handler's repeat loop another `rep_start`), and it leaves the rest of the core alone.
+struct Known {
+    /// the core before each instruction of the round (all plain states), from the instruction
+    /// the probe began at; compared by pc, registers and sp (`PlainState::same_regs`)
+    states: Vec<Option<PlainState>>,
+    /// the lowest and highest pc among them
+    lo: u32,
+    hi: u32,
+    /// the aligned words the round loads and is decoded from, with what they held
+    reads: Vec<(u32, u32)>,
+}
+
+/// The remembered rounds kept (the oldest is replaced).
+const KNOWN_MAX: usize = 32;
+/// The longest round that is remembered.
+const KNOWN_LEN: usize = 64;
+
+/// FM1_WAIT_IDLE=1 (or `all`; not exact): see `LoopSkip`; 0: off. Unset: on with the HLE model
+/// (FM1_HLE_WAIT, default on). The same for every firmware.
+pub fn wait_idle(_xip: &[u8]) -> bool {
+    match std::env::var("FM1_WAIT_IDLE").as_deref() {
+        Ok(v) => !v.is_empty() && v != "0",
+        Err(_) => crate::hle::wait(),
+    }
+}
+
+/// Is the aligned word at `w` plain memory whose loads only look and that `Soc::read32` reads on
+/// its fast paths: RAM, or the XIP image?
+#[inline]
+fn plain_word(soc: &Soc, w: u32) -> bool {
+    w & 3 == 0 && ((w.wrapping_sub(RAM_BASE) as u64 + 4 <= soc.ram.len() as u64) || (w.wrapping_sub(crate::XIP_BASE) as u64 + 4 <= soc.xip.len() as u64))
 }
 
 /// One visit of a probe to the pc it began at: the core, the P33 port, the ADC then, the
@@ -315,6 +455,9 @@ struct Visit {
     adc: crate::periph::AdcState,
     at: u32,
     log: usize,
+    /// the lengths of the load log and the impure-call count then
+    reads: usize,
+    impure: u32,
 }
 
 impl LoopSkip {
@@ -337,10 +480,122 @@ impl LoopSkip {
             c1_next: 0,
             c1_backoff: 0,
             passed: None,
+            fast: 0,
+            fast_skipped: 0,
+            free: false,
+            watch: false,
+            known: Vec::new(),
+            known_next: 0,
+            known_lo: u32::MAX,
+            known_hi: 0,
             log: Vec::new(),
             seen: Vec::new(),
             scratch: Vec::new(),
+            states: Vec::new(),
+            reads: Vec::new(),
+            impure: 0,
         }
+    }
+
+    /// Is cpu0 at an instruction of a remembered round, in a plain state with the registers and
+    /// sp it had there, with every word the round loads holding what it held, and the round
+    /// inside the PC limits? Then the round's length: until the next event, cpu0 goes round as
+    /// the probe that found it did. Err(true): not with those registers, but at an instruction
+    /// of a remembered round whose words hold what they held (the wait again, entered with
+    /// other registers): worth a probe now. Err(false): nowhere near one.
+    #[inline]
+    fn known_round(cpu: &Cpu, soc: &mut Soc) -> Result<u64, bool> {
+        let pc = cpu.pc;
+        if pc < soc.loop_skip.known_lo || pc > soc.loop_skip.known_hi {
+            return Err(false);
+        }
+        // (the list out of the SoC while its words are read through it)
+        let mut known = std::mem::take(&mut soc.loop_skip.known);
+        let l = Self::known_in(&mut known, pc, cpu, soc);
+        soc.loop_skip.known = known;
+        l
+    }
+
+    #[inline]
+    fn known_in(known: &mut [Known], pc: u32, cpu: &Cpu, soc: &mut Soc) -> Result<u64, bool> {
+        let mut near = false;
+        let mut now = None;
+        for i in 0..known.len() {
+            let e = &known[i];
+            if pc < e.lo || pc > e.hi || !e.states.iter().flatten().any(|s| s.pc() == pc) {
+                continue;
+            }
+            if now.is_none() {
+                now = cpu.plain_state();
+            }
+            let Some(now) = now.as_ref() else { return Err(false) };
+            let same = e.states.iter().flatten().any(|s| s.same_regs(now));
+            if !same && near {
+                continue;
+            }
+            if !e.reads.iter().all(|&(w, v)| soc.read32(w) == v) {
+                continue;
+            }
+            // (code outside the PC limits is the block loop's: as a probe leaves it)
+            if cpu.pc_win.is_some_and(|w| e.states.iter().flatten().any(|s| w.iter().all(|&(lo, hi)| !(lo..=hi).contains(&s.pc())))) {
+                continue;
+            }
+            if same {
+                let l = e.states.len() as u64;
+                known.swap(0, i); // (the one in use first)
+                return Ok(l);
+            }
+            near = true;
+        }
+        Err(near)
+    }
+
+    /// Remember the round a probe just proved: its last `l` steps (`states`, `reads` from
+    /// `reads0` on), if it only loaded.
+    fn remember(&mut self, cpu: &Cpu, soc: &mut Soc, l: usize, reads0: usize) {
+        if !self.free || l == 0 || l > KNOWN_LEN || self.states.len() < l {
+            return;
+        }
+        let states = self.states[self.states.len() - l..].to_vec();
+        // (every instruction's own state: one that is not plain cannot be compared; and the
+        // words it is decoded from, the 8-byte window of `fetch_at`, which the core reads from
+        // its decode cache without the bus when it has them)
+        if states.iter().any(|s| s.is_none()) {
+            return;
+        }
+        let mut reads = self.reads[reads0..].to_vec();
+        for s in states.iter().flatten() {
+            let w = s.pc() & !3;
+            for k in 0..3 {
+                let a = w.wrapping_add(4 * k);
+                if !plain_word(soc, a) {
+                    return;
+                }
+                reads.push((a, soc.read32(a)));
+            }
+        }
+        reads.sort_unstable();
+        reads.dedup();
+        // (a word logged with two values changed within the round: not a round to remember)
+        if reads.windows(2).any(|p| p[0].0 == p[1].0) {
+            return;
+        }
+        let (lo, hi) = states.iter().flatten().fold((u32::MAX, 0), |(lo, hi), s| (lo.min(s.pc()), hi.max(s.pc())));
+        if !states.iter().flatten().all(|s| cpu.loads_only_at(s.pc())) {
+            return;
+        }
+        if self.known.iter().any(|e| e.reads == reads && e.states.len() == states.len() && e.states.iter().flatten().zip(states.iter().flatten()).all(|(a, b)| a.same_regs(b))) {
+            return;
+        }
+        let e = Known { states, lo, hi, reads };
+        if self.known.len() < KNOWN_MAX {
+            self.known.push(e);
+        } else {
+            self.known[self.known_next % KNOWN_MAX] = e;
+            self.known_next += 1;
+        }
+        self.known_lo = self.known.iter().map(|e| e.lo).min().unwrap_or(u32::MAX);
+        self.known_hi = self.known.iter().map(|e| e.hi).max().unwrap_or(0);
     }
 
     /// May a probe start at cycle `now`? (the time's share of the credit added first)
@@ -381,6 +636,12 @@ struct ProbeBus<'a> {
     log: &'a mut Vec<(u32, u32)>,
     /// the P33 port before the probe's first store to it
     p33: &'a mut Option<p33::P33>,
+    /// (remembered rounds) the aligned words loaded, with what they held; and the count
+    /// of what a remembered round may not do (a store, a load elsewhere, a call into the bus)
+    reads: &'a mut Vec<(u32, u32)>,
+    impure: &'a mut u32,
+    /// FM1_WAIT_IDLE is on: the loads are logged
+    record: bool,
 }
 
 impl ProbeBus<'_> {
@@ -397,10 +658,31 @@ impl ProbeBus<'_> {
         false
     }
 
+    /// A load of `width` bytes at `a` went ahead: the aligned words it covers, for a
+    /// remembered round.
+    #[inline]
+    fn note(&mut self, a: u32, width: u32) {
+        if !self.record {
+            return;
+        }
+        let w = a & !3;
+        let n = if (a & 3) + width > 4 { 2 } else { 1 };
+        for k in 0..n {
+            let w = w.wrapping_add(4 * k);
+            if !plain_word(self.soc, w) {
+                *self.impure += 1;
+                return;
+            }
+            let v = self.soc.read32(w);
+            self.reads.push((w, v));
+        }
+    }
+
     /// May a store of `width` bytes at `a` go ahead? (`word`: the address the SoC's slow path
     /// writes outside RAM: `a` for a word store, the aligned word for narrower ones.)
     #[inline]
     fn store(&mut self, a: u32, width: u32, word: u32) -> bool {
+        *self.impure += 1;
         if self.bad {
             return false;
         }
@@ -436,16 +718,16 @@ impl ProbeBus<'_> {
 // probe runs with the cost model: `run_blocks`).
 impl Bus for ProbeBus<'_> {
     fn read8(&mut self, a: u32) -> u8 {
-        if self.load(a & !3) { self.soc.read8(a) } else { 0 }
+        if self.load(a & !3) { self.note(a, 1); self.soc.read8(a) } else { 0 }
     }
     fn read16(&mut self, a: u32) -> u16 {
-        if self.load(a & !3) { self.soc.read16(a) } else { 0 }
+        if self.load(a & !3) { self.note(a, 2); self.soc.read16(a) } else { 0 }
     }
     fn read32(&mut self, a: u32) -> u32 {
-        if self.load(a) { self.soc.read32(a) } else { 0 }
+        if self.load(a) { self.note(a, 4); self.soc.read32(a) } else { 0 }
     }
     fn fetch32(&mut self, a: u32) -> u32 {
-        if self.load(a) { self.soc.fetch32(a) } else { 0 }
+        if self.load(a) { self.note(a, 4); self.soc.fetch32(a) } else { 0 }
     }
     fn write8(&mut self, a: u32, v: u8) {
         if self.store(a, 1, a & !3) {
@@ -476,6 +758,7 @@ impl Bus for ProbeBus<'_> {
         self.bad = true;
     }
     fn irq_window(&mut self) {
+        *self.impure += 1; // (not a round to remember)
         // (nothing is pending while a probe runs; were it, the SoC would want a look now)
         if self.soc.periph.any_pending() {
             self.bad = true;
@@ -697,9 +980,14 @@ fn probe_loop(cpu: &mut Cpu, soc: &mut Soc, slice: u32, beyond: u32) -> u32 {
     let wdt0 = soc.periph.wdt_at;
     let syntax0 = cpu.cur_syntax;
     let mut ls = std::mem::replace(&mut soc.loop_skip, LoopSkip::new(true));
+    soc.loop_skip.free = ls.free; // (the stand-in, while the probe runs)
     ls.probes += 1;
     ls.log.clear();
     ls.seen.clear();
+    ls.states.clear();
+    ls.reads.clear();
+    ls.impure = 0;
+    let mut reads0 = 0usize;
     let mut p33_was: Option<p33::P33> = None;
     let mut i = 0u32;
     let mut visits = 0usize;
@@ -707,7 +995,7 @@ fn probe_loop(cpu: &mut Cpu, soc: &mut Soc, slice: u32, beyond: u32) -> u32 {
         if cpu.pc == pc0 {
             if let Some(core) = cpu.plain_state() {
                 let (p33, adc) = (soc.p33.snap(), soc.periph.adc_state());
-                let visit = Visit { core, p33, adc, at: i, log: ls.log.len() };
+                let visit = Visit { core, p33, adc, at: i, log: ls.log.len(), reads: ls.reads.len(), impure: ls.impure };
                 match ls.seen.iter().position(|v| v.core == core && v.p33 == p33 && v.adc == adc) {
                     Some(j) => {
                         // every word the round stored to holds what it held when it began
@@ -718,6 +1006,8 @@ fn probe_loop(cpu: &mut Cpu, soc: &mut Soc, slice: u32, beyond: u32) -> u32 {
                         ls.scratch.sort_by_key(|e| e.0);
                         ls.scratch.dedup_by_key(|e| e.0);
                         if ls.scratch.iter().all(|&(w, old)| soc.ram.read32(w) == old) {
+                            // (a round that only loaded is remembered; `usize::MAX`: not one)
+                            reads0 = if ls.seen[j].impure == ls.impure { ls.seen[j].reads } else { usize::MAX };
                             break Ok(i - ls.seen[j].at);
                         }
                         // (a first round that set something up: compare with this one on)
@@ -742,7 +1032,10 @@ fn probe_loop(cpu: &mut Cpu, soc: &mut Soc, slice: u32, beyond: u32) -> u32 {
         if i > 0 && soc.periph.tick() {
             break Err(true);
         }
-        let mut bus = ProbeBus { soc: &mut *soc, bad: false, log: &mut ls.log, p33: &mut p33_was };
+        if ls.free {
+            ls.states.push(cpu.plain_state());
+        }
+        let mut bus = ProbeBus { soc: &mut *soc, bad: false, log: &mut ls.log, p33: &mut p33_was, reads: &mut ls.reads, impure: &mut ls.impure, record: ls.free };
         let ok = cpu.step(&mut bus).is_ok();
         // (a reset asked for: it comes after this round, not after the skipped ones)
         if !ok || bus.bad || soc.periph.any_pending() || soc.reset_due() {
@@ -764,6 +1057,9 @@ fn probe_loop(cpu: &mut Cpu, soc: &mut Soc, slice: u32, beyond: u32) -> u32 {
     let budget = if quiet { budget } else { slice };
     let ran = match found {
         Ok(l) => {
+            if reads0 != usize::MAX {
+                ls.remember(cpu, soc, l as usize, reads0);
+            }
             // whole rounds whose ticks all fall before the next due one (cycles + k * l stays
             // below it), and within the budget. (A round that feeds the watchdog leaves its
             // deadline as the probe's feed set it, not the last skipped round's: the skip ends
@@ -824,6 +1120,23 @@ fn probe_loop(cpu: &mut Cpu, soc: &mut Soc, slice: u32, beyond: u32) -> u32 {
     ran
 }
 
+/// (diagnosis) FM1_IRQ_TRACE: every interrupt core 0 takes, and every audio half the DMA
+/// takes (`Soc::advance`), on stderr, with the last two halves' hashes
+pub static IRQ_TRACE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("FM1_IRQ_TRACE").is_some());
+pub static HALF_ADR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static HALF_ADR2: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// (diagnosis) hashes of the last two halves' words as they are now in RAM
+pub fn half_hashes(soc: &mut Soc) -> String {
+    let mut out = String::new();
+    for a in [&HALF_ADR, &HALF_ADR2] {
+        let v = a.load(std::sync::atomic::Ordering::Relaxed);
+        let (adr, n) = (v as u32, (v >> 32) as u32);
+        let h = (0..n).fold(0u32, |h, i| h.rotate_left(5) ^ soc.read32(adr.wrapping_add(i * 4)));
+        out += &format!("{adr:08x}:{h:08x} ");
+    }
+    out
+}
+
 /// Before cpu0's next block or instruction (`run_blocks`, and a runner's reference loop, one
 /// instruction an iteration: fm1-live's FM1_NO_BLOCKS, so the two agree): the PC limits the
 /// firmware wrote handed to the core, "in an ISR" for TIMER4's idle skip, and the interrupt that
@@ -835,10 +1148,24 @@ pub fn cpu0_between(cpu: &mut Cpu, soc: &mut Soc) {
     }
     soc.periph.in_isr = !cpu.irq_levels.is_empty();
     if soc.periph.any_pending() {
+        cnt::bump(cnt::PENDING);
         if let Some((irq, prio)) = soc.pending_irq() {
             if cpu.irq_ready(prio) {
                 let handler = soc.read32(VEC_BASE + 4 * irq as u32);
+                if *IRQ_TRACE {
+                    let hh = half_hashes(soc);
+                    eprintln!("IRQ {} {} {} {:08x} {} {}", soc.periph.cycles, irq, prio, cpu.pc, cpu.irq_levels.len(), hh);
+                }
                 cpu.interrupt(handler, prio);
+                if cnt::phase() == cnt::WAIT {
+                    let scan = irq == crate::periph::IRQ_SPI2; // (the key-matrix scan's interrupt)
+                    cnt::set_phase(if scan { cnt::SCAN } else { cnt::OTHER });
+                    if scan {
+                        cnt::bump(cnt::PERIODS);
+                    }
+                }
+                cnt::bump(cnt::TAKE);
+                cnt::ev("take", handler as u64);
                 // the handler's first instruction may stay in compiled code (a micro-op now):
                 // TIMER4's idle skip must see "in an ISR" from that instruction on
                 soc.periph.in_isr = true;
@@ -880,8 +1207,14 @@ pub fn run_blocks(cpu: &mut Cpu, soc: &mut Soc, n: u32, pending_tick: &mut bool)
     }
     let mut done = 0u32;
     let mut ticked = std::mem::take(pending_tick);
+    cnt::bump(cnt::RUNCALLS);
     while done < n {
+        cnt::bump(cnt::LOOP);
+        cnt::ev("loop", cpu.pc as u64);
+        crate::par::service(soc);
         if ticked || soc.periph.tick() {
+            cnt::bump(cnt::ADV);
+            cnt::ev("adv", soc.periph.cycles);
             soc.advance(0);
         }
         ticked = false;
@@ -889,7 +1222,13 @@ pub fn run_blocks(cpu: &mut Cpu, soc: &mut Soc, n: u32, pending_tick: &mut bool)
             soc.chip_reset(cpu);
             break;
         }
+        // (FM1_WAIT_IDLE) an interrupt about to be taken out of a remembered round: a
+        // look after its rti
+        let waiting = soc.loop_skip.free && soc.loop_skip.enabled && cpu.irq_levels.is_empty() && soc.periph.any_pending() && LoopSkip::known_round(cpu, soc).is_ok();
         cpu0_between(cpu, soc);
+        if waiting && !cpu.irq_levels.is_empty() {
+            soc.loop_skip.watch = true;
+        }
         let now = soc.periph.cycles;
         // not while a release is latched: run_fast's return must break below where it would
         // without the skip (lib.rs latches again on any later 0 -> 1 of 0x10008 bit 3)
@@ -899,6 +1238,38 @@ pub fn run_blocks(cpu: &mut Cpu, soc: &mut Soc, n: u32, pending_tick: &mut bool)
         // stay raised
         let exact = soc.xip_cache.is_none() && !soc.strict_align && !cpu.cost_model;
         let beyond = soc.loop_skip.beyond;
+        // (FM1_WAIT_IDLE) a remembered round: its rounds before the next due tick skipped
+        // without a probe (k * l cycles, the next instruction's tick unpaid, as `probe_loop`
+        // skips them), and not counted in `done`: see `LoopSkip`
+        if soc.loop_skip.free && soc.loop_skip.enabled && exact && !soc.cpu1_release && !soc.periph.any_pending() {
+            match LoopSkip::known_round(cpu, soc) {
+                Ok(l) => {
+                    let k = soc.periph.next_due.saturating_sub(now) / l;
+                    if k > 0 {
+                        soc.periph.cycles += k * l - 1;
+                        cpu.insn_count += k * l;
+                        let worth = if cpu.jit_on { 16 } else { 4 };
+                        let ls = &mut soc.loop_skip;
+                        ls.credit = (ls.credit + (k * l / worth) as i64).min(CREDIT_MAX);
+                        ls.skipped += k * l;
+                        ls.fast += 1;
+                        ls.fast_skipped += k * l;
+                        continue; // (the next instruction's tick unpaid)
+                    }
+                }
+                // the wait with registers not yet remembered: a probe here and now (it is exact
+                // wherever it is made; its steps are paid from the credit as any probe's), to
+                // remember them too
+                Err(true) if soc.loop_skip.credit > 0 => {
+                    let k = probe_loop(cpu, soc, n - done, beyond);
+                    if k > 0 {
+                        done += k;
+                        continue;
+                    }
+                }
+                Err(_) => {}
+            }
+        }
         if soc.loop_skip.enabled && exact && !soc.cpu1_release && (n - done).saturating_add(beyond) >= PROBE_MIN && !soc.periph.any_pending() && soc.loop_skip.may_probe(now) {
             if soc.periph.next_due < soc.periph.cycles + PROBE_MIN as u64 {
                 soc.loop_skip.next_try = soc.periph.next_due; // too close to the next event
@@ -926,6 +1297,9 @@ pub fn run_blocks(cpu: &mut Cpu, soc: &mut Soc, n: u32, pending_tick: &mut bool)
         let mut stepped = false;
         match cpu.run_fast(soc, n - done) {
             Ok((0, _)) => {
+                cnt::bump(cnt::RF_ZERO);
+                cnt::bump(cnt::STEP);
+                cnt::ev("step", cpu.pc as u64);
                 if let Err(e) = cpu.step(soc) {
                     return Err(format!("{e:?} at pc {:#010x}", cpu.pc));
                 }
@@ -933,6 +1307,9 @@ pub fn run_blocks(cpu: &mut Cpu, soc: &mut Soc, n: u32, pending_tick: &mut bool)
                 stepped = true;
             }
             Ok((k, due)) => {
+                cnt::add(cnt::INTERP_INS, k as u64);
+                cnt::bump(if due { cnt::RF_DUE } else if done + k >= n { cnt::RF_BUDGET } else { cnt::RF_OTHER });
+                cnt::ev(if due { "rf_due" } else if done + k >= n { "rf_budget" } else { "rf_other" }, cpu.pc as u64);
                 done += k;
                 ticked = due;
             }
@@ -1020,6 +1397,7 @@ pub fn run_cpu1(c1: &mut Cpu, soc: &mut Soc, cycles: u64, until: Option<Wait>) -
         }
     }
     soc.core1_charging = true;
+    soc.core1_runs += 1;
     let r = run_cpu1_in(c1, soc, cycles, probe, until);
     soc.core1_charging = false;
     r
@@ -1035,12 +1413,44 @@ fn run_cpu1_in(c1: &mut Cpu, soc: &mut Soc, cycles: u64, probe: (u32, [u32; 16],
     // (`SPIN_CALL`: the budget holds to the instruction, so compiled code and the interpreter
     // end at the same one, and what cpu0 misses of the release is the same in both, and little).
     let mut probing = if until.is_some() { 0 } else { 512u64 };
+    let mut probe = probe;
+    let mut spin_looked = false;
+    let mut rearms = 0u32;
     while left > 0 {
+        // A run that began mid-job never gets back to where it began: when its probe has found
+        // nothing, probe again from here (an idle loop comes back round to any of its pcs with
+        // the same registers). Not inside a repeat or a pending pair, whose state is not in the
+        // registers.
+        if probing == 0 && until.is_none() && rearms < core1_rearms_for(soc) && left > 512
+            && c1.rep_end == 0 && c1.pair_pending.is_none() && c1.pred_skips.is_empty() && c1.hold_irq == 0
+        {
+            probe = (c1.pc, c1.regs, c1.sp);
+            c1.probe[..16].copy_from_slice(&c1.regs);
+            c1.probe[16] = c1.sp;
+            probing = 512;
+            rearms += 1;
+        }
         let irq = if soc.periph.any_pending() { soc.pending_irq_for(1) } else { None };
         if let Some((irq, prio)) = irq {
             if c1.irq_ready(prio) {
                 let handler = soc.read32(VEC_BASE + 4 * irq as u32);
                 c1.interrupt(handler, prio);
+            }
+        }
+        if irq.is_none() && until.is_none() {
+            // (FM1_C1_SPIN) a spin with nothing to do: held to the run's end
+            // (one look a run, and another after a look that ran core 1 on)
+            let ran = if crate::spin::on() && !spin_looked {
+                let k = crate::spin::hold(c1, soc.ram.bytes(), RAM_BASE, &soc.xip, crate::XIP_BASE, left);
+                spin_looked = k == 0;
+                k
+            } else {
+                0
+            };
+            if ran != 0 {
+                left -= ran;
+                probing = probing.saturating_sub(ran);
+                continue;
             }
         }
         // Probing with nothing pending for core 1, the calls below (a block each) run back to
@@ -1051,7 +1461,7 @@ fn run_cpu1_in(c1: &mut Cpu, soc: &mut Soc, cycles: u64, probe: (u32, [u32; 16],
         // same points. (Melodee 1.4.5's core 1 polls in most slices, about 22 blocks a pass; a
         // call each was 12% of a Pixel 7 Pro's time.)
         let stretch = probing > 0 && irq.is_none() && c1.jit_on && c1.stop_checks;
-        let busy = if probing > 0 { 0 } else { left.min(if matches!(until, Some(Wait::Byte(_))) { SPIN_CALL } else { 256 }) };
+        let busy = if probing > 0 { 0 } else { left.min(if matches!(until, Some(Wait::Byte(_))) { SPIN_CALL } else { core1_chunk() }) };
         // (a stretch: its last call may end up to `STRETCH_ROOM` past what is left, and its ticks
         // never run out)
         let span = if stretch { probing.min(left) + fm1_core::STRETCH_ROOM as u64 } else { busy };
@@ -1152,6 +1562,115 @@ pub fn run_dual(
     Ok(())
 }
 
+/// `run_dual` with cpu1 on a worker thread (`par`), a slice behind cpu0. Falls back to
+/// `run_dual` after a chip reset (cpu1 is held again).
+pub fn run_threaded(
+    cpu1: &mut Option<Cpu>,
+    soc: &mut Soc,
+    n: u32,
+    ram_size: usize,
+    jit_on: bool,
+    par: &mut crate::par::Par,
+    mut run0: impl FnMut(&mut Soc, u32) -> Result<u32, String>,
+) -> Result<(), String> {
+    let resets = soc.resets;
+    let mut done = 0u32;
+    let r = (|| -> Result<(), String> {
+        let c1 = cpu1.as_mut().expect("cpu1");
+        let slice = soc_slice(soc);
+        soc.periph.room_cap = slice as u64;
+        soc.cpu1_running = true;
+        soc.cpu1_threaded = true;
+        let mut owed = std::mem::take(&mut par.owed);
+        while done < n {
+            let mut k = (n - done).min(slice);
+            let c0 = soc.periph.cycles;
+            let ran = if soc.core_paused(0) && !soc.reset_due() {
+                soc.advance(k as u64);
+                if soc.reset_due() {
+                    run0(soc, 0)?;
+                }
+                k
+            } else {
+                run0(soc, k)?
+            };
+            let dt = soc.periph.cycles - c0;
+            // cpu1 still on an earlier run after a whole slice: on with cpu0, the slice owed to
+            // cpu1 (`par::lag`), unless it is too far behind
+            if ran >= k && par.running() && owed + dt <= crate::par::lag(slice) && soc.resets == resets && soc.waits[0].is_none() {
+                owed += dt;
+                done += ran;
+                continue;
+            }
+            let dt = dt + std::mem::take(&mut owed);
+            // the previous slice's cpu1 run (it went on meanwhile)
+            let why = if ran < k { 3 } else if par.running() { 1 } else { 2 };
+            par_result(par.finish_for(soc, why), soc)?;
+            if soc.resets != resets {
+                done += ran;
+                return Ok(());
+            }
+            done += ran;
+            k = k.saturating_sub(ran);
+            let wait = soc.waits[0].take();
+            if k > 0 {
+                let Some(w) = wait else {
+                    // (short of the slice with no lock to wait for: as run_dual_from)
+                    done += k;
+                    par.start(soc, c1, dt);
+                    continue;
+                };
+                // cpu0 spins on a lock cpu1 holds: cpu1 gets the rest of the slice too, the clock
+                // moving for cpu0's retries, which are not run (as run_dual_from's handover, but
+                // on the worker, whose bus cpu1's compiled code calls, and without its early end)
+                let _ = w;
+                par.start(soc, c1, dt + k as u64);
+                par_result(par.finish_for(soc, 4), soc)?;
+                soc.waits[0].take();
+                soc.advance(k as u64);
+                done += k;
+                if soc.reset_due() {
+                    run0(soc, 0)?;
+                    if soc.resets != resets {
+                        return Ok(());
+                    }
+                }
+                continue;
+            }
+            par.start(soc, c1, dt);
+        }
+        par.owed = owed;
+        Ok(())
+    })();
+    soc.cpu1_threaded = false;
+    let last = par.finish(soc);
+    r?;
+    par_result(last, soc)?;
+    if soc.resets != resets {
+        *cpu1 = None;
+        if done < n {
+            return run_dual(cpu1, soc, n - done, ram_size, jit_on, run0);
+        }
+    }
+    Ok(())
+}
+
+/// A worker run's end as `run_cpu1_on` takes a fault.
+fn par_result(r: Result<u64, String>, soc: &mut Soc) -> Result<u64, String> {
+    match r {
+        Err(e) if soc.cpu1_survives => {
+            eprintln!("cpu1 stopped at {} ms: {e} (the chip's core would fault; cpu0 goes on alone)", soc.periph.ms());
+            soc.cpu1_fault = Some(e);
+            if soc.lock_owner == Some(1) {
+                soc.lock_owner = None;
+            }
+            soc.waits = [None; 2];
+            Ok(0)
+        }
+        r => r,
+    }
+}
+
 /// `run_dual` from `done` instructions on, until n or a chip reset; returns the new `done`.
 fn run_dual_from(
     cpu1: &mut Option<Cpu>,
@@ -1169,6 +1688,8 @@ fn run_dual_from(
             c.jit_on = jit_on;
             // (FM1_STRICT costs core 1's instructions as core 0's)
             c.cost_model = soc.xip_cache.is_some();
+            // a warm list recorded for the machine: core 1's too
+            c.warm_record(soc.warm_rec);
             c
         });
         if cpu1.is_some() || done >= n {
@@ -1183,7 +1704,8 @@ fn run_dual_from(
         done = if ran < k { (done + ran).div_ceil(SOLO_CHUNK).saturating_mul(SOLO_CHUNK).min(n) } else { n };
     }
     let Some(c1) = cpu1.as_mut() else { return Ok(done) };
-    soc.periph.room_cap = SLICE as u64;
+    let slice = soc_slice(soc);
+    soc.periph.room_cap = slice as u64;
     soc.cpu1_running = true;
     while done < n {
         // a slice of cpu0, then cpu1 for the cycles it took. cpu0 stops short of the slice where
@@ -1192,7 +1714,7 @@ fn run_dual_from(
         // which are not run (the chip's cpu0 spins there, its interrupts disabled: the SDK's
         // critical sections); then cpu0 goes on with the rest of the slice. The slice's cycles
         // and instructions stay what they are, retries counted as instructions.
-        let mut k = (n - done).min(SLICE);
+        let mut k = (n - done).min(slice);
         while k > 0 {
             let c0 = soc.periph.cycles;
             let ran = if soc.core_paused(0) && !soc.reset_due() {
@@ -1243,7 +1765,7 @@ fn run_dual_from(
                     from
                 }
                 None => {
-                    k -= ran;
+                    k = k.saturating_sub(ran);
                     c0
                 }
             };
@@ -1375,11 +1897,18 @@ pub struct Machine {
     pub usr: Option<usize>,
     pub usr_layout: UsrLayout,
     /// a tick already spent on cpu0's next instruction (`run_blocks`)
-    pending_tick: bool,
+    pub pending_tick: bool,
     /// why it halted, once it has
     halt: Option<String>,
     /// the flash chip as booted: what `changed_sectors` compares it with
     flash0: Vec<u8>,
+    /// FM1_THREADED_CORE1: cpu1's worker thread
+    pub par: Option<crate::par::Par>,
+    /// the worker did not pay (`Par::unprofitable`): cpu1 runs on this thread again
+    pub par_off: bool,
+    /// the chip resets count when cpu1's compiled code was last dropped for the worker (a reset
+    /// makes a new cpu1, which compiles for `Core1Bus` until the worker takes it)
+    pub par_resets: Option<u32>,
 }
 
 impl Machine {
@@ -1398,6 +1927,7 @@ impl Machine {
             soc.xip_cache = Some(XipCache::default());
         }
         soc.periph.skip_idle = o.skip_idle;
+        soc.loop_skip.free = wait_idle(&soc.xip);
         soc.flaky_core1 = o.flaky_core1.map(|(rate, seed)| FlakyCore1::new(rate, seed));
         soc.cpu1_survives = o.cpu1_survives;
         let mut cpu = Cpu::new(entry);
@@ -1415,7 +1945,7 @@ impl Machine {
 
     fn booted(cpu: Cpu, soc: Soc, usr: Option<usize>, usr_layout: UsrLayout) -> Machine {
         let flash0 = soc.flash.mem.clone();
-        Machine { cpu, cpu1: None, soc, usr, usr_layout, pending_tick: false, halt: None, flash0 }
+        Machine { cpu, cpu1: None, soc, usr, usr_layout, pending_tick: false, halt: None, flash0, par: None, par_off: false, par_resets: None }
     }
 
     /// A bare image mapped at the XIP base and entered at `entry`: a blank flash chip, no board
@@ -1456,13 +1986,96 @@ impl Machine {
         if let Some(c1) = self.cpu1.as_mut() {
             c1.profile = self.cpu.profile;
         }
-        let Machine { cpu, cpu1, soc, pending_tick, .. } = self;
+        let Machine { cpu, cpu1, soc, pending_tick, par, par_off, par_resets, .. } = self;
         let ram_size = soc.ram.len();
-        let ran = run_dual(cpu1, soc, n, ram_size, jit, |soc, k| run_blocks(cpu, soc, k, pending_tick));
+        if par.as_mut().is_some_and(|p| p.unprofitable()) {
+            *par = None;
+            *par_off = true;
+            // (its compiled code calls the worker's bus)
+            if let Some(c1) = cpu1.as_mut() {
+                c1.drop_jit();
+            }
+        }
+        // (on probation first: cpu1 runs here until it has shown how often it would need the
+        // main thread; a core 1 that polls peripherals stays here for good)
+        // (once on, it stays on: the worker's requests count as cpu1's I/O too)
+        let threaded = crate::par::enabled() && !*par_off && cpu1.is_some()
+            && (par.is_some() || (soc.core1_runs >= 50_000 && soc.core1_io * 4 < soc.core1_runs)) && soc.flaky_core1.is_none() && !cpu.cost_model
+            && soc.xip_cache.is_none();
+        let ran = if threaded {
+            if *par_resets != Some(soc.resets) {
+                // (compiled code calls the bus it was compiled for: cpu1's so far is Core1Bus's)
+                if let Some(c1) = cpu1.as_mut() {
+                    c1.drop_jit();
+                }
+                *par_resets = Some(soc.resets);
+            }
+            let par = par.get_or_insert_with(crate::par::Par::new);
+            run_threaded(cpu1, soc, n, ram_size, jit, par, |soc, k| run_blocks(cpu, soc, k, pending_tick))
+        } else {
+            run_dual(cpu1, soc, n, ram_size, jit, |soc, k| run_blocks(cpu, soc, k, pending_tick))
+        };
         if let Err(why) = &ran {
             self.halt = Some(why.clone());
         }
         ran
+    }
+
+    /// (for a front end's log) How the main thread has waited for core 1's worker so far
+    /// (`Par::waits`): waits, spin turns, yields, and the time of every 31st wait in ns.
+    pub fn core1_waits(&self) -> [u64; 4] {
+        self.par.as_ref().map_or([0; 4], |p| p.waits)
+    }
+
+    /// (for a front end's log) What makes a run slow that the guest did not ask for:
+    /// bodies compiled, the ns that took, times a core's compiled code was all dropped (all three
+    /// of every machine in the process: `fm1_core::jit_compile_stats`), and this machine's count
+    /// of writes to RAM words marked as code (each drops all compiled code of both cores); then
+    /// blocks built, the ns that took and the instructions decoded (`fm1_core::block_build_stats`).
+    pub fn jit_churn(&self) -> [u64; 7] {
+        let (c, b) = (fm1_core::jit_compile_stats(), fm1_core::block_build_stats());
+        [c[0], c[1], c[2], self.soc.ram.code_writes, b[0], b[1], b[2]]
+    }
+
+    /// Record a warm list (`fm1_core::warm`) from now on, both cores (core 1 from its
+    /// release), or stop and drop what was recorded.
+    pub fn warm_record(&mut self, on: bool) {
+        self.soc.warm_rec = on;
+        self.cpu.warm_record(on);
+        if let Some(c1) = self.cpu1.as_mut() {
+            c1.warm_record(on);
+        }
+    }
+
+    /// What both cores recorded since the last call.
+    pub fn warm_take(&mut self) -> Vec<fm1_core::warm::Entry> {
+        let mut v = self.cpu.warm_take();
+        if let Some(c1) = self.cpu1.as_mut() {
+            v.extend(c1.warm_take());
+        }
+        v
+    }
+
+    /// Build and compile ahead what a warm list holds (`Cpu::warm_apply`), between runs:
+    /// core 0 for the SoC; core 1 for the bus its next run will use, the worker's if the worker
+    /// runs it (and the chip has not been reset since: `run` drops core 1's code then), else
+    /// `Core1Bus`. The second result names that bus.
+    pub fn warm_apply(&mut self, list: &[fm1_core::warm::Entry]) -> (fm1_core::warm::Stats, &'static str) {
+        let mut st = self.cpu.warm_apply::<Soc, Soc>(&mut self.soc, list);
+        let mut on = "none";
+        if let Some(c1) = self.cpu1.as_mut() {
+            let worker = self.par.is_some() && !self.par_off && self.par_resets == Some(self.soc.resets);
+            let s1 = if worker {
+                on = "worker";
+                crate::par::warm_core1(c1, &mut self.soc, list)
+            } else {
+                on = "Core1Bus";
+                let mut bus = Core1Bus { soc: &mut self.soc, budget: 1 << 20, until: None, spent: 0 };
+                c1.warm_apply::<Core1Bus<'_>, Core1Bus<'_>>(&mut bus, list)
+            };
+            st.add(&s1);
+        }
+        (st, on)
     }
 
     /// Why the machine halted, if it has.

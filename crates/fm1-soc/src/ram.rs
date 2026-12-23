@@ -1,12 +1,12 @@
 //! Plain little-endian RAM region at address 0.
 
 pub struct Ram {
-    data: Vec<u8>,
+    pub data: Vec<u8>,
     /// Per 4-byte word: holds code the CPU has built blocks from (`mark_code`). The wasm JIT's
     /// inline stores read it too (`code_ptr`): a store to such a word takes the bus instead.
     /// (Words, not pages: the stock firmware's cpu1 keeps data next to its RAM code, and with
     /// 256-byte pages its stores all took the bus and left the compiled code: 2.7x slower.)
-    code: Vec<u8>,
+    pub code: Vec<u8>,
     /// Writes to code words so far: while it stays the same, no block built from RAM can have
     /// changed (the CPU skips comparing their bytes with memory).
     pub code_writes: u64,
@@ -46,6 +46,10 @@ impl Ram {
         if self.code[a >> 2] != 0 {
             self.code_writes += 1;
         }
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.data
     }
 
     pub fn len(&self) -> usize {

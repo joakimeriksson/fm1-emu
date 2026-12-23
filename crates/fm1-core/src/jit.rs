@@ -60,6 +60,13 @@ pub struct JitMem {
     pub xip: *const u8,
     pub xip_base: u32,
     pub xip_len: u32,
+    /// A second RAM to read and write directly (the FM-1's SRAM2), on the same terms as
+    /// `ram` but with no code in it (no flags: the bus counts no code writes there): `ram2_len`
+    /// bytes from guest `ram2_base`; a length of 0: none. Compiled code tries it on a load's or
+    /// store's way to the bus (`Gen::emit_cold`), where it would otherwise call the bus.
+    pub ram2: *mut u8,
+    pub ram2_base: u32,
+    pub ram2_len: u32,
 }
 
 /// Per-call context the helpers use (field offsets are used by generated code).
@@ -92,6 +99,12 @@ pub struct Ctx {
     pred: [u32; 3],
     code_version: Option<u64>,
 }
+/// `take_mmio`'s kinds past `jit_mmio`'s words (the "bits a read clears" slot)
+const MMIO_T4: u32 = u32::MAX;
+const MMIO_PTR: u32 = u32::MAX - 1;
+const OFF_EXTRA: u32 = std::mem::offset_of!(Ctx, extra) as u32;
+const OFF_SYNCED: u32 = std::mem::offset_of!(Ctx, synced) as u32;
+const OFF_BUS: u32 = 8;
 const OFF_BRK: u32 = 24;
 const OFF_SLOT: u32 = 32;
 const OFF_VER: u32 = 40;
@@ -99,6 +112,7 @@ const OFF_PRED: u32 = 56;
 const _: () = assert!(std::mem::offset_of!(Ctx, pred) == OFF_PRED as usize);
 const _: () = assert!(std::mem::offset_of!(Ctx, ver) == OFF_VER as usize);
 const _: () = assert!(std::mem::offset_of!(Ctx, brk) == OFF_BRK as usize);
+const _: () = assert!(std::mem::offset_of!(Ctx, bus) == OFF_BUS as usize);
 const _: () = assert!(std::mem::offset_of!(Ctx, irq) == OFF_BRK as usize + 4);
 const _: () = assert!(std::mem::offset_of!(Ctx, slot) == OFF_SLOT as usize);
 
@@ -169,6 +183,30 @@ pub struct CodeCache {
     base: *mut u8,
     size: usize,
     used: usize,
+    /// the split layout's chunk (`alloc_split`): hot code taken from `lo` up, cold from `hi` down
+    lo: usize,
+    hi: usize,
+}
+
+/// The split layout's chunk: a `tbz`/`tbnz` reaches 32 KB, and every branch between a unit's
+/// hot and cold code stays inside its chunk.
+#[cfg(target_arch = "aarch64")]
+const SPLIT_CHUNK: usize = 32 << 10;
+
+/// Compiled units laid out split (FM1_JIT_SPLIT=1/0; default on on Linux, off elsewhere): each
+/// unit's hot code (its body, up to its out-of-line paths) packed with the other units' hot
+/// code, and its entry from Rust, its out-of-line paths and its exit in a cold stream
+/// (`Asm::finish_split`). The hot code that runs then fills fewer instruction-cache lines: on the
+/// TrimUI Brick's Cortex-A53 (32 KB L1I, half of the main thread's cycles waiting on
+/// instruction fetch) SHRUB ran 16% faster, Baud Girl 5%; on Apple silicon (192 KB L1I) 13%
+/// slower, so not there by default.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn jit_split() -> bool {
+    static V: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| match std::env::var("FM1_JIT_SPLIT") {
+        Ok(v) => v != "0",
+        Err(_) => cfg!(any(target_os = "linux", target_os = "android")),
+    });
+    *V
 }
 
 impl CodeCache {
@@ -182,7 +220,54 @@ impl CodeCache {
         if p as isize == -1 || p.is_null() {
             return None;
         }
-        Some(CodeCache { base: p as *mut u8, size, used: 0 })
+        Some(CodeCache { base: p as *mut u8, size, used: 0, lo: 0, hi: 0 })
+    }
+
+    /// Room for a unit laid out split: (hot, cold) byte offsets in one chunk, a new one when the
+    /// current one has no room. None: no room at all, or a unit too big for a chunk.
+    #[cfg(target_arch = "aarch64")]
+    fn alloc_split(&mut self, hot: usize, cold: usize) -> Option<(usize, usize)> {
+        if hot + cold > SPLIT_CHUNK {
+            return None;
+        }
+        if self.hi - self.lo < hot + cold {
+            if self.used + SPLIT_CHUNK > self.size {
+                return None;
+            }
+            (self.lo, self.hi) = (self.used, self.used + SPLIT_CHUNK);
+            self.used += SPLIT_CHUNK;
+        }
+        let at = (self.lo, self.hi - cold);
+        self.lo += hot;
+        self.hi -= cold;
+        Some(at)
+    }
+
+    /// Write words at byte offset `off` (inside room `alloc_split` gave).
+    #[cfg(target_arch = "aarch64")]
+    fn write_at(&mut self, off: usize, words: &[u32]) -> *const u8 {
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let bytes = code.len();
+        assert!(off + bytes <= self.size);
+        // SAFETY: as `write`, at an offset `alloc_split` handed out
+        unsafe {
+            let dst = self.base.add(off);
+            #[cfg(target_os = "macos")]
+            {
+                pthread_jit_write_protect_np(0);
+                std::ptr::copy_nonoverlapping(code.as_ptr(), dst, bytes);
+                pthread_jit_write_protect_np(1);
+                sys_icache_invalidate(dst as *mut c_void, bytes);
+            }
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                std::ptr::copy_nonoverlapping(code.as_ptr(), dst, bytes);
+                flush_icache(dst, bytes);
+            }
+            #[cfg(windows)]
+            std::ptr::copy_nonoverlapping(code.as_ptr(), dst, bytes);
+            dst as *const u8
+        }
     }
 
     fn write(&mut self, code: &[u8]) -> Option<*const u8> {
@@ -248,6 +333,71 @@ pub struct Jit {
     itab: Box<[ITab]>,
     /// compile the checks for `Cpu::stop_pc` / `stop_io` at each body's entry (`Cpu::stop_checks`)
     pub(crate) stops: bool,
+    /// the core's registers as a block about to compile begins (`Cpu::run_fast` sets them):
+    /// where its loads will likely read, RAM or XIP (`Gen::xip_first`)
+    pub(crate) hint: Option<[u32; 16]>,
+    /// the blocks that fall through from the one about to be compiled (`compile`'s `ext`),
+    /// set by the caller for that one compile
+    pub(crate) ext: Vec<(u32, Vec<crate::BOp>)>,
+    /// body -> bytes of its limit check at its start: a forward chain goes in past it
+    /// (`fwd_entry`, FM1_LOOP_BUDGET)
+    fast: std::collections::HashMap<usize, u32>,
+    /// the bus's code-write count the code was compiled under (`code_ver`, without RAM guards)
+    ver_seen: Option<Option<u64>>,
+    /// rep blocks' bodies compiled as loops of their own (`rep_entry`), by the body's start pc
+    reps: std::collections::HashMap<u32, Entry>,
+    /// the rep block's end for the unit about to be compiled (`rep_entry`), for `compile`
+    rep_next: Option<u32>,
+    /// units compiled ahead from a warm list (`precompile`), and rep loops
+    /// (`precompile_rep`), by pc: installed when the run compiles a unit there, if it would compile
+    /// the same (`take_pending`)
+    pending: std::collections::HashMap<u32, Pending>,
+    rep_pending: std::collections::HashMap<u32, Pending>,
+    /// while compiling ahead: the computed jumps' table entries a body would have made,
+    /// made at its install instead
+    defer: Option<Vec<(u32, *const u8)>>,
+}
+
+/// A unit compiled ahead (`Jit::precompile`): what it was compiled from besides the block's
+/// ops (`crate::unit_inputs`), the registers the code generator read of the hint and their values,
+/// the result, and its computed jumps' table entries.
+struct Pending {
+    inputs: String,
+    hint: Vec<(u8, u32)>,
+    e: Entry,
+    list: Vec<(u32, *const u8)>,
+}
+
+/// Compiling ahead stops once the code cache holds this much (64 MB in all): what the
+/// session compiles itself keeps the room it had.
+const PENDING_ROOM: usize = 24 << 20;
+
+/// Of every core in the process: units installed from a warm list's compile ahead, and
+/// those compiled afresh although one was pending (the registers the hint read differed; the
+/// inputs differed).
+pub static WARM_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// FM1_JIT_REP (default on; 0 off): `rep` is a micro-op (`Fast::Rep`) and a rep block's body
+/// runs as compiled code that loops itself (`Jit::rep_entry`), not one careful op and one block
+/// lookup at a time.
+pub(crate) fn rep_on() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("FM1_JIT_REP").map_or(true, |v| v != "0"));
+    *ON
+}
+
+/// FM1_JIT_REP_MIN: the laps a rep must have left for its compiled body to be entered (fewer:
+/// the careful path runs them, cheaper than an entry into compiled code and back)
+pub(crate) fn rep_min() -> u32 {
+    static V: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| std::env::var("FM1_JIT_REP_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(1));
+    *V
+}
+
+/// May this op be in a rep body compiled as a loop (`Jit::rep_entry`)? What a compiled prefix
+/// takes plain, run straight through: no jump, no pair, nothing careful, no flags read (the
+/// flags' liveness is worked out in program order, not round the loop).
+pub(crate) fn rep_body_op(o: &crate::BOp) -> bool {
+    !o.careful && !o.pair_head && !o.glue && !o.fast.may_jump() && !o.fast.reads_flags()
+        && !matches!(o.fast, Fast::Swap { .. } | Fast::IfBlk { .. })
 }
 
 /// What generated code holds the address of besides its RAM guards, kept as long as the code
@@ -340,12 +490,29 @@ impl std::fmt::Debug for Jit {
 /// Runs of a block before it is compiled.
 const HOT: u32 = 32;
 
+thread_local! {
+    /// the guest registers whose values as the block began (`Jit::hint`) the code
+    /// generator has read since `hint_used_take` (a warm list records them: `crate::warm`)
+    static HINT_USED: std::cell::Cell<u16> = const { std::cell::Cell::new(0) };
+}
+
+/// The code generator reads `Gen::hint[r]`.
+#[inline]
+fn hint_read(r: u8) {
+    HINT_USED.with(|h| h.set(h.get() | 1 << (r & 15)));
+}
+
+/// The registers whose hints were read since the last call (then cleared).
+pub(crate) fn hint_used_take() -> u16 {
+    HINT_USED.with(|h| h.replace(0))
+}
+
 impl Jit {
     pub fn new(profile: bool) -> Option<Jit> {
         // (the mapping first: a host that refuses it gets None before anything else is made)
         let cache = CodeCache::new(64 << 20)?;
         let itab = (0..1 << ITAB_BITS).map(itab_empty).collect();
-        Some(Jit { cache, state: Vec::new(), guards: Vec::new(), kept: Kept::default(), profile, itab, stops: false })
+        Some(Jit { cache, state: Vec::new(), guards: Vec::new(), kept: Kept::default(), profile, itab, stops: false, hint: None, ext: Vec::new(), fast: Default::default(), ver_seen: None, reps: Default::default(), rep_next: None, pending: Default::default(), rep_pending: Default::default(), defer: None })
     }
 
     /// The dispatch result for a block that no longer needs warmup or compilation.
@@ -362,6 +529,85 @@ impl Jit {
     pub(crate) fn lists_pc(&self, pc: u32) -> bool {
         let entry = &self.itab[itab_slot(pc)];
         entry.pc == pc && entry.body != 0
+    }
+
+    /// (`Cpu::warm_apply`) Has block `id` not been compiled (nor refused) yet?
+    pub(crate) fn is_cold(&self, id: usize) -> bool {
+        !matches!(self.state.get(id), Some(Entry::Code(..) | Entry::No))
+    }
+
+    /// Will `rep_entry` compile the rep loop at pc0 on its next call? (`None`: it has
+    /// been compiled or refused.)
+    pub(crate) fn rep_cold(&self, pc0: u32) -> Option<bool> {
+        match self.reps.get(&pc0) {
+            None => Some(HOT <= 1),
+            Some(Entry::Cold(c)) => Some(c + 1 >= HOT),
+            _ => None,
+        }
+    }
+
+    /// (`Cpu::warm_apply`) Compile the block at pc0 (`ops`) ahead, as `entry` would compile
+    /// it with the hint (`self.hint`) and fall-through blocks (`self.ext`) the caller set, but keep
+    /// it aside: `entry` installs it when it compiles a block at pc0, if it would compile the same.
+    /// Nothing the run sees changes now (no block's state, not the computed jumps' table). False:
+    /// not compiled (pending already, or the cache past `PENDING_ROOM`).
+    pub(crate) fn precompile<B: Bus>(&mut self, ops: &[crate::BOp], swaps: &[(Fast, Fast, u8)], then: Option<&[crate::BOp]>, pc0: u32, mem: &JitMem, table: bool) -> bool {
+        if self.pending.contains_key(&pc0) || self.cache.used > PENDING_ROOM {
+            self.ext = Vec::new();
+            return false;
+        }
+        let inputs = crate::unit_inputs(ops, swaps, then, &self.ext, pc0, table);
+        hint_used_take();
+        self.defer = Some(Vec::new());
+        let e = self.compile_entry::<B>(ops, swaps, then, pc0, mem, table);
+        let list = self.defer.take().unwrap_or_default();
+        let used = hint_used_take();
+        let h = self.hint.unwrap_or_default();
+        let hint = (0..16u8).filter(|r| used >> r & 1 != 0).map(|r| (r, h[r as usize])).collect();
+        self.ext = Vec::new();
+        self.pending.insert(pc0, Pending { inputs, hint, e, list });
+        true
+    }
+
+    /// `precompile` for a rep loop (`rep_entry`'s compile: no hint, no table entry).
+    pub(crate) fn precompile_rep<B: Bus>(&mut self, pc0: u32, end: u32, ops: &[crate::BOp], swaps: &[(Fast, Fast, u8)], mem: &JitMem) -> bool {
+        if self.rep_cold(pc0).is_none() || self.rep_pending.contains_key(&pc0) || self.cache.used > PENDING_ROOM {
+            return false;
+        }
+        let inputs = crate::rep_inputs(ops, swaps, end);
+        self.rep_next = Some(end);
+        let p = self.compile_prefix::<B>(ops, swaps, &[], pc0, mem, false, false, false);
+        self.rep_next = None;
+        self.rep_pending.insert(pc0, Pending { inputs, hint: Vec::new(), e: p.map_or(Entry::No, |p| Entry::Code(p, None)), list: Vec::new() });
+        true
+    }
+
+    /// The unit compiled ahead at pc0, if `entry` would compile the same now: the
+    /// same inputs, and the registers as the block begins (`self.hint`) the same where the code
+    /// generator read them. (Its code is then what the compile would make, but for where it lies in
+    /// the cache: the generator is a function of these.) Its table entries are made now.
+    fn take_pending(&mut self, ops: &[crate::BOp], swaps: &[(Fast, Fast, u8)], then: Option<&[crate::BOp]>, pc0: u32, table: bool) -> Option<Entry> {
+        if self.pending.is_empty() {
+            return None;
+        }
+        let p = self.pending.remove(&pc0)?;
+        let h = self.hint.unwrap_or_default();
+        if !p.hint.iter().all(|&(r, v)| self.hint.is_some() && h[r as usize] == v) {
+            WARM_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return None;
+        }
+        if p.inputs != crate::unit_inputs(ops, swaps, then, &self.ext, pc0, table) {
+            WARM_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return None;
+        }
+        for (pc, body) in p.list {
+            self.itab[itab_slot(pc)] = ITab { pc, _pad: 0, body: body as u64 };
+        }
+        self.ext = Vec::new();
+        // (what the code generator read, as if it had run now: a warm list records it again)
+        HINT_USED.with(|u| u.set(u.get() | p.hint.iter().fold(0u16, |m, &(r, _)| m | 1 << r)));
+        WARM_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(p.e)
     }
 
     /// Will `entry` compile block `id` on its next call? (Then `Cpu::then_of` looks for the
@@ -393,12 +639,30 @@ impl Jit {
                 None
             }
             Entry::Cold(_) => {
+                let e = match self.take_pending(ops, swaps, then, pc0, table) {
+                    Some(e) => e,
+                    None => self.compile_entry::<B>(ops, swaps, then, pc0, mem, table),
+                };
+                self.state[id] = e;
+                match e {
+                    Entry::Code(p, q) => if inside { q } else { Some(p) },
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    /// `entry`'s compile of a block (`ops`; `then`, `self.ext` as there).
+    #[allow(clippy::too_many_arguments)]
+    fn compile_entry<B: Bus>(&mut self, ops: &[crate::BOp], swaps: &[(Fast, Fast, u8)], then: Option<&[crate::BOp]>, pc0: u32, mem: &JitMem, table: bool) -> Entry {
+        {
+            {
                 // the plain prefix; a swapped pair joins it unless its second instruction jumps
                 let plen = ops
                     .iter()
                     .take_while(|o| match o.fast {
                         Fast::Swap { idx } => !swaps[idx as usize].1.may_jump(),
-                        _ => !o.careful,
+                        _ => !o.careful || exact_ok(o),
                     })
                     .count();
                 // an if-else block ending it (careful: interpreted, else) with its then-part
@@ -412,11 +676,41 @@ impl Jit {
                     // (the ops before the if-else block, for runs inside a construct)
                     Some(p) => Entry::Code(p, self.compile_prefix::<B>(&ops[..plen - 1], swaps, &[], pc0, mem, false, false, false).filter(|q| q.inside_ok)),
                 };
-                self.state[id] = e;
-                match e {
-                    Entry::Code(p, q) => if inside { q } else { Some(p) },
-                    _ => None,
+                e
+            }
+        }
+    }
+
+    /// The compiled loop of a rep block whose body is `ops` (all `rep_body_op`), from pc0 (the
+    /// rep's start) to `end` (its end), once it is hot. Each lap checks the call's limit first and
+    /// counts `Cpu::rep_count` down in the Cpu after the body, as `Cpu::finish` does; at 0 it
+    /// clears `rep_end` and goes back to Rust at `end` (`run_fast` runs the rest of the block
+    /// there as the careful path would). Any way out inside leaves the rep's state as the careful
+    /// path would have it there.
+    pub(crate) fn rep_entry<B: Bus>(&mut self, pc0: u32, end: u32, ops: &[crate::BOp], swaps: &[(Fast, Fast, u8)], mem: &JitMem) -> Option<Prefix> {
+        let e = self.reps.get(&pc0).copied().unwrap_or(Entry::Cold(0));
+        match e {
+            Entry::Code(p, _) => Some(p),
+            Entry::No => None,
+            Entry::Cold(c) if c + 1 < HOT => {
+                self.reps.insert(pc0, Entry::Cold(c + 1));
+                None
+            }
+            Entry::Cold(_) => {
+                // compiled ahead from the same inputs: that
+                if let Some(pend) = self.rep_pending.remove(&pc0) {
+                    if pend.inputs == crate::rep_inputs(ops, swaps, end) {
+                        WARM_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        self.reps.insert(pc0, pend.e);
+                        return match pend.e { Entry::Code(p, _) => Some(p), _ => None };
+                    }
+                    WARM_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
+                self.rep_next = Some(end);
+                let p = self.compile_prefix::<B>(ops, swaps, &[], pc0, mem, false, false, false);
+                self.rep_next = None;
+                self.reps.insert(pc0, p.map_or(Entry::No, |p| Entry::Code(p, None)));
+                p
             }
         }
     }
@@ -431,19 +725,98 @@ impl Jit {
         }
         let itab = self.itab.as_ptr() as u64;
         let stops = self.stops.then_some(whole);
-        let (code, body) = compile::<B>(ops, swaps, then, pc0, mem, &mut self.guards, &mut self.kept, self.profile, itab, stops)?;
+        let ext = if listed && whole { std::mem::take(&mut self.ext) } else { Vec::new() };
+        let t0 = std::time::Instant::now();
+        let compiled = compile::<B>(ops, swaps, then, pc0, mem, &mut self.guards, &mut self.kept, self.profile, itab, stops, self.hint, &ext, self.rep_next);
+        COMPILE_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        COMPILE_STATS[1].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        let (code, body, parts, skip) = compiled?;
+        // AArch64: placed split (`jit_split`) when it can be: p the hot part, `body` 0 in it,
+        // `cold_part` the cold stream's start (the entry from Rust) and the hot part's length
+        #[cfg(target_arch = "aarch64")]
+        let (p, body, code, cold_part) = {
+            let unit = code;
+            let (bw, cw) = (body / 4, unit.cold);
+            let mut placed = None;
+            if jit_split() {
+                let (hl, cl) = unit.asm.split_lens(bw, cw);
+                if let Some((h, c)) = self.cache.alloc_split(4 * hl, 4 * cl) {
+                    let (hb, cb) = (self.cache.base as u64 + h as u64, self.cache.base as u64 + c as u64);
+                    if let Some((hw, cwds)) = unit.asm.finish_split(bw, cw, hb, cb) {
+                        let hp = self.cache.write_at(h, &hw);
+                        let cp = self.cache.write_at(c, &cwds);
+                        let bytes: Vec<u8> = hw.iter().chain(cwds.iter()).flat_map(|w| w.to_le_bytes()).collect();
+                        placed = Some((hp, 0usize, bytes, Some((cp, hw.len() * 4))));
+                    }
+                }
+            }
+            match placed {
+                Some(x) => x,
+                None => {
+                    let code: Vec<u8> = unit.asm.finish().iter().flat_map(|w| w.to_le_bytes()).collect();
+                    (self.cache.write(&code)?, body, code, None)
+                }
+            }
+        };
+        #[cfg(not(target_arch = "aarch64"))]
         let p = self.cache.write(&code)?;
+        if let Some(f) = std::env::var_os("FM1_JIT_MAP") {
+            // (profiling: where each compiled block went)
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(f) {
+                let hex: String = code.iter().map(|b| format!("{b:02x}")).collect();
+                let last = ops.last().map(|o| format!("{:?}", o.fast)).unwrap_or_default();
+                let last: String = last.split(|c: char| !c.is_alphanumeric()).next().unwrap_or("").into();
+                let target = |f: Fast| match f {
+                    Fast::BrI { target, .. } | Fast::BrIEq { target, .. } | Fast::BrINe { target, .. } | Fast::BrR { target, .. }
+                    | Fast::BitBr { target, .. } | Fast::DecBr { target, .. } | Fast::Goto { target } => Some(target),
+                    _ => None,
+                };
+                // a branch of the unit back to its start (a loop the unit is)
+                let looped = ops.iter().chain(ext.iter().take(parts).flat_map(|p| p.1.iter())).any(|o| target(o.fast) == Some(pc0));
+                let mut uses = [0u32; 16];
+                for o in ops.iter().chain(ext.iter().take(parts).flat_map(|p| p.1.iter())) {
+                    if let Some((r, w)) = o.fast.regs_rw() {
+                        for (i, u) in uses.iter_mut().enumerate() {
+                            *u += ((r | w) >> i & 1) as u32;
+                        }
+                    }
+                }
+                let uses: Vec<String> = uses.iter().map(|u| u.to_string()).collect();
+                #[cfg(target_arch = "aarch64")]
+                let (cold, len) = match cold_part { Some((_, hl)) => (hl, hl), None => (COLD_AT.load(std::sync::atomic::Ordering::Relaxed), code.len()) };
+                #[cfg(not(target_arch = "aarch64"))]
+                let (cold, len) = (0, code.len());
+                let _ = writeln!(f, "{:x} {:x} {pc0:08x} {body} {} {last} {parts} {} {} {cold}", p as usize, len, &hex[..2 * len], looped as u8, uses.join(","));
+                #[cfg(target_arch = "aarch64")]
+                if let Some((cp, hot_len)) = cold_part {
+                    // the cold stream: its entry from Rust, out-of-line paths and exit
+                    let _ = writeln!(f, "{:x} {:x} c{pc0:07x} 0 {} cold 0 0 0 0", cp as usize, code.len() - hot_len, &hex[2 * hot_len..]);
+                }
+            }
+        }
         // SAFETY: body is a byte offset inside the code just written
         let body = unsafe { p.add(body) };
-        if listed && (table || (0x0200_0000..0x0400_0000).contains(&pc0)) {
-            self.itab[itab_slot(pc0)] = ITab { pc: pc0, _pad: 0, body: body as u64 };
+        if skip > 0 {
+            self.fast.insert(body as usize, skip as u32);
         }
+        // a block of a region: its first tier's body goes there too
+        if listed && (table || (0x0200_0000..0x0400_0000).contains(&pc0)) {
+            match self.defer.as_mut() {
+                Some(d) => d.push((pc0, body)),
+                None => self.itab[itab_slot(pc0)] = ITab { pc: pc0, _pad: 0, body: body as u64 },
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        let entry = cold_part.map_or(p, |(cp, _)| cp);
+        #[cfg(not(target_arch = "aarch64"))]
+        let entry = p;
         Some(Prefix {
-            code: p,
+            code: entry,
             body,
             insns: insns(ops) + then.len() as u32,
             end: pc0 + ops.iter().map(|o| o.len as u32).sum::<u32>(),
-            inside_ok: !ops.iter().any(|o| (o.glue && !o.fast.reg_only()) || (o.careful && !matches!(o.fast, Fast::Swap { .. }))),
+            inside_ok: parts == 0 && !ops.iter().any(|o| (o.glue && !o.fast.reg_only()) || (o.careful && !matches!(o.fast, Fast::Swap { .. }))),
             whole,
         })
     }
@@ -466,12 +839,19 @@ impl Jit {
 
     /// Forget every compiled block (the block table was rebuilt).
     pub fn reset(&mut self) {
+        COMPILE_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.state.clear();
+        self.reps.clear();
+        self.pending.clear();
+        self.rep_pending.clear();
         self.cache.used = 0;
+        (self.cache.lo, self.cache.hi) = (0, 0);
         self.guards.clear();
         self.kept = Kept::default();
+        self.fast.clear();
         self.itab.iter_mut().enumerate().for_each(|(i, e)| *e = itab_empty(i));
     }
+
 }
 
 /// Link a chain exit (`Ctx::slot`, as `run` returned it) to `body`, the compiled block it leads
@@ -482,6 +862,9 @@ impl Jit {
 /// # Safety
 /// `slot` must be a chain exit of code in this JIT's cache (non-null), `body` a compiled body.
 pub(crate) unsafe fn link(slot: *mut u64, body: *const u8) {
+    crate::cnt::bump(crate::cnt::LINK);
+    // (bit 0 marks a forward chain: `Jit::fwd_entry`)
+    let slot = (slot as usize & !1) as *mut u64;
     #[cfg(target_arch = "aarch64")]
     {
         let site = slot as *mut u32;
@@ -534,7 +917,11 @@ pub(crate) unsafe fn run<B: Bus>(code: *const u8, cpu: &mut Cpu, bus: &mut B, me
         code_version: bus.code_writes(),
     };
     let f: CodeFn = unsafe { std::mem::transmute(code) };
+    crate::cnt::ev("jit_in", cpu.pc as u64);
     let k = f(cpu as *mut Cpu, &mut ctx, mem.ram, mem.xip, limit, mem.ram_code);
+    crate::cnt::bump(crate::cnt::JITRUN);
+    crate::cnt::ev("jit_out", cpu.pc as u64);
+    crate::cnt::add(crate::cnt::JITINS, k as u64);
     if ctx.pred[0] != 0 {
         // (as the if-else op put it there)
         let (te, ee, ts) = (ctx.pred[0], ctx.pred[1], ctx.pred[2]);
@@ -579,16 +966,20 @@ unsafe fn sync<B: Bus>(ctx: &mut Ctx, bus: &mut B, idx: u32) {
 
 code_abi! {
 fn h_read<B: Bus>(ctx: *mut Ctx, addr: u32, idx: u32, w: u32) -> u32 {
+    crate::cnt::bump(crate::cnt::HREAD);
+    crate::cnt::ev("rd", addr as u64);
+    #[cfg(fm1_count)]
+    crate::cnt::hist("h_read", addr as u64, &addr);
     // SAFETY: ctx is the live context `run` passed in; the bus pointer is the caller's &mut B.
     let ctx = unsafe { &mut *ctx };
     let bus = unsafe { &mut *(ctx.bus as *mut B) };
     unsafe { sync(ctx, bus, idx) };
-    stop_io(ctx);
     let v = match w {
         1 => bus.read8(addr) as u32,
         2 => bus.read16(addr) as u32,
         _ => bus.read32(addr),
     };
+    stop_io(ctx, bus);
     if bus.next_tick_due() || bus.code_writes() != ctx.code_version {
         ctx.brk = 1;
     }
@@ -599,16 +990,20 @@ fn h_read<B: Bus>(ctx: *mut Ctx, addr: u32, idx: u32, w: u32) -> u32 {
 
 code_abi! {
 fn h_write<B: Bus>(ctx: *mut Ctx, addr: u32, v: u32, idx: u32, w: u32) {
+    crate::cnt::bump(crate::cnt::HWRITE);
+    crate::cnt::ev("wr", addr as u64);
+    #[cfg(fm1_count)]
+    crate::cnt::hist("h_write", addr as u64, &addr);
     // SAFETY: as h_read.
     let ctx = unsafe { &mut *ctx };
     let bus = unsafe { &mut *(ctx.bus as *mut B) };
     unsafe { sync(ctx, bus, idx) };
-    stop_io(ctx);
     match w {
         1 => bus.write8(addr, v as u8),
         2 => bus.write16(addr, v as u16),
         _ => bus.write32(addr, v),
     }
+    stop_io(ctx, bus);
     if bus.next_tick_due() || bus.code_writes() != ctx.code_version {
         ctx.brk = 1;
     }
@@ -621,18 +1016,25 @@ fn h_write<B: Bus>(ctx: *mut Ctx, addr: u32, v: u32, idx: u32, w: u32) {
 code_abi! {
 /// Any op through the interpreter's own executor: bit 32 = jumped (target in the low word).
 fn h_op<B: Bus, const PROF: bool>(ctx: *mut Ctx, op: *const Fast, idx: u32, next_pc: u32) -> u64 {
+    crate::cnt::bump(crate::cnt::HOP);
+    crate::cnt::ev("h_op", next_pc as u64);
     // SAFETY: as h_read; `op` points at a Fast the Jit keeps unchanged as long as this code (`Kept`).
     let ctx = unsafe { &mut *ctx };
+    #[cfg(fm1_count)]
+    {
+        let f = unsafe { &*op };
+        crate::cnt::hist(if unsafe { (*ctx.cpu).core_id } == 0 { "c0 h_op" } else { "c1 h_op" }, crate::cnt::key_of(f, crate::op_route(f)), f);
+    }
     let bus = unsafe { &mut *(ctx.bus as *mut B) };
     let cpu = unsafe { &mut *ctx.cpu };
     unsafe { sync(ctx, bus, idx) };
-    if cpu.stop_pc != 0 {
-        cpu.stop_io = 1;
-    }
     if PROF {
         cpu.profile_helper(unsafe { &*op });
     }
     let j = cpu.exec_fast(bus, unsafe { *op }, next_pc);
+    if cpu.stop_pc != 0 && bus.stretch_io() {
+        cpu.stop_io = 1;
+    }
     if bus.next_tick_due() || bus.code_writes() != ctx.code_version {
         ctx.brk = 1;
     }
@@ -645,11 +1047,36 @@ fn h_op<B: Bus, const PROF: bool>(ctx: *mut Ctx, op: *const Fast, idx: u32, next
 }
 
 code_abi! {
+/// What `h_op` does around the op it runs, for an op compiled inline that was one of
+/// its (route 27): the clock brought to instruction `idx`, then a break if the next tick is due
+/// or a code word was written (and the stretch's I/O mark, as `h_op` sets it).
+fn h_due<B: Bus>(ctx: *mut Ctx, idx: u32) {
+    // SAFETY: as h_read.
+    let ctx = unsafe { &mut *ctx };
+    let bus = unsafe { &mut *(ctx.bus as *mut B) };
+    unsafe { sync(ctx, bus, idx) };
+    let cpu = unsafe { &mut *ctx.cpu };
+    if cpu.stop_pc != 0 && bus.stretch_io() {
+        cpu.stop_io = 1;
+    }
+    if bus.next_tick_due() || bus.code_writes() != ctx.code_version {
+        ctx.brk = 1;
+    }
+    ctx.irq = 2;
+}
+}
+
+code_abi! {
 /// `h_op` for a `Fast::quiet` op (`cli`, `R = icfg`): CPU state only, so as for an op compiled
 /// inline, no ticks to sync first and nothing due after (it cannot change either).
 fn h_op_quiet<const PROF: bool>(ctx: *mut Ctx, op: *const Fast, _idx: u32, _next_pc: u32) -> u64 {
     // SAFETY: as h_op.
     let ctx = unsafe { &mut *ctx };
+    #[cfg(fm1_count)]
+    {
+        let f = unsafe { &*op };
+        crate::cnt::hist(if unsafe { (*ctx.cpu).core_id } == 0 { "c0 h_op_quiet" } else { "c1 h_op_quiet" }, crate::cnt::key_of(f, crate::op_route(f)), f);
+    }
     let cpu = unsafe { &mut *ctx.cpu };
     if PROF {
         cpu.profile_helper(unsafe { &*op });
@@ -665,19 +1092,21 @@ code_abi! {
 /// (PROF: as `h_op`'s. The AArch64 code's: jit/x64.rs has `sti` through `h_op`.)
 #[cfg(target_arch = "aarch64")]
 fn h_sti<B: Bus, const PROF: bool>(ctx: *mut Ctx, idx: u32) {
+    crate::cnt::bump(crate::cnt::HSTI);
+    crate::cnt::ev("h_sti", 0);
     // SAFETY: as h_op.
     let ctx = unsafe { &mut *ctx };
     let bus = unsafe { &mut *(ctx.bus as *mut B) };
     let cpu = unsafe { &mut *ctx.cpu };
     unsafe { sync(ctx, bus, idx) };
-    if cpu.stop_pc != 0 {
-        cpu.stop_io = 1;
-    }
     if PROF {
         cpu.profile_helper(&Fast::SetIe { on: true });
     }
     cpu.ie = true;
-    bus.irq_window();
+    cpu.irq_window_if(bus);
+    if cpu.stop_pc != 0 && bus.stretch_io() {
+        cpu.stop_io = 1;
+    }
     if bus.next_tick_due() || bus.code_writes() != ctx.code_version {
         ctx.brk = 1;
     }
@@ -704,6 +1133,70 @@ fn h_pair<B: Bus>(ctx: *mut Ctx) -> u32 {
 }
 }
 
+/// FM1_LOOP_BUDGET (default off; 1 on, as the TrimUI Brick port has it): a chain forward goes into its target past the target's
+/// limit check, so the limit is checked where code loops back (a backward chain, a computed
+/// jump, an entry from Rust): every loop passes one. A call may overrun its limit by the
+/// longest forward path: an event or interrupt comes that many instructions late.
+pub(crate) fn loop_budget() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("FM1_LOOP_BUDGET").is_ok_and(|v| v != "0"));
+    *ON && !EXACT_LIMITS.load(std::sync::atomic::Ordering::Relaxed)
+}
+/// FM1_RAM_GUARD (default 0: off): each RAM body checks at its entry that its code is what it
+/// was compiled from (`RamGuard`). Off, a body has no check: when the bus's count of code-word
+/// writes moved, all compiled code is dropped before compiled code runs again (`Jit::code_ver`),
+/// where a body's guard would see the same count (`Ctx::ver` is taken at each entry from Rust).
+pub(crate) fn ram_guards() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("FM1_RAM_GUARD").is_ok_and(|v| v != "0"));
+    *ON || FORCE_GUARDS.load(std::sync::atomic::Ordering::Relaxed)
+}
+/// RAM guards on whatever FM1_RAM_GUARD says: the tests of the guards themselves set it.
+pub(crate) static FORCE_GUARDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// (for a front end's log; no effect on the run) Of every core in the process: bodies
+/// compiled, the ns that took, and the times all compiled code of a core was dropped (`Jit::reset`).
+pub static COMPILE_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+impl Jit {
+    /// Before compiled code runs from Rust (`ram_guards` off): the code dropped if a code word was
+    /// written since it was compiled.
+    pub(crate) fn code_ver(&mut self, v: Option<u64>) {
+        if ram_guards() || self.ver_seen == Some(v) {
+            return;
+        }
+        if self.ver_seen.is_some() {
+            self.reset();
+        }
+        self.ver_seen = Some(v);
+    }
+}
+
+/// FM1_JIT_LOOP (default on; 0 off): a unit that branches back to its start loops in its own
+/// code, its registers kept (`Gen::loop_back`).
+pub(crate) fn jit_loop() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("FM1_JIT_LOOP").map_or(true, |v| v != "0"));
+    *ON
+}
+/// Every block checks the limit (`loop_budget` off): a test comparing stops with the
+/// interpreter's sets it.
+pub(crate) static EXACT_LIMITS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+impl Jit {
+    /// Where a chain goes in at `body`: past its limit check for a forward chain (`slot`'s bit
+    /// 0, set by its exit; cleared here).
+    pub(crate) fn fwd_entry(&self, slot: &mut *mut u64, body: *const u8) -> *const u8 {
+        let fwd = *slot as usize & 1 != 0;
+        *slot = (*slot as usize & !1) as *mut u64;
+        match self.fast.get(&(body as usize)) {
+            Some(&skip) if fwd => unsafe { body.add(skip as usize) },
+            _ => body,
+        }
+    }
+}
+
+/// Instructions in a compiled prefix (a swapped pair is two).
+pub(crate) fn insns_of(ops: &[crate::BOp]) -> u32 {
+    insns(ops)
+}
 /// Instructions in a compiled prefix (a swapped pair is two).
 fn insns(ops: &[crate::BOp]) -> u32 {
     ops.iter().map(|o| if matches!(o.fast, Fast::Swap { .. }) { 2 } else { 1 }).sum()
@@ -779,7 +1272,17 @@ const LIMIT: Reg = 27;
 #[cfg(target_arch = "aarch64")]
 const STOPI: Reg = 28;
 #[cfg(target_arch = "aarch64")]
-const FRAME: i32 = 96;
+const FRAME: i32 = 112;
+/// a word of the frame past the saved registers, kept across a helper call (`Fast::MemA4`)
+#[cfg(target_arch = "aarch64")]
+const SPILL: u32 = 96;
+/// the call's limit, in the frame (x27, its register once, is the pool's: `POOL`)
+#[cfg(target_arch = "aarch64")]
+const LIMIT_SLOT: u32 = 104;
+
+/// (FM1_JIT_MAP) the byte offset where the last compiled unit's out-of-line code begins
+#[cfg(target_arch = "aarch64")]
+static COLD_AT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(target_arch = "aarch64")]
 struct Gen<'a> {
@@ -789,6 +1292,7 @@ struct Gen<'a> {
     h_read: u64,
     h_write: u64,
     h_pair: u64,
+    h_ram_ok: u64,
     /// `Jit::itab`'s address
     itab: u64,
     kept: &'a mut Kept,
@@ -797,7 +1301,155 @@ struct Gen<'a> {
     rc: RegCache,
     /// emitting a probe copy (`emit_ops`): the block's instructions
     probe_copy: Option<u32>,
+    /// the op being emitted writes C, and a later op of the block replaces it before anything
+    /// can read it or leave the block (`c_dead_after`): its C need not be computed
+    c_dead: bool,
+    /// the slow paths of the inline loads and stores, laid out after the block (`emit_cold`)
+    cold: Vec<Cold>,
+    /// the op being emitted must set the flags exactly (`exact_ok`)
+    exact: bool,
+    /// the registers as the block began (`Jit::hint`), and which still hold that value: a load
+    /// whose base points into XIP checks XIP inline first (`load_to`), the rest RAM
+    hint: [u32; 16],
+    hint_ok: u16,
+    /// A register-pair op just left the whole pair (lo, lo + 1) in this host register as
+    /// well as in the pool: the next op may read it from there (`emit_op` hands it on to the
+    /// next op only).
+    wide: Option<(u8, Reg)>,
+    /// A two-way branch whose fall-through is this pc goes on into the code compiled after it
+    /// (`compile`'s fall-through blocks) instead of chaining there; its taken way is laid out
+    /// later (`deferred`), with the registers as they were at the branch.
+    extend_at: Option<u32>,
+    extended: bool,
+    deferred: Vec<(Label, RegCache, u16, u32, u32)>,
+    /// the register the next access's address is in (`addr`): w0, or the base's pool register
+    /// when there is no offset to add
+    areg: Reg,
+    /// the next access's likely address (`addr`: a register set to a constant in this block,
+    /// `known`, else the registers as the block began, `hint`), for `Bus::jit_mmio`
+    pred: Option<u32>,
+    known: [u32; 16],
+    known_ok: u16,
+    /// `B::jit_mmio` of the bus compiled for
+    mmio: fn(u32, bool) -> Option<(u32, u32)>,
+    /// `B::jit_t4` and `B::jit_mmio_ptr`: loads compiled code makes itself (`take_mmio`)
+    t4: Option<crate::JitT4>,
+    mmio_ptr: fn(u32) -> Option<u32>,
+    /// `B::jit_stretch_inline`, or no runner's stops compiled: route 27 and the second
+    /// RAM inline
+    inline_ok: bool,
+    /// compiling a rep block's body (`Jit::rep_entry`): the rep's end. Going on there (falling
+    /// off the body: `chain`) or leaving there (`exit_imm`) counts the rep down first.
+    rep_end: Option<u32>,
+    /// the cache's registers hold `PINNED` across blocks (`pinned`): every body is entered,
+    /// and every chain and computed jump left, with each pool register holding its guest
+    /// register; memory has them only after an exit to Rust or around a helper's call
+    pin: bool,
+    /// the pc of the op being emitted (`emit_ops`): a chain to a later pc is forward
+    op_pc: u32,
+    /// the cache's clock as the op being emitted began (`take_slot` keeps its operands)
+    op_clock: u32,
+    /// a unit that branches back to its own start loops in its own code (`loop_back`, FM1_JIT_LOOP):
+    /// its start pc, the label past its entry checks and preload, the register cache there (the
+    /// preloaded registers marked changed, so a lap need not write them back) and the
+    /// instructions its entry check counts
+    loop_at: Option<(u32, Label, RegCache, u32)>,
 }
+
+/// The guest register each pool register holds between blocks when they are pinned
+/// (`Gen::pin`), FM1_JIT_PIN: 1 for r0..r7 (the registers compiled code uses most), or a comma
+/// list of 8; unset, empty or 0: none (the default: on the Mac it cost 2-5%, the stores and
+/// loads around exits and helper calls outweighing those saved between blocks).
+#[cfg(target_arch = "aarch64")]
+fn pinned() -> Option<&'static [u8]> {
+    static V: std::sync::LazyLock<Option<Vec<u8>>> = std::sync::LazyLock::new(|| {
+        let v = std::env::var("FM1_JIT_PIN").unwrap_or_else(|_| "1".into());
+        let r: Vec<u8> = match v.as_str() {
+            "" | "0" => return None,
+            "1" => vec![0, 1, 2, 3, 4, 5, 6, 7],
+            v => v.split(',').filter_map(|x| x.trim().parse().ok()).filter(|&x: &u8| x < 16).collect(),
+        };
+        // (the rest of the pool stays free for the other registers)
+        (!r.is_empty() && r.len() + 2 <= POOL.len()).then_some(r)
+    });
+    V.as_deref()
+}
+
+/// The register cache as a body is entered with pinned registers: each pinned pool register
+/// holding its guest register, whose copy in memory may be behind (so changed, as far as it
+/// knows); the rest of the pool free.
+#[cfg(target_arch = "aarch64")]
+fn pinned_rc(g: &[u8]) -> RegCache {
+    let mut rc = RegCache::default();
+    for (i, &r) in g.iter().enumerate() {
+        rc.guest[i] = Some(r);
+        rc.dirty[i] = true;
+    }
+    rc
+}
+
+/// A load's or store's way off its inline RAM path (`Gen::load` / `Gen::store`): XIP (loads) and
+/// the bus, emitted out of line after the block so the RAM path runs straight on. `rc`: the
+/// register cache as it was at the access (the slow path's call writes back and reloads it).
+#[cfg(target_arch = "aarch64")]
+struct Cold {
+    at: Label,
+    done: Label,
+    w: u8,
+    signed: bool,
+    store: bool,
+    idx: u32,
+    rc: RegCache,
+    /// a `check_brk` after a helper call instead (`Brk`)
+    brk: Option<Brk>,
+    /// a load's result register, if not w0 (`load_to`); a store's value register, if not w1
+    reg: Option<Reg>,
+    /// a load that checked XIP inline (`load_to`): RAM, then the bus, here
+    xip_first: bool,
+    /// not an access's slow path but a way out of the hot code (`Stub`)
+    stub: Option<Stub>,
+    /// the register the access's address is in, if not w0 (`Gen::areg`): moved there first
+    addr: Reg,
+    /// a word access likely at a peripheral word compiled code reads or writes itself
+    /// (`Bus::jit_mmio`): (address, offset from the bus, bits a read clears), tried first here
+    mmio: Option<(u32, u32, u32)>,
+}
+
+/// Out-of-line code that leaves the hot path (`Gen::emit_cold`), so the hot code of a block
+/// runs straight through, without jumping over it, and packs the instruction cache.
+#[cfg(target_arch = "aarch64")]
+#[derive(Clone, Copy)]
+enum Stub {
+    /// back to Rust at pc, `count` instructions done (`exit_imm`)
+    Exit { pc: u32, count: u32 },
+    /// a chain's way to Rust while its branch at `site` is not linked (`chain`)
+    ChainBack { pc: u32, site: Label, pinned: bool, fwd: bool },
+    /// a RAM block's snapshot check when the code-write count moved: `h_ram_ok` (x1 the guard),
+    /// back to `done` if it holds, else out at pc
+    Guard { pc: u32 },
+}
+
+/// An op's check for a break after it called a helper (`Gen::check_brk`): where to leave to.
+#[cfg(target_arch = "aarch64")]
+struct Brk {
+    next_pc: u32,
+    count: u32,
+    rest: u32,
+    hold: bool,
+    probe_copy: Option<u32>,
+}
+
+/// DONE's bit 32: a helper was called since the last break check (`Gen::call`). Only a helper
+/// can set `Ctx::brk`, so an op whose accesses all stayed inline needs no check of it. (DONE's
+/// 32-bit uses ignore the bit; its 32-bit writes clear it, at a block's exits only.)
+#[cfg(target_arch = "aarch64")]
+const CALLED_BIT: u32 = 32;
+
+/// The register holding the RAM window as compiled code checks it: base in the low half, the
+/// last offset a word may start at in the high half (`load` / `store`). (x29: saved by the
+/// prologue, and kept by the helpers, which save it as a frame pointer.)
+#[cfg(target_arch = "aarch64")]
+const WIN: Reg = 29;
 
 /// Guest registers kept in host registers within a block. `ld_reg` loads one into its host
 /// register at its first use and `st_reg` only marks it changed; whatever leaves the block's
@@ -807,21 +1459,47 @@ struct Gen<'a> {
 /// sees the same assignment. (Each operand was a load and each result a store, and audio code
 /// feeds one op's result straight into the next: the store-to-load wait was most of its time.)
 #[cfg(target_arch = "aarch64")]
-const POOL: [Reg; 8] = [5, 6, 7, 8, 14, 15, 16, 17];
+const POOL: [Reg; 11] = [5, 6, 7, 8, 14, 15, 16, 17, 27, 30, 24];
 #[cfg(target_arch = "aarch64")]
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct RegCache {
     /// the guest register each pool register holds
-    guest: [Option<u8>; 8],
+    guest: [Option<u8>; POOL.len()],
     /// changed since it was loaded (memory is behind)
-    dirty: [bool; 8],
+    dirty: [bool; POOL.len()],
     /// last use, for choosing which to give up when all are taken
-    used: [u32; 8],
+    used: [u32; POOL.len()],
     clock: u32,
+    /// `SPC` holds sp (`Gen::sp_reg`): read once, until an op writes sp (`writes_sp`)
+    sp: bool,
+}
+
+/// The register sp is cached in within a block (`RegCache::sp`): free there (computed jumps use
+/// it on their way out), caller-saved, so loaded again after a helper (`Gen::reload`).
+#[cfg(target_arch = "aarch64")]
+const SPC: Reg = 13;
+
+/// Can this op's code leave sp as it found it (in memory, and so `SPC`)? The ops that do not
+/// write it inline; a helper's call reloads `SPC` itself.
+#[cfg(target_arch = "aarch64")]
+fn keeps_sp(f: Fast) -> bool {
+    matches!(f, Fast::Nop | Fast::Mov { .. } | Fast::MovI { .. } | Fast::Alu3 { .. } | Fast::Alu3I { .. }
+        | Fast::Alu2 { .. } | Fast::Alu2I { .. } | Fast::A4 { .. } | Fast::AddRI { .. } | Fast::ShlI { .. }
+        | Fast::SarI { .. } | Fast::Ext { .. } | Fast::MinMax { .. } | Fast::BitExt { .. } | Fast::BitIns { .. }
+        | Fast::Mov2 { .. } | Fast::Mov2I { .. } | Fast::AddC { .. } | Fast::PsrRd { .. } | Fast::Raw { route: 21 | 22 | 27, .. }
+        | Fast::Ld { .. } | Fast::St { .. } | Fast::LdW { .. } | Fast::StW { .. } | Fast::LdBu { .. }
+        | Fast::LdWSp { .. } | Fast::StWSp { .. } | Fast::LdIdx { .. } | Fast::StIdx { .. } | Fast::LdPost { .. }
+        | Fast::StPost { .. } | Fast::RFromSp { .. } | Fast::SpAdd { .. } | Fast::PushRets { .. })
 }
 
 fn off_reg(r: u8) -> u32 {
     (std::mem::offset_of!(Cpu, regs) + 4 * (r & 15) as usize) as u32
+}
+fn off_rep_count() -> u32 {
+    std::mem::offset_of!(Cpu, rep_count) as u32
+}
+fn off_rep_end() -> u32 {
+    std::mem::offset_of!(Cpu, rep_end) as u32
 }
 fn off_sp() -> u32 {
     std::mem::offset_of!(Cpu, sp) as u32
@@ -829,11 +1507,12 @@ fn off_sp() -> u32 {
 fn off_rets() -> u32 {
     std::mem::offset_of!(Cpu, rets) as u32
 }
-/// A runner's stop is set (`Cpu::stop_pc`): this access may reach a peripheral.
-fn stop_io(ctx: &mut Ctx) {
+/// A runner's stop is set (`Cpu::stop_pc`): this access may have reached a peripheral
+/// (asked after the access, and of the bus, `Bus::stretch_io`: by default always, as before.)
+fn stop_io<B: Bus>(ctx: &mut Ctx, bus: &mut B) {
     // SAFETY: ctx.cpu is the live Cpu `run` was given.
     let cpu = unsafe { &mut *ctx.cpu };
-    if cpu.stop_pc != 0 {
+    if cpu.stop_pc != 0 && bus.stretch_io() {
         cpu.stop_io = 1;
     }
 }
@@ -915,12 +1594,120 @@ impl Gen<'_> {
     /// guest register r = w (see `RegCache`)
     fn st_reg(&mut self, w: Reg, r: u8) {
         let r = r & 15;
+        self.hint_ok &= !(1 << r);
+        self.known_ok &= !(1 << r);
         let i = match self.slot(r) {
             Some(i) => i,
             None => self.take_slot(r),
         };
         self.a.mov(POOL[i], w);
         self.rc.dirty[i] = true;
+    }
+    /// The pool register holding guest register r, loaded if it is not yet (see `RegCache`):
+    /// an operand read in place, without a copy.
+    fn src(&mut self, r: u8) -> Reg {
+        let r = r & 15;
+        let i = match self.slot(r) {
+            Some(i) => i,
+            None => {
+                let i = self.take_slot(r);
+                self.a.ldr(POOL[i], CPU, off_reg(r));
+                i
+            }
+        };
+        POOL[i]
+    }
+    /// The pool register for guest register r, marked changed: a result written in place. Take
+    /// it after the operands' `src` (they were just used, so it never evicts them), and write it
+    /// only once they have been read.
+    fn dst(&mut self, r: u8) -> Reg {
+        let r = r & 15;
+        self.hint_ok &= !(1 << r);
+        self.known_ok &= !(1 << r);
+        let i = match self.slot(r) {
+            Some(i) => i,
+            None => self.take_slot(r),
+        };
+        self.rc.dirty[i] = true;
+        POOL[i]
+    }
+    /// Mark the pool register `p` (one `src` just gave) changed: it is written in place.
+    fn dst_of(&mut self, p: Reg) {
+        if let Some(i) = POOL.iter().position(|&r| r == p) {
+            self.rc.dirty[i] = true;
+            if let Some(g) = self.rc.guest[i] {
+                self.hint_ok &= !(1 << g);
+                self.known_ok &= !(1 << g);
+            }
+        }
+    }
+    /// Will a load at guest register `b` + `off` likely read XIP (`hint`)?
+    fn xip_first(&self, b: u8, off: u32) -> bool {
+        let b = b & 15;
+        if self.hint_ok & (1 << b) == 0 || self.mem.xip_len < 4 {
+            return false;
+        }
+        hint_read(b);
+        let a = self.hint[b as usize].wrapping_add(off).wrapping_sub(self.mem.xip_base);
+        a < self.mem.xip_len
+    }
+    /// flags for w(x) - imm (w1 clobbered for an immediate cmp cannot take)
+    fn cmp_ri(&mut self, x: Reg, v: u32) {
+        if v < 4096 {
+            self.a.cmp_imm(x, v);
+        } else if v.wrapping_neg() < 4096 {
+            self.a.cmn_imm(x, v.wrapping_neg());
+        } else {
+            self.a.mov32(1, v);
+            self.a.cmp(x, 1);
+        }
+    }
+    /// w(d) = op(w(x), w(y)) for the ops that are one instruction; false for the others
+    fn alu_rr(&mut self, op: Op, d: Reg, x: Reg, y: Reg) -> bool {
+        let a = &mut self.a;
+        match op {
+            Op::Add => a.add(d, x, y),
+            Op::Sub => a.sub(d, x, y),
+            Op::RSub => a.sub(d, y, x),
+            Op::And => a.and(d, x, y),
+            Op::AndNot => a.bic(d, x, y),
+            Op::Or => a.orr(d, x, y),
+            Op::Xor => a.eor(d, x, y),
+            Op::Mul => a.mul(d, x, y),
+            _ => return false,
+        }
+        true
+    }
+    /// Set the guest C flag to bit 0 of w(c) (w2 clobbered), unless it is dead (`c_dead`).
+    /// A host register holding the guest pair (lo, lo + 1) as one 64-bit value: the one the
+    /// previous op left it in (`wide`), else `scratch` filled from the pool.
+    fn pair_in(&mut self, lo: u8, wide: Option<(u8, Reg)>, scratch: Reg) -> Reg {
+        if let Some((w, r)) = wide {
+            if w == lo {
+                return r;
+            }
+        }
+        let (l, h) = (self.src(lo), self.src(lo + 1));
+        self.a.orr_x_lsl(scratch, l, h, 32);
+        scratch
+    }
+    /// The 64-bit result in host register x into the pair (lo, lo + 1), kept there for the
+    /// next op (`wide`).
+    fn pair_out(&mut self, lo: u8, x: Reg) {
+        let l = self.dst(lo);
+        self.a.mov(l, x);
+        let h = self.dst(lo + 1);
+        self.a.lsr_imm_x(h, x, 32);
+        self.wide = Some((lo, x));
+    }
+    fn set_c(&mut self, c: Reg) {
+        if self.c_dead {
+            return;
+        }
+        let flags = std::mem::offset_of!(Cpu, flags) as u32;
+        self.a.ldr(2, CPU, flags);
+        self.a.bfi(2, c, crate::F_C.trailing_zeros(), 1);
+        self.a.str(2, CPU, flags);
     }
     /// The pool register holding r, if one does (counted as a use).
     fn slot(&mut self, r: u8) -> Option<usize> {
@@ -931,8 +1718,25 @@ impl Gen<'_> {
     }
     /// A pool register for r: a free one, else the least recently used, written back if changed.
     fn take_slot(&mut self, r: u8) -> usize {
-        let i = match self.rc.guest.iter().position(|g| g.is_none()) {
-            Some(i) => i,
+        // pinned: a pinned register to its own slot, another to a free slot of the rest, else the
+        // least recently used of the rest; never a slot the op in progress used (its operands)
+        let pin = if self.pin { pinned() } else { None };
+        let fresh = |i: usize| self.rc.used[i] < self.op_clock;
+        let home = pin.and_then(|g| g.iter().position(|&x| x == r)).filter(|&i| self.rc.guest[i].is_none() || fresh(i));
+        let lo = pin.map_or(0, |g| g.len());
+        let pick = home
+            .or_else(|| (lo..POOL.len()).find(|&i| self.rc.guest[i].is_none()))
+            .or_else(|| (lo..POOL.len()).filter(|&i| fresh(i)).min_by_key(|&i| self.rc.used[i]))
+            .filter(|_| pin.is_some())
+            .or_else(|| (0..POOL.len()).find(|&i| self.rc.guest[i].is_none()))
+            .or_else(|| (0..POOL.len()).filter(|&i| fresh(i)).min_by_key(|&i| self.rc.used[i]));
+        let i = match pick {
+            Some(i) => {
+                if let (Some(old), true) = (self.rc.guest[i], self.rc.dirty[i]) {
+                    self.a.str(POOL[i], CPU, off_reg(old));
+                }
+                i
+            }
             None => {
                 let i = (0..POOL.len()).min_by_key(|&i| self.rc.used[i]).unwrap();
                 if self.rc.dirty[i] {
@@ -962,6 +1766,27 @@ impl Gen<'_> {
             if let Some(r) = self.rc.guest[i] {
                 self.a.ldr(POOL[i], CPU, off_reg(r));
             }
+        }
+        if self.rc.sp {
+            self.a.ldr(SPC, CPU, off_sp());
+        }
+    }
+    /// The register holding sp, loaded at its first use in the block (`RegCache::sp`).
+    fn sp_reg(&mut self) -> Reg {
+        if !self.rc.sp {
+            self.a.ldr(SPC, CPU, off_sp());
+            self.rc.sp = true;
+        }
+        SPC
+    }
+    /// The address sp + off for the next access (`areg`).
+    fn sp_addr(&mut self, off: u32) {
+        let s = self.sp_reg();
+        if off == 0 {
+            self.areg = s;
+        } else {
+            self.add_imm(0, s, off);
+            self.areg = 0;
         }
     }
     /// w(dst) = w(src) + imm (any 32-bit immediate)
@@ -1026,11 +1851,30 @@ impl Gen<'_> {
         self.flush();
         self.a.ldr_lit_x(9, f);
         self.a.blr(9);
+        self.a.orr_bit32_x(DONE, DONE);
         self.reload();
     }
     /// Leave with pc = imm, `count` instructions of this block done.
     fn exit_imm(&mut self, pc: u32, count: u32) {
         self.flush();
+        if let (Some(end), Some((start, ..))) = (self.rep_end.filter(|&e| e == pc), self.loop_at.as_ref()) {
+            // leaving at a rep body's end: the lap is over, count down (`Cpu::finish`): on at
+            // the start, or at the end with the rep over
+            let start = *start;
+            let set = self.a.label();
+            self.a.ldr(9, CPU, off_rep_count());
+            self.a.subs_imm(9, 9, 1);
+            self.a.str(9, CPU, off_rep_count());
+            self.a.mov32(10, start);
+            self.a.b_cond(AC::Ne, set);
+            self.a.str(ZR, CPU, off_rep_end());
+            self.a.mov32(10, end);
+            self.a.bind(set);
+            self.a.str(10, CPU, off_pc());
+            self.a.add_imm(0, DONE, count);
+            self.a.b(self.exit);
+            return;
+        }
         self.a.mov32(9, pc);
         self.a.str(9, CPU, off_pc());
         self.a.add_imm(0, DONE, count);
@@ -1041,19 +1885,128 @@ impl Gen<'_> {
     /// (AArch64: the "slot" is the branch itself, `b` to the exit code right after it until
     /// `link` patches it into `b body`: one direct branch instead of a slot load and a branch
     /// through a register, on every block's way out)
+    /// Back to the pinned registers (`Gen::pin`) before a chain or computed jump: the changed
+    /// registers the cache holds elsewhere written back, then each pool register loaded with
+    /// its pinned guest register where it holds another. (Code after this on another path
+    /// still has the cache as it was: the caller puts it back.)
+    fn repin(&mut self) {
+        let g = pinned().unwrap();
+        let want = |i: usize| g.get(i).copied();
+        for i in 0..POOL.len() {
+            if let (Some(r), true) = (self.rc.guest[i], self.rc.dirty[i]) {
+                if Some(r) != want(i) {
+                    self.a.str(POOL[i], CPU, off_reg(r));
+                }
+            }
+        }
+        for (i, &r) in g.iter().enumerate() {
+            if self.rc.guest[i] != Some(r) {
+                self.a.ldr(POOL[i], CPU, off_reg(r));
+            }
+        }
+        self.rc = pinned_rc(g);
+    }
+    /// Store the pinned registers (on a way back to Rust after `repin`).
+    fn store_pinned(&mut self) {
+        for (i, &r) in pinned().unwrap().iter().enumerate() {
+            self.a.str(POOL[i], CPU, off_reg(r));
+        }
+    }
+    /// `chain` as the last code of a block (a goto, a call, falling off its end): straight on
+    /// into the next part of the unit when it starts at pc (`extend_at`).
+    fn chain_last(&mut self, pc: u32, count: u32) {
+        if self.extend_at == Some(pc) {
+            self.extend_at = None;
+            self.extended = true;
+            return;
+        }
+        self.chain(pc, count);
+    }
     fn chain(&mut self, pc: u32, count: u32) {
-        self.flush();
-        let (site, back) = (self.a.label(), self.a.label());
+        if self.rep_end == Some(pc) && self.loop_at.is_some() {
+            // off a rep body's end: count down; another lap (`loop_back`, which checks the
+            // call's limit first), or, the rep over, back to Rust at the end: the careful path
+            // runs the rest of the rep's block from there as before (`run_fast`), so what runs
+            // compiled after a rep, and where a call may run past its limit, stays as it was
+            let again = self.a.label();
+            self.a.ldr(9, CPU, off_rep_count());
+            self.a.subs_imm(9, 9, 1);
+            self.a.str(9, CPU, off_rep_count());
+            self.a.b_cond(AC::Ne, again);
+            self.a.str(ZR, CPU, off_rep_end());
+            let saved = self.rc.clone();
+            self.rep_end = None;
+            self.exit_imm(pc, count);
+            self.rep_end = Some(pc);
+            self.rc = saved;
+            self.a.bind(again);
+            self.loop_back(count);
+            return;
+        }
+        if self.loop_at.as_ref().is_some_and(|l| l.0 == pc) && self.probe_copy.is_none() {
+            self.loop_back(count);
+            return;
+        }
+        let saved = self.rc.clone();
+        if self.pin {
+            self.repin();
+        } else {
+            self.flush();
+        }
+        let (site, done) = (self.a.label(), self.a.label());
         self.a.add_imm(DONE, DONE, count);
         self.a.bind(site);
+        // (to the way back to Rust, out of line, until `link` patches it)
+        let fwd = pc > self.op_pc && loop_budget();
+        let back = self.stub(Stub::ChainBack { pc, site, pinned: self.pin, fwd }, done);
         self.a.b(back);
-        self.a.bind(back);
-        self.a.mov32(9, pc);
-        self.a.str(9, CPU, off_pc());
-        self.a.adr(10, site);
-        self.a.str_x(10, CTX, OFF_SLOT);
-        self.a.mov(0, DONE);
-        self.a.b(self.exit);
+        self.rc = saved;
+    }
+    /// Back to the unit's own start (`loop_at`), staying in its code: the register cache brought
+    /// to the one the loop's head has (changed registers it holds elsewhere written back, then
+    /// the head's loaded), the instructions counted, the entry's limit check (over: out, the
+    /// registers written back), then a branch to the head.
+    fn loop_back(&mut self, count: u32) {
+        let (pc0, head, h, n0) = self.loop_at.clone().unwrap();
+        let saved = self.rc.clone();
+        for i in 0..POOL.len() {
+            if self.rc.guest[i] != h.guest[i] {
+                if let (Some(r), true) = (self.rc.guest[i], self.rc.dirty[i]) {
+                    self.a.str(POOL[i], CPU, off_reg(r));
+                }
+            }
+        }
+        for i in 0..POOL.len() {
+            if self.rc.guest[i] != h.guest[i] {
+                if let Some(r) = h.guest[i] {
+                    self.a.ldr(POOL[i], CPU, off_reg(r));
+                }
+            }
+        }
+        self.rc = h;
+        self.a.add_imm(DONE, DONE, count);
+        let fits = self.a.label();
+        let out = self.stub(Stub::Exit { pc: pc0, count: 0 }, fits);
+        self.a.add_imm(9, DONE, n0);
+        self.a.ldr(10, SP, LIMIT_SLOT);
+        self.a.cmp(9, 10);
+        self.a.b_cond(AC::Hi, out);
+        self.a.bind(fits);
+        self.a.b(head);
+        self.rc = saved;
+    }
+    /// The end of a two-way branch, taken to t: on at next_pc (chained, or straight on into
+    /// a fall-through block: `extend_at`), and from t on at target.
+    fn two_way(&mut self, t: Label, next_pc: u32, target: u32, count: u32) {
+        if self.extend_at == Some(next_pc) {
+            self.extend_at = None;
+            self.extended = true;
+            self.deferred.push((t, self.rc.clone(), self.hint_ok, target, count));
+            return;
+        }
+        self.chain(next_pc, count);
+        self.a.bind(t);
+        self.chain(target, count);
     }
     /// Continue at pc = w(reg), a computed target: straight into its compiled body when the
     /// table holds one for that pc, else back to Rust.
@@ -1063,10 +2016,16 @@ impl Gen<'_> {
     /// `ind` after an instruction that may have used the bus (`brk`): first leave if the next
     /// tick is due (or a code word was written), as `check_brk` does.
     fn ind_brk(&mut self, reg: Reg, count: u32, brk: bool) {
-        // (either way out: the target's body, or Rust, finds the registers in memory)
-        self.flush();
-        let back = self.a.label();
+        // (either way out: the target's body, or Rust, finds the registers in memory; pinned,
+        // the body finds them pinned, and Rust in memory)
+        let saved = self.rc.clone();
         self.a.mov(12, reg);
+        if self.pin {
+            self.repin();
+        } else {
+            self.flush();
+        }
+        let back = self.a.label();
         self.a.add_imm(DONE, DONE, count);
         if brk {
             self.a.ldr(9, CTX, OFF_BRK);
@@ -1081,112 +2040,523 @@ impl Gen<'_> {
         self.a.ldr_x(9, 11, 8);
         self.a.br(9);
         self.a.bind(back);
+        if self.pin {
+            self.store_pinned();
+        }
         self.a.str(12, CPU, off_pc());
         self.a.mov(0, DONE);
         self.a.b(self.exit);
+        self.rc = saved;
     }
     /// The helpers' instruction index of op `i` of this block: w2 = DONE + i.
     fn idx_w2(&mut self, i: u32) {
         self.a.add_imm(2, DONE, i);
     }
 
-    /// w0 = load(width, signed) at guest address w0. Inline RAM / XIP, else the bus.
+    /// Is the RAM window checked inline (`WIN`)? Not one too short for a word.
+    fn ram_inline(&self) -> bool {
+        self.mem.ram_len >= 4
+    }
+    /// w0 = load(width, signed) at guest address w0. Inline RAM; XIP and the bus out of line
+    /// (`emit_cold`). (A halfword is the one at addr & !1, as the Soc's read16. Offsets in the
+    /// window's last three bytes take the slow path, whatever the width: the bus reads them.)
     fn load(&mut self, w: u8, signed: bool, idx: u32) {
-        let (xip, slow, done) = (self.a.label(), self.a.label(), self.a.label());
-        let mem = *self.mem;
-        for (base_reg, gbase, len, miss) in [(RAM, mem.ram_base, mem.ram_len, xip), (XIP, mem.xip_base, mem.xip_len, slow)] {
-            if base_reg == XIP {
-                self.a.bind(xip);
-            }
-            // off = addr - base; the word holding it must lie inside (as the Soc's fast paths)
-            self.a.mov32(2, gbase);
-            self.a.sub(3, 0, 2);
+        let (at, done) = (self.a.label(), self.a.label());
+        if self.ram_inline() {
+            self.a.sub(3, 0, WIN);
             if w == 2 {
-                self.a.mov32(2, !1u32);
-                self.a.and(3, 3, 2); // a halfword is the one at addr & !1 (Soc read16)
+                self.a.and_mask(3, 3, 31, 1);
             }
-            // (a window shorter than the access holds none of it: every offset is at or above
-            // the 0 the length less the width then gives. `>` there let offset 0 in, to read
-            // past the window's end, or through the null base of a window that is not there)
-            self.a.mov32(2, len.saturating_sub(w as u32));
-            self.a.cmp(3, 2);
-            self.a.b_cond(if len < w as u32 { AC::Hs } else { AC::Hi }, miss);
+            self.a.cmp_x_lsr32(3, WIN);
+            self.a.b_cond(AC::Hi, at);
             match (w, signed) {
-                (4, _) => self.a.ldr_u(0, base_reg, 3),
-                (2, false) => self.a.ldrh_u(0, base_reg, 3),
-                (2, true) => self.a.ldrsh_u(0, base_reg, 3),
-                (1, false) => self.a.ldrb_u(0, base_reg, 3),
-                _ => self.a.ldrsb_u(0, base_reg, 3),
+                (4, _) => self.a.ldr_u(0, RAM, 3),
+                (2, false) => self.a.ldrh_u(0, RAM, 3),
+                (2, true) => self.a.ldrsh_u(0, RAM, 3),
+                (1, false) => self.a.ldrb_u(0, RAM, 3),
+                _ => self.a.ldrsb_u(0, RAM, 3),
             }
-            self.a.b(done);
-        }
-        self.a.bind(slow);
-        self.a.mov(1, 0);
-        self.a.mov_x(0, CTX);
-        self.idx_w2(idx);
-        self.a.mov32(3, w as u32);
-        self.call(self.h_read);
-        match (w, signed) {
-            (2, true) => self.a.sxth(0, 0),
-            (1, true) => self.a.sbfx(0, 0, 0, 8),
-            _ => {}
+        } else {
+            self.a.b(at);
         }
         self.a.bind(done);
+        let mmio = self.take_mmio(w, false);
+        self.cold.push(Cold { at, done, w, signed, store: false, idx, rc: self.rc.clone(), brk: None, reg: None, xip_first: false, stub: None, addr: 0, mmio });
     }
 
-    /// store(width) of w1 at guest address w0. Inline RAM, else the bus.
+    /// store(width) of w1 at guest address w0. Inline RAM (not over code: `FLAGS`), else the
+    /// bus out of line (`emit_cold`).
     fn store(&mut self, w: u8, idx: u32) {
-        let (slow, done) = (self.a.label(), self.a.label());
+        let (at, done) = (self.a.label(), self.a.label());
         let mem = *self.mem;
-        if w == 2 {
-            self.a.tbnz(0, 0, slow); // an odd halfword goes the Soc's merging way
+        if self.ram_inline() {
+            if w == 2 {
+                self.a.tbnz(0, 0, at); // an odd halfword goes the Soc's merging way
+            }
+            self.a.sub(3, 0, WIN);
+            self.a.cmp_x_lsr32(3, WIN);
+            self.a.b_cond(AC::Hi, at);
+            if !mem.ram_code.is_null() {
+                self.a.lsr_imm(2, 3, 2);
+                self.a.ldrb_u(2, FLAGS, 2);
+                self.a.cbnz(2, at);
+            }
+            match w {
+                4 => self.a.str_u(1, RAM, 3),
+                2 => self.a.strh_u(1, RAM, 3),
+                _ => self.a.strb_u(1, RAM, 3),
+            }
+        } else {
+            self.a.b(at);
         }
-        self.a.mov32(2, mem.ram_base);
-        self.a.sub(3, 0, 2);
-        // (RAM shorter than the access: none of it inline, as `load`)
-        self.a.mov32(2, mem.ram_len.saturating_sub(w as u32));
-        self.a.cmp(3, 2);
-        self.a.b_cond(if mem.ram_len < w as u32 { AC::Hs } else { AC::Hi }, slow);
-        if !mem.ram_code.is_null() {
+        self.a.bind(done);
+        let mmio = self.take_mmio(w, true);
+        self.cold.push(Cold { at, done, w, signed: false, store: true, idx, rc: self.rc.clone(), brk: None, reg: None, xip_first: false, stub: None, addr: 0, mmio });
+    }
+
+    /// Guest register d = load(width, signed) at guest address w0, straight into d's pool
+    /// register. (The slow path's call neither writes d's old value back nor needs it: its result
+    /// replaces it.)
+    fn load_to(&mut self, w: u8, signed: bool, idx: u32, d: u8) {
+        self.load_to_x(w, signed, idx, d, false);
+    }
+    /// `load_to`, checking XIP inline (immediates) rather than RAM when `xip` (`xip_first`)
+    fn load_to_x(&mut self, w: u8, signed: bool, idx: u32, d: u8, xip: bool) {
+        let xip = xip && self.mem.xip_len >= 4;
+        let a = std::mem::take(&mut self.areg);
+        if !self.ram_inline() && !xip {
+            if a != 0 {
+                self.a.mov(0, a);
+            }
+            self.load(w, signed, idx);
+            self.st_reg(0, d);
+            return;
+        }
+        let p = self.dst(d);
+        let mut rc = self.rc.clone();
+        if let Some(i) = POOL.iter().position(|&r| r == p) {
+            rc.dirty[i] = false;
+        }
+        let (at, done) = (self.a.label(), self.a.label());
+        let base = if xip { XIP } else { RAM };
+        let (xb, xl) = (self.mem.xip_base, self.mem.xip_len);
+        // XIP with immediates (no window register): offset = addr - base, by `eor` where the base
+        // is one bit above the window (an address outside it then gives an offset past it),
+        // else `sub`; inline below the window's last 4 KB, whose offsets take the slow path
+        // (exact there: the bus reads them)
+        let one_bit = xb.count_ones() == 1 && xl <= xb;
+        if xip && (one_bit || (xb & 0xfff == 0 && xb >> 12 < 4096)) && xl >> 12 >= 2 && xl >> 12 <= 4096 {
+            if one_bit {
+                self.a.eor_mask(3, a, 1, xb.trailing_zeros());
+            } else {
+                self.a.sub_imm_lsl12(3, a, xb >> 12);
+            }
+            if w == 2 {
+                self.a.and_mask(3, 3, 31, 1);
+            }
+            self.a.cmp_imm_lsl12(3, (xl >> 12) - 1);
+            self.a.b_cond(AC::Hs, at);
+        } else if xip {
+            self.a.mov32(2, xb);
+            self.a.sub(3, a, 2);
+            if w == 2 {
+                self.a.and_mask(3, 3, 31, 1);
+            }
+            self.a.mov32(2, xl - 4);
+            self.a.cmp(3, 2);
+            self.a.b_cond(AC::Hi, at);
+        } else {
+            self.a.sub(3, a, WIN);
+            if w == 2 {
+                self.a.and_mask(3, 3, 31, 1);
+            }
+            self.a.cmp_x_lsr32(3, WIN);
+            self.a.b_cond(AC::Hi, at);
+        }
+        match (w, signed) {
+            (4, _) => self.a.ldr_u(p, base, 3),
+            (2, false) => self.a.ldrh_u(p, base, 3),
+            (2, true) => self.a.ldrsh_u(p, base, 3),
+            (1, false) => self.a.ldrb_u(p, base, 3),
+            _ => self.a.ldrsb_u(p, base, 3),
+        }
+        self.a.bind(done);
+        let mmio = self.take_mmio(w, false);
+        self.cold.push(Cold { at, done, w, signed, store: false, idx, rc, brk: None, reg: Some(p), xip_first: xip, stub: None, addr: a, mmio });
+    }
+
+    /// store(width) of guest register s at guest address w0, from s's pool register.
+    fn store_from(&mut self, w: u8, idx: u32, s: u8) {
+        let a = std::mem::take(&mut self.areg);
+        if !self.ram_inline() {
+            if a != 0 {
+                self.a.mov(0, a);
+            }
+            self.ld_reg(1, s);
+            self.store(w, idx);
+            return;
+        }
+        let v = self.src(s);
+        let (at, done) = (self.a.label(), self.a.label());
+        if w == 2 {
+            self.a.tbnz(a, 0, at);
+        }
+        self.a.sub(3, a, WIN);
+        self.a.cmp_x_lsr32(3, WIN);
+        self.a.b_cond(AC::Hi, at);
+        if !self.mem.ram_code.is_null() {
             self.a.lsr_imm(2, 3, 2);
             self.a.ldrb_u(2, FLAGS, 2);
-            self.a.cbnz(2, slow);
+            self.a.cbnz(2, at);
         }
         match w {
-            4 => self.a.str_u(1, RAM, 3),
-            2 => self.a.strh_u(1, RAM, 3),
-            _ => self.a.strb_u(1, RAM, 3),
+            4 => self.a.str_u(v, RAM, 3),
+            2 => self.a.strh_u(v, RAM, 3),
+            _ => self.a.strb_u(v, RAM, 3),
+        }
+        self.a.bind(done);
+        let mmio = self.take_mmio(w, true);
+        self.cold.push(Cold { at, done, w, signed: false, store: true, idx, rc: self.rc.clone(), brk: None, reg: Some(v), xip_first: false, stub: None, addr: a, mmio });
+    }
+
+    /// The peripheral word the access about to be emitted likely makes, if compiled code may
+    /// make it itself (`Bus::jit_mmio`; word accesses, not in a runner's stretch, whose helper
+    /// calls also tell it a peripheral was reached)
+    fn take_mmio(&mut self, w: u8, store: bool) -> Option<(u32, u32, u32)> {
+        let a = self.pred.take()?;
+        if w != 4 || self.stops {
+            return None;
+        }
+        if !store {
+            // TIMER4's count computed, a plain word loaded through the bus's pointer
+            if self.t4.is_some_and(|t| t.addr == a) {
+                return Some((a, 0, MMIO_T4));
+            }
+            if let Some(off) = (self.mmio_ptr)(a) {
+                return Some((a, off, MMIO_PTR));
+            }
+        }
+        (self.mmio)(a, store).map(|(off, clear)| (a, off, clear))
+    }
+
+    /// w0 = guest register r + off (the address of an access)
+    fn addr(&mut self, r: u8, off: u32) {
+        let b = r & 15;
+        self.pred = if self.known_ok & (1 << b) != 0 {
+            Some(self.known[b as usize].wrapping_add(off))
+        } else if self.hint_ok & (1 << b) != 0 {
+            hint_read(b);
+            Some(self.hint[b as usize].wrapping_add(off))
+        } else {
+            None
+        };
+        let x = self.src(r);
+        if off == 0 {
+            self.areg = x;
+        } else {
+            self.add_imm(0, x, off);
+            self.areg = 0;
+        }
+    }
+
+    /// A stub out of line (`Stub`), the cache as it is now; its label to branch to.
+    fn stub(&mut self, stub: Stub, done: Label) -> Label {
+        let at = self.a.label();
+        self.cold.push(Cold { at, done, w: 0, signed: false, store: false, idx: 0, rc: self.rc.clone(), brk: None, reg: None, xip_first: false, stub: Some(stub), addr: 0, mmio: None });
+        at
+    }
+
+    /// Lay out the loads' and stores' slow paths (`Cold`), each back to where its access left off.
+    fn emit_cold(&mut self) {
+        let hot = std::mem::replace(&mut self.rc, RegCache::default());
+        let probe_copy = self.probe_copy;
+        for c in std::mem::take(&mut self.cold) {
+            self.rc = c.rc;
+            self.a.bind(c.at);
+            let w = c.w;
+            match c.stub {
+                Some(Stub::Exit { pc, count }) => {
+                    self.exit_imm(pc, count);
+                    continue;
+                }
+                Some(Stub::ChainBack { pc, site, pinned, fwd }) => {
+                    if pinned {
+                        self.store_pinned();
+                    }
+                    self.a.mov32(9, pc);
+                    self.a.str(9, CPU, off_pc());
+                    self.a.adr(10, site);
+                    if fwd {
+                        // (bit 0: a forward chain, `fwd_entry`)
+                        self.a.add_imm_x(10, 10, 1);
+                    }
+                    self.a.str_x(10, CTX, OFF_SLOT);
+                    self.a.mov(0, DONE);
+                    self.a.b(self.exit);
+                    continue;
+                }
+                Some(Stub::Guard { pc }) => {
+                    self.a.mov_x(0, CTX);
+                    self.call(self.h_ram_ok);
+                    self.a.cbnz(0, c.done);
+                    self.exit_imm(pc, 0);
+                    continue;
+                }
+                None => {}
+            }
+            if c.addr != 0 {
+                self.a.mov(0, c.addr);
+            }
+            if let Some((a, off, clear)) = c.mmio.filter(|m| m.2 == MMIO_T4 || m.2 == MMIO_PTR) {
+                // as below, strictly inside the call's limit; else the helper
+                let other = self.a.label();
+                self.a.mov32(2, a);
+                self.a.cmp(0, 2);
+                self.a.b_cond(AC::Ne, other);
+                self.a.add_imm(9, DONE, c.idx + 1);
+                self.a.ldr(10, SP, LIMIT_SLOT);
+                self.a.cmp(9, 10);
+                self.a.b_cond(AC::Hs, other);
+                self.a.ldr_x(2, CTX, OFF_BUS);
+                let d = c.reg.unwrap_or(0);
+                if clear == MMIO_PTR {
+                    self.a.mov64(3, off as u64);
+                    self.a.ldr_xu(2, 2, 3);
+                    self.a.mov32(3, a);
+                    self.a.ldr_u(d, 2, 3);
+                } else {
+                    let t = self.t4.unwrap();
+                    self.a.mov64(3, t.block as u64);
+                    self.a.add_x(2, 2, 3);
+                    self.a.ldrb(3, 2, t.core1);
+                    self.a.cbnz(3, other);
+                    self.a.ldr(3, 2, t.on);
+                    self.a.tbz(3, 0, other);
+                    self.a.ldr_x(4, 2, t.hz);
+                    self.a.cbz_x(4, other);
+                    // now = the clock + this instruction's ticks not yet applied (`sync`)
+                    self.a.add_imm(10, DONE, c.idx);
+                    self.a.ldr(9, CTX, OFF_EXTRA);
+                    self.a.add(10, 10, 9);
+                    self.a.ldr(9, CTX, OFF_SYNCED);
+                    self.a.subs(10, 10, 9);
+                    self.a.csel(10, 10, 31, AC::Hi);
+                    self.a.ldr_x(3, 2, t.cycles);
+                    self.a.add_x(3, 3, 10);
+                    // a read close after the last (in an ISR: the last in one): the helper's (a poll)
+                    let (isr, join) = (self.a.label(), self.a.label());
+                    self.a.ldrb(9, 2, t.in_isr);
+                    self.a.mov64(12, t.close);
+                    self.a.cbnz(9, isr);
+                    for (last, streak, watch, end) in [(t.last, t.streak, t.watch, Some(join)), (t.isr_last, t.isr_streak, t.isr_watch, None)] {
+                        // (no watch: the helper would do nothing more for a close read either)
+                        let far = self.a.label();
+                        self.a.ldrb(9, 2, watch);
+                        self.a.cbz(9, far);
+                        self.a.ldr_x(9, 2, last);
+                        self.a.subs_x(11, 3, 9);
+                        self.a.cmp_x(11, 12);
+                        self.a.b_cond(AC::Lo, other);
+                        self.a.bind(far);
+                        self.a.str_x(3, 2, last);
+                        self.a.str(31, 2, streak);
+                        match end {
+                            Some(j) => {
+                                self.a.b(j);
+                                self.a.bind(isr);
+                            }
+                            None => self.a.bind(join),
+                        }
+                    }
+                    // (now - base) * rate / hz, as q * rate + r * rate / hz
+                    self.a.ldr_x(9, 2, t.base);
+                    self.a.subs_x(3, 3, 9);
+                    self.a.udiv_x(9, 3, 4);
+                    self.a.msub_x(10, 9, 4, 3);
+                    self.a.mov64(11, t.rate);
+                    self.a.mul_x(9, 9, 11);
+                    self.a.mul_x(10, 10, 11);
+                    self.a.udiv_x(10, 10, 4);
+                    self.a.add_x(9, 9, 10);
+                    self.a.mov(d, 9);
+                }
+                self.a.b(c.done);
+                self.a.bind(other);
+            } else if let Some((a, off, clear)) = c.mmio {
+                // the peripheral word itself, at its place in the bus (`Ctx::bus`), when the
+                // address is the one foreseen; else on as below
+                // Only strictly inside the call's limit: there no tick can be due after this
+                // instruction (all of the call's ticks fit the room), where the helper would
+                // find none due either and go on; at or past it (a forward chain runs on past
+                // the limit, FM1_LOOP_BUDGET) the helper, which may find one due and leave.
+                let other = self.a.label();
+                self.a.mov32(2, a);
+                self.a.cmp(0, 2);
+                self.a.b_cond(AC::Ne, other);
+                self.a.add_imm(9, DONE, c.idx + 1);
+                self.a.ldr(10, SP, LIMIT_SLOT);
+                self.a.cmp(9, 10);
+                self.a.b_cond(AC::Hs, other);
+                self.a.ldr_x(2, CTX, OFF_BUS);
+                let off = if off < 16384 {
+                    off
+                } else {
+                    self.a.mov64(3, off as u64);
+                    self.a.add_x(2, 2, 3);
+                    0
+                };
+                if c.store {
+                    self.a.str(c.reg.unwrap_or(1), 2, off);
+                } else {
+                    let d = c.reg.unwrap_or(0);
+                    self.a.ldr(d, 2, off);
+                    if clear != 0 {
+                        self.a.mov32(3, clear);
+                        self.a.bic(d, d, 3);
+                    }
+                }
+                self.a.b(c.done);
+                self.a.bind(other);
+            }
+            if let Some(b) = c.brk {
+                self.a.mov(DONE, DONE); // (clears CALLED_BIT)
+                self.a.ldr(9, CTX, OFF_BRK);
+                self.a.cbz(9, c.done);
+                if b.hold {
+                    self.a.mov32(9, 1);
+                    self.a.str(9, CPU, off_hold());
+                }
+                self.probe_copy = b.probe_copy;
+                self.rest(b.rest);
+                self.exit_imm(b.next_pc, b.count);
+                continue;
+            }
+            if c.store {
+                self.ram2_access(c.w, c.store, c.signed, c.reg, c.done, c.idx);
+                self.a.mov(2, c.reg.unwrap_or(1));
+                self.a.mov(1, 0);
+                self.a.mov_x(0, CTX);
+                self.a.add_imm(3, DONE, c.idx);
+                self.a.mov32(4, w as u32);
+                self.call(self.h_write);
+            } else {
+                let slow = self.a.label();
+                let mem = *self.mem;
+                // the other window: XIP, or RAM for a load that checked XIP first. off = addr -
+                // base; the word holding it must lie inside (as the Soc's fast paths; a window
+                // shorter than the access holds none of it)
+                let (gbase, len, hbase) = if c.xip_first { (mem.ram_base, mem.ram_len, RAM) } else { (mem.xip_base, mem.xip_len, XIP) };
+                self.a.mov32(2, gbase);
+                self.a.sub(3, 0, 2);
+                if w == 2 {
+                    self.a.mov32(2, !1u32);
+                    self.a.and(3, 3, 2);
+                }
+                self.a.mov32(2, len.saturating_sub(w as u32));
+                self.a.cmp(3, 2);
+                self.a.b_cond(if len < w as u32 { AC::Hs } else { AC::Hi }, slow);
+                match (w, c.signed) {
+                    (4, _) => self.a.ldr_u(0, hbase, 3),
+                    (2, false) => self.a.ldrh_u(0, hbase, 3),
+                    (2, true) => self.a.ldrsh_u(0, hbase, 3),
+                    (1, false) => self.a.ldrb_u(0, hbase, 3),
+                    _ => self.a.ldrsb_u(0, hbase, 3),
+                }
+                if let Some(p) = c.reg {
+                    self.a.mov(p, 0);
+                }
+                self.a.b(c.done);
+                self.a.bind(slow);
+                self.ram2_access(c.w, c.store, c.signed, c.reg, c.done, c.idx);
+                self.a.mov(1, 0);
+                self.a.mov_x(0, CTX);
+                self.idx_w2(c.idx);
+                self.a.mov32(3, w as u32);
+                self.call(self.h_read);
+                match (w, c.signed) {
+                    (2, true) => self.a.sxth(0, 0),
+                    (1, true) => self.a.sbfx(0, 0, 0, 8),
+                    _ => {}
+                }
+                if let Some(p) = c.reg {
+                    self.a.mov(p, 0);
+                }
+            }
+            self.a.b(c.done);
+        }
+        self.rc = hot;
+        self.probe_copy = probe_copy;
+    }
+
+    /// A slow access's try at the second RAM (`JitMem::ram2`), before the bus: the
+    /// guest address in w0, a store's value in its register; inside, the access itself and on at
+    /// `done`, else on below (to the bus). As the Soc does it there: a word at any offset whose
+    /// four bytes lie inside, a halfword at the address & !1, a byte (a halfword's or a byte's
+    /// store merges into its aligned word, which lies inside too: the same bytes change). Plain
+    /// memory: no ticks to sync and nothing that can come due (as the RAM's inline paths).
+    fn ram2_access(&mut self, w: u8, store: bool, signed: bool, reg: Option<Reg>, done: Label, idx: u32) {
+        let mem = *self.mem;
+        let w = w as u32;
+        if !self.inline_ok || mem.ram2.is_null() || mem.ram2_len < 4 || mem.ram2_base & 3 != 0 || mem.ram2_len & 3 != 0 {
+            return;
+        }
+        let out = self.a.label();
+        // only strictly inside the call's limit, as the peripheral words above (`mmio`): at or
+        // past it the helper, which may find a tick due and leave
+        self.a.add_imm(9, DONE, idx + 1);
+        self.a.ldr(10, SP, LIMIT_SLOT);
+        self.a.cmp(9, 10);
+        self.a.b_cond(AC::Hs, out);
+        self.a.mov32(2, mem.ram2_base);
+        self.a.sub(3, 0, 2);
+        if w == 2 {
+            self.a.mov32(2, !1u32);
+            self.a.and(3, 3, 2);
+        }
+        self.a.mov32(2, mem.ram2_len - w);
+        self.a.cmp(3, 2);
+        self.a.b_cond(AC::Hi, out);
+        self.a.ldr_lit_x(2, mem.ram2 as u64);
+        if store {
+            let v = reg.unwrap_or(1);
+            match w {
+                4 => self.a.str_u(v, 2, 3),
+                2 => self.a.strh_u(v, 2, 3),
+                _ => self.a.strb_u(v, 2, 3),
+            }
+        } else {
+            match (w, signed) {
+                (4, _) => self.a.ldr_u(0, 2, 3),
+                (2, false) => self.a.ldrh_u(0, 2, 3),
+                (2, true) => self.a.ldrsh_u(0, 2, 3),
+                (1, false) => self.a.ldrb_u(0, 2, 3),
+                _ => self.a.ldrsb_u(0, 2, 3),
+            }
+            if let Some(p) = reg {
+                self.a.mov(p, 0);
+            }
         }
         self.a.b(done);
-        self.a.bind(slow);
-        self.a.mov(2, 1);
-        self.a.mov(1, 0);
-        self.a.mov_x(0, CTX);
-        self.a.add_imm(3, DONE, idx);
-        self.a.mov32(4, w as u32);
-        self.call(self.h_write);
-        self.a.bind(done);
+        self.a.bind(out);
     }
 
     /// After an instruction that may have called the bus: leave if the next tick is due (or
     /// code was written), `rest` instructions before the block's end (`Cpu::stop_rest`).
     fn check_brk_hold(&mut self, next_pc: u32, count: u32, rest: u32) {
-        let go = self.a.label();
-        self.a.ldr(9, CTX, OFF_BRK);
-        self.a.cbz(9, go);
-        self.a.mov32(9, 1);
-        self.a.str(9, CPU, off_hold());
-        self.rest(rest);
-        self.exit_imm(next_pc, count);
-        self.a.bind(go);
+        self.check_brk_cold(next_pc, count, rest, true);
     }
     fn check_brk(&mut self, next_pc: u32, count: u32, rest: u32) {
-        let go = self.a.label();
-        self.a.ldr(9, CTX, OFF_BRK);
-        self.a.cbz(9, go);
-        self.rest(rest);
-        self.exit_imm(next_pc, count);
-        self.a.bind(go);
+        self.check_brk_cold(next_pc, count, rest, false);
+    }
+    /// After an op that may have called a helper: only if one was called (`CALLED_BIT`), out of
+    /// line, leave if the next tick is due (or code was written); `hold`: with interrupts held
+    /// for a glued pair's second instruction.
+    fn check_brk_cold(&mut self, next_pc: u32, count: u32, rest: u32, hold: bool) {
+        let (at, done) = (self.a.label(), self.a.label());
+        self.a.tbnz(DONE, CALLED_BIT, at);
+        self.a.bind(done);
+        let brk = Brk { next_pc, count, rest, hold, probe_copy: self.probe_copy };
+        self.cold.push(Cold { at, done, w: 0, signed: false, store: false, idx: 0, rc: self.rc.clone(), brk: Some(brk), reg: None, xip_first: false, stub: None, addr: 0, mmio: None });
     }
     /// Leaving `rest` instructions before the block's end: a runner's stretch learns where the
     /// block's call ends (`Cpu::stop_rest`).
@@ -1240,7 +2610,8 @@ impl Gen<'_> {
         self.a.ldr(9, CPU, off_stop_io());
         self.a.cbnz(9, out);
         self.add_imm(9, DONE, ins + crate::STRETCH_ROOM);
-        self.a.cmp(9, LIMIT);
+        self.a.ldr(10, SP, LIMIT_SLOT);
+        self.a.cmp(9, 10);
         self.a.b_cond(AC::Lo, skip);
         self.a.bind(out);
         self.exit_imm(pc, ins);
@@ -1296,32 +2667,140 @@ impl Gen<'_> {
 /// `next_pc` after it; true: it may have used the bus.
 #[cfg(target_arch = "aarch64")]
 fn emit_op<B: Bus>(g: &mut Gen, fast: Fast, idx: u32, next_pc: u32, profile: bool) -> bool {
+    let wide = g.wide.take();
+    g.rc.clock += 1;
+    g.op_clock = g.rc.clock;
+    let bus_used = emit_op_in::<B>(g, fast, idx, next_pc, profile, wide);
+    if !keeps_sp(fast) {
+        g.rc.sp = false;
+    }
+    bus_used
+}
+
+#[cfg(target_arch = "aarch64")]
+fn emit_op_in<B: Bus>(g: &mut Gen, fast: Fast, idx: u32, next_pc: u32, profile: bool, wide: Option<(u8, Reg)>) -> bool {
     let count = idx + 1;
     let mut bus_used = false;
+    g.pred = None;
     match fast {
         Fast::Nop => {}
+        // flags the guest reads later, set as the interpreter sets them (`exact_flags`)
+        Fast::Alu3 { .. } | Fast::Alu3I { .. } | Fast::Alu2 { .. } | Fast::Alu2I { .. } | Fast::AddRI { .. } | Fast::A4 { .. } if g.exact => {
+            let (d, x, y, op) = match fast {
+                Fast::Alu3 { d, a, b, op } => (d, g.src(a), g.src(b), op),
+                Fast::Alu3I { d, a, v, op } => { let x = g.src(a); g.a.mov32(1, v); (d, x, 1, op) }
+                Fast::Alu2 { d, b, op } => (d, g.src(d), g.src(b), op),
+                Fast::Alu2I { d, v, op } => { let x = g.src(d); g.a.mov32(1, v); (d, x, 1, op) }
+                Fast::AddRI { d, s, v } => { let x = g.src(s); g.a.mov32(1, v); (d, x, 1, Op::Add) }
+                Fast::A4 { d, s, op, rk, rv } => { g.rhs(rk, rv); let x = g.src(s); (d, x, 1, op) }
+                _ => unreachable!(),
+            };
+            let flags = std::mem::offset_of!(Cpu, flags) as u32;
+            match op {
+                Op::Add | Op::Sub | Op::RSub => {
+                    match op {
+                        Op::Add => g.a.adds(0, x, y),
+                        Op::Sub => g.a.subs(0, x, y),
+                        _ => g.a.subs(0, y, x),
+                    }
+                    g.a.mrs_nzcv(2);
+                    g.a.lsr_imm(2, 2, 28);
+                }
+                _ => {
+                    g.alu_rr(op, 0, x, y);
+                    // N and Z from the result, C and V kept
+                    g.a.ldr(2, CPU, flags);
+                    g.a.and_mask(2, 2, 2, 0);
+                    g.a.lsr_imm(3, 0, 31);
+                    g.a.bfi(2, 3, crate::F_N.trailing_zeros(), 1);
+                    g.a.cmp_imm(0, 0);
+                    g.a.cset(3, AC::Eq);
+                    g.a.bfi(2, 3, crate::F_Z.trailing_zeros(), 1);
+                }
+            }
+            g.a.str(2, CPU, flags);
+            let d = g.dst(d);
+            g.a.mov(d, 0);
+        }
+        Fast::AddC { d, a, b, sub } => {
+            // C in, all four out (`add_flags`): AArch64's adcs / sbcs, the same carry
+            let flags = std::mem::offset_of!(Cpu, flags) as u32;
+            let (x, y) = (g.src(a), g.src(b));
+            g.a.ldr(2, CPU, flags);
+            g.a.lsl_imm(2, 2, 28);
+            g.a.msr_nzcv(2);
+            if sub {
+                g.a.sbcs(0, x, y);
+            } else {
+                g.a.adcs(0, x, y);
+            }
+            g.a.mrs_nzcv(2);
+            g.a.lsr_imm(2, 2, 28);
+            g.a.str(2, CPU, flags);
+            let d = g.dst(d);
+            g.a.mov(d, 0);
+        }
+        // (operands and results in their pool registers, `src` / `dst`: no copies through w0)
         Fast::MovI { d, v } => {
-            g.a.mov32(0, v);
-            g.st_reg(0, d);
+            let p = g.dst(d);
+            g.a.mov32(p, v);
+            g.known[(d & 15) as usize] = v;
+            g.known_ok |= 1 << (d & 15);
         }
         Fast::Mov { d, s } => {
-            g.ld_reg(0, s);
-            g.st_reg(0, d);
+            let s = g.src(s);
+            let d = g.dst(d);
+            if d != s {
+                g.a.mov(d, s);
+            }
         }
         Fast::AddRI { d, s, v } => {
-            g.ld_reg(0, s);
-            g.add_imm(0, 0, v);
-            g.st_reg(0, d);
+            let s = g.src(s);
+            let d = g.dst(d);
+            g.add_imm(d, s, v);
         }
         Fast::ShlI { d, s, n } => {
-            g.ld_reg(0, s);
-            g.a.lsl_imm(0, 0, n as u32 & 31);
-            g.st_reg(0, d);
+            let s = g.src(s);
+            let d = g.dst(d);
+            g.a.lsl_imm(d, s, n as u32 & 31);
         }
         Fast::SarI { d, s, n } => {
-            g.ld_reg(0, s);
-            g.a.asr_imm(0, 0, n as u32 & 31);
-            g.st_reg(0, d);
+            let s = g.src(s);
+            let d = g.dst(d);
+            g.a.asr_imm(d, s, n as u32 & 31);
+        }
+        Fast::Alu3 { d, a, b, op } if !matches!(op, Op::Shl | Op::Shr | Op::Sar) => {
+            let (x, y) = (g.src(a), g.src(b));
+            let d = g.dst(d);
+            g.alu_rr(op, d, x, y);
+        }
+        // (an add or subtract of an immediate that fits: one instruction)
+        Fast::Alu3I { d, a, v, op: op @ (Op::Add | Op::Sub) } if v < 4096 || v.wrapping_neg() < 4096 => {
+            let x = g.src(a);
+            let d = g.dst(d);
+            g.add_imm(d, x, if matches!(op, Op::Add) { v } else { v.wrapping_neg() });
+        }
+        Fast::Alu2I { d, v, op: op @ (Op::Add | Op::Sub) } if v < 4096 || v.wrapping_neg() < 4096 => {
+            let x = g.src(d);
+            let d = g.dst(d);
+            g.add_imm(d, x, if matches!(op, Op::Add) { v } else { v.wrapping_neg() });
+        }
+        Fast::Alu3I { d, a, v, op } if !matches!(op, Op::Shl | Op::Shr | Op::Sar) => {
+            let x = g.src(a);
+            g.a.mov32(1, v);
+            let d = g.dst(d);
+            g.alu_rr(op, d, x, 1);
+        }
+        Fast::Alu2 { d, b, op } if !matches!(op, Op::Shl | Op::Shr | Op::Sar) => {
+            let (x, y) = (g.src(d), g.src(b));
+            let d = g.dst(d);
+            g.alu_rr(op, d, x, y);
+        }
+        Fast::Alu2I { d, v, op } if !matches!(op, Op::Shl | Op::Shr | Op::Sar) => {
+            let x = g.src(d);
+            g.a.mov32(1, v);
+            let d = g.dst(d);
+            g.alu_rr(op, d, x, 1);
         }
         Fast::Alu3 { d, a, b, op } => {
             g.ld_reg(0, a);
@@ -1347,6 +2826,13 @@ fn emit_op<B: Bus>(g: &mut Gen, fast: Fast, idx: u32, next_pc: u32, profile: boo
             g.alu(op);
             g.st_reg(0, d);
         }
+        Fast::A4 { d, s, op, rk, rv } if !matches!(op, Op::Shl | Op::Shr | Op::Sar) => {
+            // (the right-hand side in place: a register's pool register, else w1)
+            let y = if rk == 0 { g.src(rv as u8) } else { g.rhs(rk, rv); 1 };
+            let x = g.src(s);
+            let d = g.dst(d);
+            g.alu_rr(op, d, x, y);
+        }
         Fast::A4 { d, s, op, rk, rv } => {
             g.rhs(rk, rv);
             g.ld_reg(0, s);
@@ -1354,83 +2840,68 @@ fn emit_op<B: Bus>(g: &mut Gen, fast: Fast, idx: u32, next_pc: u32, profile: boo
             g.st_reg(0, d);
         }
         Fast::Ext { d, s, part, signed } => {
-            g.ld_reg(0, s);
+            let x = g.src(s);
+            let d = g.dst(d);
             match (part, signed) {
-                (0, false) => g.a.ubfx(0, 0, 0, 8),
-                (0, true) => g.a.sbfx(0, 0, 0, 8),
-                (1, false) => g.a.ubfx(0, 0, 0, 16),
-                (1, true) => g.a.sbfx(0, 0, 0, 16),
-                (_, false) => g.a.ubfx(0, 0, 16, 16),
-                (_, true) => g.a.sbfx(0, 0, 16, 16),
+                (0, false) => g.a.ubfx(d, x, 0, 8),
+                (0, true) => g.a.sbfx(d, x, 0, 8),
+                (1, false) => g.a.ubfx(d, x, 0, 16),
+                (1, true) => g.a.sbfx(d, x, 0, 16),
+                (_, false) => g.a.ubfx(d, x, 16, 16),
+                (_, true) => g.a.sbfx(d, x, 16, 16),
             }
-            g.st_reg(0, d);
         }
         Fast::MinMax { d, a, b, kind } => {
-            g.ld_reg(0, a);
-            g.ld_reg(1, b);
-            g.a.cmp(0, 1);
+            let (x, y) = (g.src(a), g.src(b));
+            g.a.cmp(x, y);
             let c = match kind { 0 => AC::Lt, 1 => AC::Gt, 2 => AC::Lo, _ => AC::Hi };
-            g.a.csel(0, 0, 1, c);
-            g.st_reg(0, d);
+            let d = g.dst(d);
+            g.a.csel(d, x, y, c);
         }
         // ---- branches (always a block's last op)
         Fast::BrI { a, v, cond, target } => {
             let t = g.a.label();
-            g.ld_reg(0, a);
-            g.a.mov32(1, v);
-            g.a.cmp(0, 1);
+            let x = g.src(a);
+            g.cmp_ri(x, v);
             g.a.b_cond(acond(cond), t);
-            g.chain(next_pc, count);
-            g.a.bind(t);
-            g.chain(target, count);
+            g.two_way(t, next_pc, target, count);
         }
         Fast::BrIEq { a, v, target } | Fast::BrINe { a, v, target } => {
             let t = g.a.label();
-            g.ld_reg(0, a);
-            g.a.mov32(1, v);
-            g.a.cmp(0, 1);
+            let x = g.src(a);
+            g.cmp_ri(x, v);
             g.a.b_cond(if matches!(fast, Fast::BrIEq { .. }) { AC::Eq } else { AC::Ne }, t);
-            g.chain(next_pc, count);
-            g.a.bind(t);
-            g.chain(target, count);
+            g.two_way(t, next_pc, target, count);
         }
         Fast::BrR { a, b, cond, target } => {
             let t = g.a.label();
-            g.ld_reg(0, a);
-            g.ld_reg(1, b);
-            g.cmp(cond.is_float(), 0, 1);
+            let (x, y) = (g.src(a), g.src(b));
+            g.cmp(cond.is_float(), x, y);
             g.a.b_cond(acond(cond), t);
-            g.chain(next_pc, count);
-            g.a.bind(t);
-            g.chain(target, count);
+            g.two_way(t, next_pc, target, count);
         }
         Fast::BitBr { r, mk, ne, mv, target } => {
             let t = g.a.label();
             g.rhs(mk, mv);
-            g.ld_reg(0, r);
-            g.a.tst(0, 1);
+            let x = g.src(r);
+            g.a.tst(x, 1);
             g.a.b_cond(if ne { AC::Ne } else { AC::Eq }, t);
-            g.chain(next_pc, count);
-            g.a.bind(t);
-            g.chain(target, count);
+            g.two_way(t, next_pc, target, count);
         }
         Fast::DecBr { r, cond, v, target } => {
             let t = g.a.label();
-            g.ld_reg(0, r);
-            g.a.sub_imm(0, 0, 1);
-            g.st_reg(0, r);
-            g.a.mov32(1, v);
-            g.a.cmp(0, 1);
+            let x = g.src(r);
+            g.dst_of(x);
+            g.a.sub_imm(x, x, 1);
+            g.cmp_ri(x, v);
             g.a.b_cond(acond(cond), t);
-            g.chain(next_pc, count);
-            g.a.bind(t);
-            g.chain(target, count);
+            g.two_way(t, next_pc, target, count);
         }
-        Fast::Goto { target } => g.chain(target, count),
+        Fast::Goto { target } => g.chain_last(target, count),
         Fast::Call { target } => {
             g.a.mov32(0, next_pc);
             g.a.str(0, CPU, off_rets());
-            g.chain(target, count);
+            g.chain_last(target, count);
         }
         Fast::IfBlk { a, rk, fam, alt, has_else: false, rv, then_d, .. } => {
             // without an else part a predicated block is a conditional jump over its then part
@@ -1493,139 +2964,130 @@ fn emit_op<B: Bus>(g: &mut Gen, fast: Fast, idx: u32, next_pc: u32, profile: boo
         }
         // ---- memory
         Fast::Ld { d, b, off, w, signed } => {
+            let x = matches!(b, Base::Reg(r) if g.xip_first(r, off));
             match b {
-                Base::Reg(r) => g.ld_reg(0, r),
-                Base::Sp => g.a.ldr(0, CPU, off_sp()),
+                Base::Reg(r) => g.addr(r, off),
+                Base::Sp => g.sp_addr(off),
             }
-            g.add_imm(0, 0, off);
-            g.load(w, signed, idx);
-            g.st_reg(0, d);
+            g.load_to_x(w, signed, idx, d, x);
             bus_used = true;
         }
         Fast::LdW { d, b, off } => {
-            g.ld_reg(0, b);
-            g.add_imm(0, 0, off);
-            g.load(4, false, idx);
-            g.st_reg(0, d);
+            let x = g.xip_first(b, off);
+            g.addr(b, off);
+            g.load_to_x(4, false, idx, d, x);
             bus_used = true;
         }
         Fast::LdWSp { d, off } => {
-            g.a.ldr(0, CPU, off_sp());
-            g.add_imm(0, 0, off);
-            g.load(4, false, idx);
-            g.st_reg(0, d);
+            g.sp_addr(off);
+            g.load_to(4, false, idx, d);
             bus_used = true;
         }
         Fast::LdBu { d, b, off } => {
-            g.ld_reg(0, b);
-            g.add_imm(0, 0, off);
-            g.load(1, false, idx);
-            g.st_reg(0, d);
+            let x = g.xip_first(b, off);
+            g.addr(b, off);
+            g.load_to_x(1, false, idx, d, x);
             bus_used = true;
         }
         Fast::St { s, b, off, w } => {
             match b {
-                Base::Reg(r) => g.ld_reg(0, r),
-                Base::Sp => g.a.ldr(0, CPU, off_sp()),
+                Base::Reg(r) => g.addr(r, off),
+                Base::Sp => g.sp_addr(off),
             }
-            g.add_imm(0, 0, off);
-            g.ld_reg(1, s);
-            g.store(w, idx);
+            g.store_from(w, idx, s);
             bus_used = true;
         }
         Fast::StW { s, b, off } => {
-            g.ld_reg(0, b);
-            g.add_imm(0, 0, off);
-            g.ld_reg(1, s);
-            g.store(4, idx);
+            g.addr(b, off);
+            g.store_from(4, idx, s);
             bus_used = true;
         }
         Fast::StWSp { s, off } => {
-            g.a.ldr(0, CPU, off_sp());
-            g.add_imm(0, 0, off);
-            g.ld_reg(1, s);
-            g.store(4, idx);
+            g.sp_addr(off);
+            g.store_from(4, idx, s);
             bus_used = true;
         }
         Fast::LdIdx { d, b, i, sh, w, signed } => {
-            g.ld_reg(0, b);
-            g.ld_reg(1, i);
-            g.a.add_lsl(0, 0, 1, sh as u32 & 31);
-            g.load(w, signed, idx);
-            g.st_reg(0, d);
+            let off = if g.hint_ok & (1 << (i & 15)) != 0 { hint_read(i & 15); g.hint[(i & 15) as usize] << (sh as u32 & 31) } else { 0 };
+            let xf = g.xip_first(b, off);
+            let (x, y) = (g.src(b), g.src(i));
+            g.a.add_lsl(0, x, y, sh as u32 & 31);
+            g.load_to_x(w, signed, idx, d, xf);
             bus_used = true;
         }
         Fast::StIdx { s, b, i, sh, w } => {
-            g.ld_reg(0, b);
-            g.ld_reg(1, i);
-            g.a.add_lsl(0, 0, 1, sh as u32 & 31);
-            g.ld_reg(1, s);
-            g.store(w, idx);
+            let (x, y) = (g.src(b), g.src(i));
+            g.a.add_lsl(0, x, y, sh as u32 & 31);
+            g.store_from(w, idx, s);
             bus_used = true;
         }
         Fast::LdPost { d, b, w, signed, inc } => {
-            g.ld_reg(0, b);
-            g.load(w, signed, idx);
-            g.st_reg(0, d);
-            g.ld_reg(0, b); // (after the load wrote d, as the interpreter)
-            g.add_imm(0, 0, inc);
-            g.st_reg(0, b);
+            let x = g.xip_first(b, 0);
+            g.addr(b, 0);
+            g.load_to_x(w, signed, idx, d, x);
+            // (b after the load wrote d, as the interpreter)
+            let r = g.src(b);
+            g.dst_of(r);
+            g.add_imm(r, r, inc);
             bus_used = true;
         }
         Fast::StPost { s, b, w, inc } => {
-            g.ld_reg(0, b);
-            g.ld_reg(1, s);
-            g.store(w, idx);
-            g.ld_reg(0, b);
-            g.add_imm(0, 0, inc);
-            g.st_reg(0, b);
+            g.addr(b, 0);
+            g.store_from(w, idx, s);
+            let r = g.src(b);
+            g.dst_of(r);
+            g.add_imm(r, r, inc);
             bus_used = true;
         }
         // (i 16: the immediate increment; else register i's)
+        // (in the pool registers: the new base computed in place and the access made from it,
+        // `areg`; a load into the base itself wins, as it is written last)
         Fast::LdPre { d, b, i, w, signed, inc } => {
-            g.ld_reg(0, b);
+            let x = g.xip_first(b, if i < 16 { 0 } else { inc });
+            let bx = g.src(b);
             if i < 16 {
-                g.ld_reg(1, i);
-                g.a.add(0, 0, 1);
+                let ix = g.src(i);
+                let bd = g.dst(b);
+                g.a.add(bd, bx, ix);
             } else {
-                g.add_imm(0, 0, inc);
+                let bd = g.dst(b);
+                g.add_imm(bd, bx, inc);
             }
-            g.st_reg(0, b);
-            g.load(w, signed, idx);
-            g.st_reg(0, d);
+            g.areg = g.src(b);
+            g.load_to_x(w, signed, idx, d, x);
             bus_used = true;
         }
         Fast::StPre { s, b, i, w, inc } => {
-            g.ld_reg(0, b);
+            let bx = g.src(b);
             if i < 16 {
-                g.ld_reg(1, i);
-                g.a.add(0, 0, 1);
+                let ix = g.src(i);
+                let bd = g.dst(b);
+                g.a.add(bd, bx, ix);
             } else {
-                g.add_imm(0, 0, inc);
+                let bd = g.dst(b);
+                g.add_imm(bd, bx, inc);
             }
-            g.st_reg(0, b);
-            g.ld_reg(1, s);
-            g.store(w, idx);
+            g.areg = g.src(b);
+            g.store_from(w, idx, s);
             bus_used = true;
         }
         Fast::LdPostR { d, b, i, w, signed } => {
-            g.ld_reg(KEEP, i); // (the increment as it was before the load wrote d)
-            g.ld_reg(0, b);
-            g.load(w, signed, idx);
-            g.st_reg(0, d);
-            g.ld_reg(0, b);
-            g.a.add(0, 0, KEEP);
-            g.st_reg(0, b);
+            let ix = g.src(i);
+            g.a.mov(KEEP, ix); // (the increment as it was before the load wrote d)
+            let x = g.xip_first(b, 0);
+            g.areg = g.src(b);
+            g.load_to_x(w, signed, idx, d, x);
+            let bx = g.src(b);
+            let bd = g.dst(b);
+            g.a.add(bd, bx, KEEP);
             bus_used = true;
         }
         Fast::StPostR { s, b, i, w } => {
-            g.ld_reg(0, b);
-            g.ld_reg(1, s);
-            g.store(w, idx);
-            g.ld_reg(0, b);
-            g.ld_reg(1, i);
-            g.a.add(0, 0, 1);
-            g.st_reg(0, b);
+            g.areg = g.src(b);
+            g.store_from(w, idx, s);
+            let (bx, ix) = (g.src(b), g.src(i));
+            let bd = g.dst(b);
+            g.a.add(bd, bx, ix);
             bus_used = true;
         }
         Fast::Rmw { b, w, op: rop, off, v } => {
@@ -1652,67 +3114,131 @@ fn emit_op<B: Bus>(g: &mut Gen, fast: Fast, idx: u32, next_pc: u32, profile: boo
         }
         Fast::MemA4 { b, off, op: aop, rk, rv } => {
             g.rhs(rk, rv);
-            g.a.mov(KEEP2, 1);
+            g.a.str(1, SP, SPILL);
             g.ld_reg(0, b);
             g.add_imm(KEEP, 0, off as u32);
             g.a.mov(0, KEEP);
             g.load(4, false, idx);
-            g.a.mov(1, KEEP2);
+            g.a.ldr(1, SP, SPILL);
             g.alu(aop);
             g.a.mov(1, 0);
             g.a.mov(0, KEEP);
             g.store(4, idx);
             bus_used = true;
         }
+        // (sp written through: `SPC` keeps it, so the next read of sp waits on no store)
         Fast::SpAdd { v } => {
-            g.a.ldr(0, CPU, off_sp()); g.add_imm(0, 0, v);
-            g.a.str(0, CPU, off_sp());
+            let s = g.sp_reg();
+            g.add_imm(SPC, s, v);
+            g.a.str(SPC, CPU, off_sp());
         }
         Fast::RFromSp { d, v } => {
-            g.a.ldr(0, CPU, off_sp()); g.add_imm(0, 0, v); g.st_reg(0, d);
+            let s = g.sp_reg();
+            g.add_imm(0, s, v); g.st_reg(0, d);
+        }
+        // (both read before either is written: in place unless dh is sl)
+        Fast::Mov2 { dh, dl, sh, sl } if (dh & 15) != (sl & 15) => {
+            let (x, y) = (g.src(sh), g.src(sl));
+            let h = g.dst(dh);
+            if h != x {
+                g.a.mov(h, x);
+            }
+            let l = g.dst(dl);
+            if l != y {
+                g.a.mov(l, y);
+            }
         }
         Fast::Mov2 { dh, dl, sh, sl } => {
             g.ld_reg(0, sh); g.ld_reg(1, sl);
             g.st_reg(0, dh); g.st_reg(1, dl);
         }
         Fast::Mov2I { dh, dl, v } => {
-            g.a.mov32(0, v); g.st_reg(0, dl);
-            g.a.mov32(0, ((v as i32) >> 31) as u32); g.st_reg(0, dh);
+            let l = g.dst(dl);
+            g.a.mov32(l, v);
+            let h = g.dst(dh);
+            g.a.mov32(h, ((v as i32) >> 31) as u32);
         }
         Fast::BitExt { d, s, p, l, signed } => {
+            // (a width of 0 gives 0; a field past bit 31 has 0s there, so it reads unsigned:
+            // `bit_extract`)
             let (p, l) = (p as u32 & 31, l as u32 & 31);
-            g.ld_reg(0, s); g.a.lsr_imm(0, 0, p);
-            // (a width of 0 gives 0, `bit_extract`)
-            if l == 0 { g.a.movz(0, 0, 0); } else if signed { g.a.sbfx(0, 0, 0, l); } else { g.a.ubfx(0, 0, 0, l); }
-            g.st_reg(0, d);
+            let x = g.src(s);
+            let d = g.dst(d);
+            if l == 0 {
+                g.a.movz(d, 0, 0);
+            } else if p + l > 32 {
+                g.a.ubfx(d, x, p, 32 - p);
+            } else if signed {
+                g.a.sbfx(d, x, p, l);
+            } else {
+                g.a.ubfx(d, x, p, l);
+            }
         }
         Fast::BitIns { d, s, p, l } => {
-            // (a width of 0 changes nothing, `bit_insert`)
+            // (a width of 0 changes nothing, the field cut off at bit 31: `bit_insert`)
             let (p, l) = (p as u32 & 31, l as u32 & 31);
-            let mask = (1u32 << l) - 1;
-            g.ld_reg(0, s); g.ld_reg(1, d);
-            g.a.mov32(2, mask); g.a.and(0, 0, 2); g.a.lsl_imm(0, 0, p);
-            g.a.mov32(2, !(mask << p)); g.a.and(1, 1, 2); g.a.orr(0, 0, 1);
-            g.st_reg(0, d);
+            if l > 0 {
+                let x = g.src(s);
+                let d = g.src(d);
+                g.dst_of(d);
+                g.a.bfi(d, x, p, l.min(32 - p));
+            }
         }
+        // a push or pop of registers (`exec_fast`): word by word, sp in KEEP, written back at the end
+        Fast::PushRegs { mask } => {
+            g.a.ldr(KEEP, CPU, off_sp());
+            for r in (0..16u8).rev() {
+                if mask >> r & 1 != 0 {
+                    g.a.sub_imm(KEEP, KEEP, 4);
+                    g.areg = KEEP;
+                    g.store_from(4, idx, r);
+                }
+            }
+            g.a.str(KEEP, CPU, off_sp());
+            bus_used = true;
+        }
+        Fast::PopRegs { mask } => {
+            g.a.ldr(KEEP, CPU, off_sp());
+            for r in 0..16u8 {
+                if mask >> r & 1 != 0 {
+                    g.areg = KEEP;
+                    g.load_to(4, false, idx, r);
+                    g.a.add_imm(KEEP, KEEP, 4);
+                }
+            }
+            g.a.str(KEEP, CPU, off_sp());
+            bus_used = true;
+        }
+        // sp in KEEP through the op (callee-saved: it outlasts a slow access's call), written once
+        // at its end (no helper reads sp) and kept in `SPC`
         Fast::PushRets { n } => {
             let (top, bot) = ((n as i32).max(3), (n as i32).min(4));
+            let s = g.sp_reg();
+            g.a.mov(KEEP, s);
             for r in std::iter::once(-1).chain((bot..=top).rev()) {
-                g.a.ldr(0, CPU, off_sp()); g.a.sub_imm(0, 0, 4);
-                g.a.str(0, CPU, off_sp());
+                g.a.sub_imm(KEEP, KEEP, 4);
                 if r < 0 { g.a.ldr(1, CPU, off_rets()); } else { g.ld_reg(1, r as u8); }
+                g.a.mov(0, KEEP);
                 g.store(4, idx);
             }
+            g.a.str(KEEP, CPU, off_sp());
+            g.a.mov(SPC, KEEP);
+            g.rc.sp = true;
             bus_used = true;
         }
         Fast::PopPc { n } => {
             let (top, bot) = ((n as i32).max(3), (n as i32).min(4));
+            let s = g.sp_reg();
+            g.a.mov(KEEP, s);
             for r in bot..=top {
-                g.a.ldr(0, CPU, off_sp()); g.load(4, false, idx); g.st_reg(0, r as u8);
-                g.a.ldr(0, CPU, off_sp()); g.a.add_imm(0, 0, 4); g.a.str(0, CPU, off_sp());
+                g.areg = KEEP;
+                g.load_to(4, false, idx, r as u8);
+                g.a.add_imm(KEEP, KEEP, 4);
             }
-            g.a.ldr(0, CPU, off_sp()); g.load(4, false, idx); g.a.mov(KEEP, 0);
-            g.a.ldr(0, CPU, off_sp()); g.a.add_imm(0, 0, 4); g.a.str(0, CPU, off_sp());
+            g.a.mov(0, KEEP); g.load(4, false, idx);
+            g.a.add_imm(KEEP, KEEP, 4);
+            g.a.str(KEEP, CPU, off_sp());
+            g.a.mov(KEEP, 0);
             g.ind_brk(KEEP, count, true);
         }
         Fast::PopRets => {
@@ -1800,6 +3326,159 @@ fn emit_op<B: Bus>(g: &mut Gen, fast: Fast, idx: u32, next_pc: u32, profile: boo
             g.call(if profile { h_sti::<B, true> as *const () as u64 } else { h_sti::<B, false> as *const () as u64 });
             bus_used = true;
         }
+        // Immediate wide pair shifts. Preserve C exactly as the reference micro-op does.
+        Fast::Raw { route: 21, raw } if raw & 0xff == 0xd0 && (raw >> 26) & 3 != 1 => {
+            let lo = (((raw >> 29) & 7) * 2) as u8;
+            let op = (raw >> 26) & 3;
+            let encoded = (((raw >> 16) & 15) | (((raw >> 24) & 3) << 4)) as u32;
+            let shift = if encoded == 0 { 64 } else { encoded };
+            let mut x = g.pair_in(lo, wide, 0);
+            if !g.c_dead && x == 2 {
+                g.a.mov_x(0, 2); // (set_c takes w2)
+                x = 0;
+            }
+            // C is the last bit shifted out: bit 64 - n for <<=, bit n - 1 for the right shifts
+            if !g.c_dead {
+                g.a.lsr_imm_x(1, x, if op == 0 { 64 - shift } else { shift - 1 });
+                g.set_c(1);
+            }
+            match op {
+                0 if shift < 64 => g.a.lsl_imm_x(0, x, shift),
+                2 if shift < 64 => g.a.lsr_imm_x(0, x, shift),
+                3 => g.a.asr_imm_x(0, x, shift.min(63)),
+                _ => g.a.mov(0, ZR),
+            }
+            g.pair_out(lo, 0);
+        }
+        // Register-pair shifts by a register (`d8`): the count is its low 8 bits, 64 and up shift
+        // everything out (`>>>=` by 63); C the last bit shifted out, kept for a count of 0.
+        // (`<<<=`, the saturating form, stays with the executor.)
+        Fast::Raw { route: 21, raw } if raw & 0xff == 0xd8 && (raw >> 16) & 3 != 1 => {
+            let lo = (((raw >> 29) & 7) * 2) as u8;
+            let op = (raw >> 16) & 3;
+            let r = g.src(((raw >> 24) & 15) as u8);
+            let x = g.pair_in(lo, wide, 0);
+            if x != 0 {
+                g.a.mov_x(0, x);
+            }
+            g.a.and_mask(1, r, 8, 0); // n
+            g.a.cmp_imm(1, 64);
+            // w3 = n.min(64)
+            g.a.movz(3, 64, 0);
+            g.a.csel(3, 1, 3, AC::Lo);
+            // C: bit 64 - m for the left shift, m - 1 for the right ones (`exec_raw`)
+            let flags = std::mem::offset_of!(Cpu, flags) as u32;
+            let keep = g.a.label();
+            if !g.c_dead {
+            g.a.cbz(1, keep);
+            if op == 0 {
+                g.a.movz(4, 64, 0);
+                g.a.sub(4, 4, 3);
+            } else {
+                g.a.sub_imm(4, 3, 1);
+            }
+            g.a.lsrv_x(4, 0, 4);
+            g.a.ldr(2, CPU, flags);
+            g.a.bfi(2, 4, crate::F_C.trailing_zeros(), 1);
+            g.a.str(2, CPU, flags);
+            }
+            g.a.bind(keep);
+            match op {
+                0 | 2 => {
+                    if op == 0 { g.a.lslv_x(2, 0, 1) } else { g.a.lsrv_x(2, 0, 1) }
+                    g.a.cmp_imm(1, 64);
+                    g.a.csel_x(2, 2, ZR, AC::Lo);
+                }
+                _ => {
+                    g.a.movz(4, 63, 0);
+                    g.a.cmp_imm(1, 63);
+                    g.a.csel(4, 1, 4, AC::Ls);
+                    g.a.asrv_x(2, 0, 4);
+                }
+            }
+            g.pair_out(lo, 2);
+        }
+        // the psr: the stored status bits but the flags, and the flags (`Cpu::psr`)
+        Fast::PsrRd { d } => {
+            let store = std::mem::offset_of!(Cpu, sreg_store) as u32 + 4 * 5;
+            g.a.ldr(0, CPU, store);
+            g.a.ldr(1, CPU, std::mem::offset_of!(Cpu, flags) as u32);
+            g.a.and_mask(0, 0, 28, 4);
+            g.a.orr(0, 0, 1);
+            let d = g.dst(d);
+            g.a.mov(d, 0);
+        }
+        // Wide register-pair multiply. It leaves guest flags unchanged.
+        Fast::Raw { route: 21, raw } if raw & 0xff == 0xf8 => {
+            let lo = (((raw >> 29) & 7) * 2) as u8;
+            let (x, y) = (g.src(((raw >> 20) & 15) as u8), g.src(((raw >> 24) & 15) as u8));
+            if raw & (1 << 28) != 0 {
+                g.a.smull(2, x, y);
+            } else {
+                g.a.umull(2, x, y);
+            }
+            g.pair_out(lo, 2);
+        }
+        // Wide register-pair multiply-accumulate (`fc`) and -subtract (`fe`). Only C changes:
+        // the 64-bit add's carry, or for -= no borrow (acc >= product), as AArch64's adds / subs
+        // set it (exec_raw's route 21).
+        Fast::Raw { route: 21, raw } if matches!(raw & 0xff, 0xfc | 0xfe) => {
+            let lo = (((raw >> 29) & 7) * 2) as u8;
+            let (x, y) = (g.src(((raw >> 20) & 15) as u8), g.src(((raw >> 24) & 15) as u8));
+            if raw & (1 << 28) != 0 {
+                g.a.smull(3, x, y);
+            } else {
+                g.a.umull(3, x, y);
+            }
+            let acc = g.pair_in(lo, wide, 0);
+            if raw & 0xff == 0xfc {
+                g.a.adds_x(0, acc, 3);
+            } else {
+                g.a.subs_x(0, acc, 3);
+            }
+            if !g.c_dead {
+                g.a.cset(1, AC::Hs);
+                g.set_c(1);
+            }
+            g.pair_out(lo, 0);
+        }
+        // `{rets, rN..rB} = [sp++]` (exec_raw's route 27, a function's epilogue): PopPc's
+        // loads, the top slot into rets (masked) instead of the pc; sp in KEEP through the op, as
+        // PushRets, and kept in `SPC` after it
+        Fast::Raw { route: 27, raw } if g.inline_ok => {
+            let n = (raw & 0xf) as i32;
+            let (top, bot) = (n.max(3), n.min(4));
+            let s = g.sp_reg();
+            g.a.mov(KEEP, s);
+            for r in bot..=top {
+                g.areg = KEEP;
+                g.load_to(4, false, idx, r as u8);
+                g.a.add_imm(KEEP, KEEP, 4);
+            }
+            g.a.mov(0, KEEP);
+            g.load(4, false, idx);
+            g.a.mov32(1, crate::RETS_MASK);
+            g.a.and(0, 0, 1);
+            g.a.str(0, CPU, off_rets());
+            g.a.add_imm(KEEP, KEEP, 4);
+            g.a.str(KEEP, CPU, off_sp());
+            g.a.mov(SPC, KEEP);
+            g.rc.sp = true;
+            // at or past the call's limit (a forward chain runs on past it, FM1_LOOP_BUDGET) the
+            // executor's call (`h_op`) would have found a tick due and left after it: so does
+            // `h_due` there (strictly inside, no tick can be due: all of the call's ticks fit)
+            let inside = g.a.label();
+            g.a.add_imm(9, DONE, idx + 1);
+            g.a.ldr(10, SP, LIMIT_SLOT);
+            g.a.cmp(9, 10);
+            g.a.b_cond(AC::Lo, inside);
+            g.a.mov_x(0, CTX);
+            g.idx_w2(idx);
+            g.a.mov(1, 2);
+            g.call(h_due::<B> as *const () as u64);
+            g.a.bind(inside);
+            bus_used = true;
+        }
         // rev8 / rev16 / revs (exec_raw's route 22: d bits 28-31, the source 24-27, the form
         // 22-23; popcnt, form 3, stays with the executor)
         Fast::Raw { route: 22, raw } if (raw >> 22) & 3 != 3 => {
@@ -1815,18 +3494,41 @@ fn emit_op<B: Bus>(g: &mut Gen, fast: Fast, idx: u32, next_pc: u32, profile: boo
             g.st_reg(0, ((raw >> 28) & 0xf) as u8);
         }
         Fast::LdPair { p, b, off } => {
-            match b {
-                Base::Reg(r) => g.ld_reg(0, r),
-                Base::Sp => g.a.ldr(0, CPU, off_sp()),
-            }
+            let base = match b {
+                Base::Reg(r) => g.src(r),
+                Base::Sp => g.sp_reg(),
+            };
             // (the address kept across both loads, as the interpreter takes it before either)
-            g.add_imm(KEEP, 0, off);
+            g.add_imm(KEEP, base, off);
+            let (lo, hi) = (2 * (p & 7), 2 * (p & 7) + 1);
+            let (slow, end) = (g.a.label(), g.a.label());
+            let both_ram = g.ram_inline();
+            let (rc, hint) = (g.rc.clone(), g.hint_ok);
+            if both_ram {
+                // both words in RAM: one 64-bit load (little-endian: the low word is the first)
+                g.a.sub(3, KEEP, WIN);
+                g.a.add_imm_x(2, 3, 4);
+                g.a.cmp_x_lsr32(2, WIN);
+                g.a.b_cond(AC::Hi, slow);
+                g.a.ldr_xu(0, RAM, 3);
+                g.st_reg(0, lo);
+                g.a.lsr_imm_x(0, 0, 32);
+                g.st_reg(0, hi);
+                g.a.b(end);
+                g.a.bind(slow);
+            }
+            let after = (g.rc.clone(), g.hint_ok);
+            (g.rc, g.hint_ok) = (rc, hint);
             g.a.mov(0, KEEP);
             g.load(4, false, idx);
-            g.st_reg(0, 2 * (p & 7));
+            g.st_reg(0, lo);
             g.add_imm(0, KEEP, 4);
             g.load(4, false, idx);
-            g.st_reg(0, 2 * (p & 7) + 1);
+            g.st_reg(0, hi);
+            if both_ram {
+                debug_assert!(g.rc.guest == after.0.guest && g.rc.dirty == after.0.dirty && g.rc.sp == after.0.sp);
+                g.a.bind(end);
+            }
             bus_used = true;
         }
         Fast::StPair { p, b, off } => {
@@ -1902,14 +3604,16 @@ fn emit_op<B: Bus>(g: &mut Gen, fast: Fast, idx: u32, next_pc: u32, profile: boo
 /// index), the runner's own checks, made here.
 #[cfg(target_arch = "aarch64")]
 #[allow(clippy::too_many_arguments)]
-fn emit_ops<B: Bus>(g: &mut Gen, ops: &[crate::BOp], swaps: &[(Fast, Fast, u8)], then: &[crate::BOp], pc0: u32, profile: bool, probe: bool) {
+fn emit_ops<B: Bus>(g: &mut Gen, ops: &[crate::BOp], swaps: &[(Fast, Fast, u8)], then: &[crate::BOp], pc0: u32, profile: bool, probe: bool, ins0: u32) {
     let mut pc = pc0;
-    // instructions so far (a swapped pair is two)
-    let mut ins = 0u32;
-    for op in ops {
+    // instructions so far (a swapped pair is two; a fall-through block counts on from its
+    // predecessors': ins0)
+    let mut ins = ins0;
+    for (k, op) in ops.iter().enumerate() {
         if probe && ins > 0 {
             g.probe_point(pc, ins);
         }
+        g.op_pc = pc;
         let next_pc = pc + op.len as u32;
         if let Fast::Swap { idx: s } = op.fast {
             // a dual-issue pair run second instruction first (the pair rule's result, as
@@ -1920,7 +3624,7 @@ fn emit_ops<B: Bus>(g: &mut Gen, ops: &[crate::BOp], swaps: &[(Fast, Fast, u8)],
             let mid = pc + hlen as u32;
             emit_op::<B>(g, tail, ins + 1, next_pc, profile);
             emit_op::<B>(g, head, ins, mid, profile);
-            g.check_pair(next_pc, ins + 2, insns(ops) - (ins + 2));
+            g.check_pair(next_pc, ins + 2, ins0 + insns(ops) - (ins + 2));
             ins += 2;
             pc = next_pc;
             continue;
@@ -1939,6 +3643,7 @@ fn emit_ops<B: Bus>(g: &mut Gen, ops: &[crate::BOp], swaps: &[(Fast, Fast, u8)],
             let (mut tpc, mut j) = (next_pc, ins + 1);
             for (k, t) in then.iter().enumerate() {
                 let tnext = tpc + t.len as u32;
+                g.op_pc = tpc;
                 if emit_op::<B>(g, t.fast, j, tnext, profile) && k + 1 < then.len() {
                     g.check_brk_pred(tnext, j + 1, te, ee, next_pc);
                 }
@@ -1951,9 +3656,16 @@ fn emit_ops<B: Bus>(g: &mut Gen, ops: &[crate::BOp], swaps: &[(Fast, Fast, u8)],
             ins = j;
             break;
         }
+        // (C dead: replaced later in the block, or not read before it is replaced at all, which
+        // a compiled op only is: `flags_live` keeps a read one careful. As the JITs drop the
+        // other ops' flags: `jit_drops_flags`)
+        g.c_dead = (!probe && c_dead_after(ops, k)) || (!op.flags && matches!(op.fast, Fast::Raw { route: 21, .. }));
+        g.exact = op.flags && exact_flags(op.fast) && (!op.pair_head || op.glue);
         let bus_used = emit_op::<B>(g, op.fast, ins, next_pc, profile);
+        g.c_dead = false;
+        g.exact = false;
         if bus_used && !op.fast.may_jump() {
-            let rest = insns(ops) - (ins + 1);
+            let rest = ins0 + insns(ops) - (ins + 1);
             if op.glue {
                 // leaving between a glued pair's two instructions: interrupts wait for the second
                 g.check_brk_hold(next_pc, ins + 1, rest);
@@ -1969,15 +3681,115 @@ fn emit_ops<B: Bus>(g: &mut Gen, ops: &[crate::BOp], swaps: &[(Fast, Fast, u8)],
     }
     // fell off the end of the prefix
     if !ops.last().is_some_and(|o| o.fast.may_jump()) {
-        g.chain(pc, ins);
+        g.chain_last(pc, ins);
+    }
+}
+
+/// Does compiled code end with this op on at the next pc or the target (`Gen::two_way`)?
+pub(crate) fn two_way(f: Fast) -> bool {
+    matches!(f, Fast::BrI { .. } | Fast::BrIEq { .. } | Fast::BrINe { .. } | Fast::BrR { .. } | Fast::BitBr { .. } | Fast::DecBr { .. })
+}
+/// Would `Jit::entry` compile all of these ops (a plain block, no if-else block)?
+pub(crate) fn plain_block(ops: &[crate::BOp], swaps: &[(Fast, Fast, u8)]) -> bool {
+    ops.iter().all(|o| match o.fast {
+        Fast::Swap { idx } => !swaps[idx as usize].1.may_jump(),
+        Fast::IfBlk { .. } => false,
+        _ => !o.careful || exact_ok(o),
+    })
+}
+
+/// Can compiled code set this op's flags as the interpreter does (`Gen::exact`)? The add /
+/// subtract forms (AArch64's NZCV are the guest's, bit for bit: `add_flags`), the logic forms
+/// (N and Z, C and V kept: `Cpu::set_nz`) and the carry add / subtract.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn exact_flags(f: Fast) -> bool {
+    let logic = |op: Op| matches!(op, Op::And | Op::AndNot | Op::Or | Op::Xor | Op::Mul);
+    match f {
+        Fast::Alu3 { op, .. } | Fast::Alu3I { op, .. } | Fast::Alu2 { op, .. } | Fast::Alu2I { op, .. } | Fast::A4 { op, .. } => {
+            matches!(op, Op::Add | Op::Sub | Op::RSub) || logic(op)
+        }
+        Fast::AddRI { .. } | Fast::AddC { .. } => true,
+        _ => false,
+    }
+}
+#[cfg(not(target_arch = "aarch64"))]
+pub(crate) fn exact_flags(_: Fast) -> bool {
+    false
+}
+
+/// A careful op only for its flags (`BOp::flags`), which compiled code sets exactly.
+fn exact_ok(o: &crate::BOp) -> bool {
+    o.flags && !o.pair_head && !o.glue && exact_flags(o.fast)
+}
+
+/// Does this micro-op, as `emit_op` compiles it, set C exactly (the register-pair shifts and
+/// multiply-accumulates)?
+fn writes_c_exactly(f: Fast) -> bool {
+    matches!(f, Fast::Raw { route: 21, raw } if (raw & 0xff == 0xd0 && (raw >> 26) & 3 != 1) || matches!(raw & 0xff, 0xfc | 0xfe))
+}
+
+/// Is the C that ops[k] writes dead: does a later op of the prefix write C exactly
+/// (`writes_c_exactly`) with only register ops between, which compiled code runs without
+/// reading the flags or leaving the block? (A block's instructions all run once its budget
+/// check passes, so nothing else sees the flags between the two.)
+fn c_dead_after(ops: &[crate::BOp], k: usize) -> bool {
+    if !writes_c_exactly(ops[k].fast) || ops[k].glue {
+        return false;
+    }
+    for o in &ops[k + 1..] {
+        if o.glue || o.careful || o.pair_head {
+            return false;
+        }
+        if writes_c_exactly(o.fast) {
+            return true;
+        }
+        let quiet = matches!(o.fast, Fast::Mov { .. } | Fast::MovI { .. } | Fast::AddRI { .. } | Fast::ShlI { .. }
+            | Fast::SarI { .. } | Fast::Alu3 { .. } | Fast::Alu3I { .. } | Fast::Alu2 { .. } | Fast::Alu2I { .. }
+            | Fast::Ext { .. } | Fast::MinMax { .. } | Fast::Nop)
+            || matches!(o.fast, Fast::Raw { route: 21, raw } if raw & 0xff == 0xf8);
+        if !quiet {
+            return false;
+        }
+    }
+    false
+}
+
+/// Load the guest registers the block reads before it writes them into the register cache
+/// up front, in the order it first reads them (as many as the cache holds): back to back, the
+/// loads overlap, where each at its first use would stall an in-order core (the Cortex-A53)
+/// for its latency right there.
+#[cfg(target_arch = "aarch64")]
+fn preload(g: &mut Gen, ops: &[crate::BOp], swaps: &[(Fast, Fast, u8)]) {
+    let (mut seen, mut order) = (0u16, Vec::new());
+    for o in ops {
+        let rw = match o.fast {
+            Fast::Swap { idx } => {
+                let (h, t, _) = swaps[idx as usize];
+                h.regs_rw().zip(t.regs_rw()).map(|((hr, hw), (tr, tw))| (hr | tr, hw | tw))
+            }
+            f => f.regs_rw(),
+        };
+        let Some((r, w)) = rw else { break };
+        for i in 0..16u8 {
+            if (r & !seen) >> i & 1 != 0 && order.len() < POOL.len() {
+                order.push(i);
+            }
+        }
+        seen |= r | w;
+        if order.len() >= POOL.len() || o.fast.may_jump() {
+            break;
+        }
+    }
+    for r in order {
+        g.src(r);
     }
 }
 
 /// Native code for a block prefix of plain micro-ops (none careful), and its body's offset.
 #[cfg(target_arch = "aarch64")]
 #[allow(clippy::too_many_arguments, clippy::vec_box)]
-fn compile<B: Bus>(ops: &[crate::BOp], swaps: &[(Fast, Fast, u8)], then: &[crate::BOp], pc0: u32, mem: &JitMem, guards: &mut Vec<Box<RamGuard>>, kept: &mut Kept, profile: bool, itab: u64, stops: Option<bool>) -> Option<(Vec<u8>, usize)> {
-    for o in [off_reg(15), off_sp(), off_rets(), off_pc(), off_hold(), off_stop_pc(), off_stop_io(), off_stop_rest(), off_probe(16)] {
+fn compile<B: Bus>(ops: &[crate::BOp], swaps: &[(Fast, Fast, u8)], then: &[crate::BOp], pc0: u32, mem: &JitMem, guards: &mut Vec<Box<RamGuard>>, kept: &mut Kept, profile: bool, itab: u64, stops: Option<bool>, hint: Option<[u32; 16]>, ext: &[(u32, Vec<crate::BOp>)], rep: Option<u32>) -> Option<(Unit, usize, usize, usize)> {
+    for o in [off_reg(15), off_sp(), off_rets(), off_pc(), off_hold(), off_stop_pc(), off_stop_io(), off_stop_rest(), off_probe(16), off_rep_count(), off_rep_end()] {
         if o >= 16384 {
             return None;
         }
@@ -1991,12 +3803,46 @@ fn compile<B: Bus>(ops: &[crate::BOp], swaps: &[(Fast, Fast, u8)], then: &[crate
         h_read: h_read::<B> as *const () as u64,
         h_write: h_write::<B> as *const () as u64,
         h_pair: h_pair::<B> as *const () as u64,
+        h_ram_ok: h_ram_ok::<B> as *const () as u64,
         itab,
         kept,
         stops: stops.is_some(),
         rc: RegCache::default(),
         probe_copy: None,
+        c_dead: false,
+        cold: Vec::new(),
+        exact: false,
+        hint: hint.unwrap_or_default(),
+        hint_ok: if hint.is_some() { 0xffff } else { 0 },
+        wide: None,
+        extend_at: None,
+        extended: false,
+        deferred: Vec::new(),
+        pin: stops.is_none() && pinned().is_some(),
+        op_pc: pc0,
+        op_clock: 0,
+        loop_at: None,
+        areg: 0,
+        pred: None,
+        known: [0; 16],
+        known_ok: 0,
+        mmio: B::jit_mmio,
+        t4: B::jit_t4(),
+        mmio_ptr: B::jit_mmio_ptr,
+        inline_ok: stops.is_none() || B::jit_stretch_inline(),
+        rep_end: None,
     };
+    if g.pin {
+        g.rc = pinned_rc(pinned().unwrap());
+    }
+    // fall-through blocks (`ext`): each the block at the end of the one before, which ends in a
+    // two-way branch; only for a plain call (no runner's stops, no pinning, no then-part)
+    let ext = if stops.is_none() && !g.pin && then.is_empty() && rep.is_none() { ext } else { &[] };
+    // a rep block's body (`Jit::rep_entry`): only plain, and never with a runner's stops
+    if rep.is_some() && (stops.is_some() || !then.is_empty()) {
+        return None;
+    }
+    g.rep_end = rep;
     // a block a probe copy can serve: plain ops one instruction each (no pair, glue or
     // if-else), so every instruction after the first has a point to stop at
     // and that ends where the runner's block from the stop would: at a jump, or short of the
@@ -2017,9 +3863,15 @@ fn compile<B: Bus>(ops: &[crate::BOp], swaps: &[(Fast, Fast, u8)], then: &[crate
     g.a.mov_x(CTX, 1);
     g.a.mov_x(RAM, 2);
     g.a.mov_x(XIP, 3);
-    g.a.mov(LIMIT, 4);
+    g.a.str(4, SP, LIMIT_SLOT);
     g.a.mov_x(FLAGS, 5);
+    g.a.mov64(WIN, (u64::from(mem.ram_len.saturating_sub(4)) << 32) | u64::from(mem.ram_base));
     g.a.movz(DONE, 0, 0);
+    if g.pin {
+        for (i, &r) in pinned().unwrap().iter().enumerate() {
+            g.a.ldr(POOL[i], CPU, off_reg(r));
+        }
+    }
     let body = g.a.here();
     if probe_ok {
         g.a.movz(STOPI, 0, 0);
@@ -2071,7 +3923,8 @@ fn compile<B: Bus>(ops: &[crate::BOp], swaps: &[(Fast, Fast, u8)], then: &[crate
             g.a.ldr(9, CPU, off_stop_io());
             g.a.cbnz(9, stop);
             g.a.add_imm(9, DONE, crate::STRETCH_ROOM);
-            g.a.cmp(9, LIMIT);
+            g.a.ldr(10, SP, LIMIT_SLOT);
+        g.a.cmp(9, 10);
             g.a.b_cond(AC::Lo, go);
         }
         g.a.bind(stop);
@@ -2079,46 +3932,99 @@ fn compile<B: Bus>(ops: &[crate::BOp], swaps: &[(Fast, Fast, u8)], then: &[crate
         g.a.bind(go);
     }
     // the whole prefix must fit the call's limit, else back to Rust before running any of it
+    // (a forward chain may enter past this check, `skip`: `Jit::fast`)
+    let check_at = g.a.here();
     {
         let fits = g.a.label();
+        let out = g.stub(Stub::Exit { pc: pc0, count: 0 }, fits);
         g.a.add_imm(9, DONE, insns(ops) + then.len() as u32);
-        g.a.cmp(9, LIMIT);
-        g.a.b_cond(AC::Ls, fits);
-        g.exit_imm(pc0, 0);
+        g.a.ldr(10, SP, LIMIT_SLOT);
+        g.a.cmp(9, 10);
+        g.a.b_cond(AC::Hi, out);
         g.a.bind(fits);
     }
+    let skip = if check_at == body { (g.a.here() - body) * 4 } else { 0 };
 
-    if !(0x0200_0000..0x0400_0000).contains(&pc0) {
+    if !(0x0200_0000..0x0400_0000).contains(&pc0) && ram_guards() {
         let off = pc0.wrapping_sub(mem.ram_base) as usize;
-        let len = ops.iter().chain(then).map(|op| op.len as usize).sum::<usize>() + 6;
+        let len = ops.iter().chain(then).chain(ext.iter().filter(|p| p.0 >= pc0).flat_map(|p| p.1.iter())).map(|op| op.len as usize).sum::<usize>() + 6;
         let len = len.min((mem.ram_len as usize).checked_sub(off)?);
         // SAFETY: jit_mem provides a live RAM allocation, and the range is checked above.
         let bytes = unsafe { std::slice::from_raw_parts(mem.ram.add(off), len) }.into();
         guards.push(Box::new(RamGuard::new(pc0, bytes)));
         let guard = guards.last_mut().unwrap().as_mut() as *mut RamGuard as u64;
         let valid = g.a.label();
-        // no code word written since the snapshot was last found current: no call
+        // no code word written since the snapshot was last found current: no call (else
+        // `h_ram_ok`, out of line)
+        let check = g.stub(Stub::Guard { pc: pc0 }, valid);
         g.a.ldr_x(9, CTX, OFF_VER);
         g.a.ldr_lit_x(1, guard);
         g.a.ldr_x(10, 1, 0);
         g.a.cmp_x(9, 10);
-        g.a.b_cond(AC::Eq, valid);
-        g.a.mov_x(0, CTX);
-        g.call(h_ram_ok::<B> as *const () as u64);
-        g.a.cbnz(0, valid);
-        g.exit_imm(pc0, 0);
+        g.a.b_cond(AC::Ne, check);
         g.a.bind(valid);
     }
     if let Some(l) = probe_l {
         g.a.cbnz(STOPI, l);
     }
 
-    emit_ops::<B>(&mut g, ops, swaps, then, pc0, profile, false);
+    preload(&mut g, ops, swaps);
+    // a loop of the unit's own: its head here (`loop_back`)
+    let targets = |f: Fast| match f {
+        Fast::BrI { target, .. } | Fast::BrIEq { target, .. } | Fast::BrINe { target, .. } | Fast::BrR { target, .. }
+        | Fast::BitBr { target, .. } | Fast::DecBr { target, .. } | Fast::Goto { target } => Some(target),
+        _ => None,
+    };
+    if rep.is_some() || jit_loop() && probe_l.is_none() && stops.is_none() && !g.pin && then.is_empty()
+        && ops.iter().chain(ext.iter().flat_map(|p| p.1.iter())).any(|o| targets(o.fast) == Some(pc0))
+    {
+        for i in 0..POOL.len() {
+            if g.rc.guest[i].is_some() {
+                g.rc.dirty[i] = true;
+            }
+        }
+        g.rc.sp = false;
+        let head = g.a.label();
+        g.a.bind(head);
+        g.loop_at = Some((pc0, head, g.rc.clone(), insns(ops)));
+    }
+    let bytes = |ops: &[crate::BOp]| ops.iter().map(|o| o.len as u32).sum::<u32>();
+    let mut ins0 = insns(ops);
+    let _ = bytes;
+    g.extend_at = ext.first().map(|p| p.0);
+    emit_ops::<B>(&mut g, ops, swaps, then, pc0, profile, false, 0);
+    // on into each fall-through block the branch before it reached (`two_way`): its own share
+    // of the call's limit checked first, as its entry would
+    let mut parts = 0;
+    for (i, (pcx, part)) in ext.iter().enumerate() {
+        if !std::mem::take(&mut g.extended) {
+            break;
+        }
+        parts += 1;
+        let fits = g.a.label();
+        let out = g.stub(Stub::Exit { pc: *pcx, count: ins0 }, fits);
+        g.a.add_imm(9, DONE, ins0 + insns(part));
+        g.a.ldr(10, SP, LIMIT_SLOT);
+        g.a.cmp(9, 10);
+        g.a.b_cond(AC::Hi, out);
+        g.a.bind(fits);
+        g.extend_at = ext.get(i + 1).map(|p| p.0);
+        emit_ops::<B>(&mut g, part, swaps, &[], *pcx, profile, false, ins0);
+        ins0 += insns(part);
+    }
+    g.extend_at = None;
+    g.extended = false;
+    // the taken ways of the branches that went on
+    for (t, rc, hint_ok, target, count) in std::mem::take(&mut g.deferred) {
+        g.a.bind(t);
+        (g.rc, g.hint_ok) = (rc, hint_ok);
+        g.chain(target, count);
+    }
     if let Some(l) = probe_l {
         // the copy for a stop pc inside the block: which instruction it is (`STOPI`), else
         // leave as before (a stop the copy has no check before)
         g.a.bind(l);
-        g.rc = RegCache::default();
+        g.rc = if g.pin { pinned_rc(pinned().unwrap()) } else { RegCache::default() };
         g.probe_copy = Some(insns(ops));
         let start = g.a.label();
         g.a.ldr(9, CPU, off_stop_pc());
@@ -2137,8 +4043,11 @@ fn compile<B: Bus>(ops: &[crate::BOp], swaps: &[(Fast, Fast, u8)], then: &[crate
         }
         g.exit_imm(pc0, 0);
         g.a.bind(start);
-        emit_ops::<B>(&mut g, ops, swaps, then, pc0, profile, true);
+        emit_ops::<B>(&mut g, ops, swaps, then, pc0, profile, true, 0);
     }
+    let cold = g.a.here();
+    COLD_AT.store(cold * 4, std::sync::atomic::Ordering::Relaxed);
+    g.emit_cold();
     g.a.bind(exit);
     g.a.ldp(LIMIT, 28, SP, 80);
     g.a.ldp(25, DONE, SP, 64);
@@ -2147,7 +4056,15 @@ fn compile<B: Bus>(ops: &[crate::BOp], swaps: &[(Fast, Fast, u8)], then: &[crate
     g.a.ldp(CPU, CTX, SP, 16);
     g.a.ldp_post(29, 30, SP, FRAME);
     g.a.ret();
-    Some((g.a.finish().iter().flat_map(|w| w.to_le_bytes()).collect(), body * 4))
+    Some((Unit { asm: g.a, cold }, body * 4, parts, skip))
+}
+
+/// A compiled unit before it is placed (`Jit::compile_prefix`): its code, and where its
+/// out-of-line code begins (`Gen::emit_cold`; the code before `body` is its entry from Rust)
+#[cfg(target_arch = "aarch64")]
+pub(crate) struct Unit {
+    asm: Asm,
+    cold: usize,
 }
 
 #[cfg(test)]
@@ -2206,10 +4123,10 @@ mod tests {
         fn code_writes(&self) -> Option<u64> { Some(self.version) }
         fn jit_mem(&mut self) -> Option<JitMem> {
             let (xip, xip_base, xip_len) = if self.xip { (self.data.as_ptr(), 0, 256) } else { (std::ptr::null(), 0x02000000, 0) };
-            Some(JitMem { ram: self.data.as_mut_ptr(), ram_base: 0, ram_len: self.window, ram_code: self.flags.as_ptr(), xip, xip_base, xip_len })
+            Some(JitMem { ram: self.data.as_mut_ptr(), ram_base: 0, ram_len: self.window, ram_code: self.flags.as_ptr(), xip, xip_base, xip_len, ram2: std::ptr::null_mut(), ram2_base: 0, ram2_len: 0 })
         }
     }
-    fn op(fast: Fast) -> BOp { BOp { fast, len: 2, careful: false, pair_head: false, glue: false } }
+    fn op(fast: Fast) -> BOp { BOp { fast, len: 2, careful: false, pair_head: false, glue: false, flags: false } }
     fn hot(j: &mut Jit, id: usize, pc: u32, ops: &[BOp], mem: &JitMem) -> *const u8 {
         for _ in 0..HOT { j.entry::<Memory>(id, ops, &[], None, pc, mem, true, false); }
         j.entry::<Memory>(id, ops, &[], None, pc, mem, true, false).unwrap().code
@@ -2278,7 +4195,7 @@ mod tests {
             fn tick_room(&self) -> u64 { 1000 }
             fn next_tick_due(&self) -> bool { false }
             fn jit_mem(&mut self) -> Option<JitMem> {
-                Some(JitMem { ram: self.ram.as_mut_ptr(), ram_base: RAM, ram_len: self.len, ram_code: std::ptr::null(), xip: self.xip.as_ptr(), xip_base: XIP, xip_len: self.len })
+                Some(JitMem { ram: self.ram.as_mut_ptr(), ram_base: RAM, ram_len: self.len, ram_code: std::ptr::null(), xip: self.xip.as_ptr(), xip_base: XIP, xip_len: self.len, ram2: std::ptr::null_mut(), ram2_base: 0, ram2_len: 0 })
             }
         }
         let mut j = Jit::new(false).unwrap();
@@ -2299,17 +4216,74 @@ mod tests {
             for (len, inline) in [(w as u32 - 1, false), (w as u32, true)] {
                 let mut bus = Short { ram: [0x11; 8], xip: [0x22; 8], len, stores: 0 };
                 let ld = Fast::Ld { d: 0, b: Base::Reg(2), off: 0, w, signed: false };
-                assert_eq!(go(ld, &mut bus, RAM), all & if inline { 0x1111_1111 } else { 0xbbbb_bbbb }, "RAM of {len}, {w} wide");
+                // (RAM inline only from a word's window up: `Gen::ram_inline`)
+                let ram_inline = len >= 4;
+                assert_eq!(go(ld, &mut bus, RAM), all & if ram_inline { 0x1111_1111 } else { 0xbbbb_bbbb }, "RAM of {len}, {w} wide");
                 assert_eq!(go(ld, &mut bus, XIP), all & if inline { 0x2222_2222 } else { 0xbbbb_bbbb }, "XIP of {len}, {w} wide");
                 go(Fast::St { s: 1, b: Base::Reg(2), off: 0, w }, &mut bus, RAM);
                 let stored = u32::from_le_bytes(bus.ram[..4].try_into().unwrap());
-                let want = if inline { (0x1111_1111 & !all) | (0x4433_2211 & all) } else { 0x1111_1111 };
-                assert_eq!((stored, bus.stores), (want, !inline as u32), "RAM of {len}, a store {w} wide");
+                let want = if ram_inline { (0x1111_1111 & !all) | (0x4433_2211 & all) } else { 0x1111_1111 };
+                assert_eq!((stored, bus.stores), (want, !ram_inline as u32), "RAM of {len}, a store {w} wide");
+            }
+        }
+    }
+    /// A load compiled to check XIP first (`Jit::hint`: its base pointed there) or RAM first
+    /// reads XIP, RAM and the bus alike, at every width.
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn loads_read_every_window_whichever_is_checked_first() {
+        struct Two { ram: [u8; 64], xip: [u8; 64] }
+        const RAM: u32 = 0x100;
+        const XIP: u32 = 0x0300_0000;
+        impl Two {
+            /// what the bus reads: a window's bytes, else 0xbb
+            fn byte(&self, a: u32) -> u8 {
+                if (RAM..RAM + 64).contains(&a) { self.ram[(a - RAM) as usize] } else if (XIP..XIP + 64).contains(&a) { self.xip[(a - XIP) as usize] } else { 0xbb }
+            }
+        }
+        impl Bus for Two {
+            fn read8(&mut self, a: u32) -> u8 { self.byte(a) }
+            fn read16(&mut self, a: u32) -> u16 { let a = a & !1; u16::from_le_bytes([self.byte(a), self.byte(a + 1)]) }
+            fn read32(&mut self, a: u32) -> u32 { u32::from_le_bytes([self.byte(a), self.byte(a + 1), self.byte(a + 2), self.byte(a + 3)]) }
+            fn write8(&mut self, _: u32, _: u8) {}
+            fn write16(&mut self, _: u32, _: u16) {}
+            fn write32(&mut self, _: u32, _: u32) {}
+            fn tick_room(&self) -> u64 { 1000 }
+            fn next_tick_due(&self) -> bool { false }
+            fn jit_mem(&mut self) -> Option<JitMem> {
+                Some(JitMem { ram: self.ram.as_mut_ptr(), ram_base: RAM, ram_len: 64, ram_code: std::ptr::null(), xip: self.xip.as_ptr(), xip_base: XIP, xip_len: 64, ram2: std::ptr::null_mut(), ram2_base: 0, ram2_len: 0 })
+            }
+        }
+        let mut j = Jit::new(false).unwrap();
+        let mut id = 0;
+        for hinted in [XIP, RAM, 0x5000] {
+            for (w, signed) in [(1u8, false), (1, true), (2, false), (2, true), (4, false)] {
+                let fill = |b: u8| std::array::from_fn::<u8, 64, _>(|i| b.wrapping_add(i as u8 * 7));
+                let mut bus = Two { ram: fill(0x91), xip: fill(0xa2) };
+                let mem = bus.jit_mem().unwrap();
+                let ld = Fast::Ld { d: 0, b: Base::Reg(2), off: 2, w, signed };
+                let mut regs = [0u32; 16];
+                regs[2] = hinted;
+                j.hint = Some(regs);
+                let code = (0..=HOT).find_map(|_| j.entry::<Two>(id, &[op(ld)], &[], None, 0x0200_0000, &mem, false, false)).unwrap().code;
+                j.hint = None;
+                id += 1;
+                for base in [XIP, RAM, 0x5000, XIP + 59, RAM + 59, XIP + 61, RAM + 62] {
+                    let mut cpu = Cpu::new(0);
+                    cpu.regs[2] = base;
+                    let mut reference = Cpu::new(0);
+                    reference.regs[2] = base;
+                    let mut rbus = Two { ram: fill(0x91), xip: fill(0xa2) };
+                    reference.exec_fast(&mut rbus, ld, 2);
+                    assert_eq!(unsafe { run(code, &mut cpu, &mut bus, &mem, 0, 1, false) }.0, 1);
+                    assert_eq!(cpu.regs[0], reference.regs[0], "hint {hinted:#x}, base {base:#x}, {w} wide signed {signed}");
+                }
             }
         }
     }
     #[test]
     fn ram_chain_rejects_changed_target_and_respects_budget() {
+        FORCE_GUARDS.store(true, std::sync::atomic::Ordering::Relaxed);
         let mut bus = Memory::new(); let mem = bus.jit_mem().unwrap();
         let mut cpu = Cpu::new(0); let mut j = Jit::new(false).unwrap();
         let from = hot(&mut j, 0, 0, &[op(Fast::Goto { target: 32 })], &mem);
@@ -2330,6 +4304,7 @@ mod tests {
     /// current, and (after a bus access) the next tick is not due; else back to Rust at the target.
     #[test]
     fn computed_jumps_continue_through_the_table() {
+        FORCE_GUARDS.store(true, std::sync::atomic::Ordering::Relaxed);
         let mut bus = Memory::new(); let mem = bus.jit_mem().unwrap();
         let mut j = Jit::new(false).unwrap();
         let rts = hot(&mut j, 0, 0, &[op(Fast::Rts)], &mem);
@@ -2483,7 +4458,7 @@ mod tests {
             let _ = e.exec_fast_paired(&mut reference, head, true, 2);
             let pc = e.exec_fast_paired(&mut reference, tail, false, 4).unwrap_or(4);
             // the pair alone: it fits a limit of 2, not 1
-            let swap = BOp { fast: Fast::Swap { idx: 0 }, len: 4, careful: true, pair_head: true, glue: false };
+            let swap = BOp { fast: Fast::Swap { idx: 0 }, len: 4, careful: true, pair_head: true, glue: false, flags: false };
             for _ in 0..HOT { jit.entry::<Memory>(id, &[swap], &[(head, tail, 2)], None, 0, &mem, true, false); }
             let code = jit.entry::<Memory>(id, &[swap], &[(head, tail, 2)], None, 0, &mem, true, false).unwrap().code;
             id += 1;
@@ -2504,6 +4479,7 @@ mod tests {
     /// right after it, and the body is not entered again.
     #[test]
     fn ram_guards_compare_the_write_count_inline() {
+        FORCE_GUARDS.store(true, std::sync::atomic::Ordering::Relaxed);
         let mut bus = Memory::new(); let mem = bus.jit_mem().unwrap();
         bus.flags.fill(0); // (no watched words yet: compiled stores go straight to RAM)
         let mut j = Jit::new(false).unwrap();
@@ -2856,8 +4832,11 @@ mod tests {
             cases.push(Fast::BrR { a: 1, b: 1, cond, target: 0x40 });
             // (compares with an immediate and decrement-branches are integer only, as decoded)
             if !cond.is_float() {
-                cases.push(Fast::BrI { a: 1, v: 0x8000_0000, cond, target: 0x40 });
-                cases.push(Fast::DecBr { r: 3, cond, v: 5, target: 0x40 });
+                // (immediates `cmp` takes, `cmn` takes, and neither)
+                for v in [0x8000_0000u32, 0, 5, 0xffff_fffc, 0x12345] {
+                    cases.push(Fast::BrI { a: 1, v, cond, target: 0x40 });
+                    cases.push(Fast::DecBr { r: 3, cond, v, target: 0x40 });
+                }
             }
         }
         for fop in [0u8, 1, 2, 3, 5, 6, 7, 8, 0x0f, 0x1f, 0x2f, 0x3f, 0x4f, 0x5f, 0x6f, 0x7f, 0x8f, 0x9f, 0xcf, 0xdf, 0xef, 0xff] { // (the ops fm1-isa decodes)
@@ -2867,6 +4846,26 @@ mod tests {
         for kind in 0..4 { cases.push(Fast::MinMax { d: 0, a: 1, b: 2, kind }); }
         for k in 0..7 { cases.push(Fast::Un { d: 0, s: 1, k }); cases.push(Fast::Un { d: 1, s: 1, k }); }
         for k in 0..4 { cases.push(Fast::Div { d: 0, a: 1, b: 2, k }); cases.push(Fast::Div { d: 2, a: 2, b: 2, k }); }
+        for op in [0u32, 2, 3] {
+            for shift in [0u32, 1, 31, 32, 63] {
+                let raw = (op << 26) | ((shift & 0x30) << 20) | ((shift & 15) << 16) | 0xe1d0;
+                cases.push(Fast::Raw { route: 21, raw });
+            }
+        }
+        // shifts by a register: the count in r2, in the pair's own high half, and in r3 = 0..39
+        for op in [0u32, 2, 3] {
+            for b in [2u32, 1, 3] {
+                cases.push(Fast::Raw { route: 21, raw: (b << 24) | (op << 16) | 0xe1d8 });
+            }
+        }
+        for signed in [0u32, 1] {
+            cases.push(Fast::Raw { route: 21, raw: (signed << 28) | 0x0210_e1f8 });
+            for op in [0xfcu32, 0xfe] {
+                cases.push(Fast::Raw { route: 21, raw: (signed << 28) | 0x0210_e100 | op });
+                // the accumulator pair overlapping a source
+                cases.push(Fast::Raw { route: 21, raw: (signed << 28) | 0x0010_e100 | op });
+            }
+        }
         for on in [false, true] { cases.push(Fast::SetIe { on }); }
         for (p, b) in [(0, Base::Reg(8)), (1, Base::Reg(9)), (3, Base::Reg(10)), (2, Base::Sp)] {
             for off in [0u32, 4, 6, 0xffff_fffc] { cases.push(Fast::LdPair { p, b, off }); cases.push(Fast::StPair { p, b, off }); }
@@ -2903,6 +4902,7 @@ mod tests {
             cases.push(Fast::BitIns { d: 0, s: 1, p, l });
         }
         for n in [0, 3, 4, 7, 15] { cases.push(Fast::PushRets { n }); cases.push(Fast::PopPc { n }); }
+        for mask in [0x0001u16, 0x00f0, 0x8421, 0xffff, 0x4000] { cases.push(Fast::PushRegs { mask }); cases.push(Fast::PopRegs { mask }); }
         for half in [false, true] { cases.push(Fast::Tb { r: 8, half }); }
         // block moves off r8 (a word in RAM): one word, a run, gaps, and the base in its own list
         for mask in [0x0001u16, 0x0003, 0x00f0, 0x8421, 0x0103, 0x0100] { for store in [false, true] {
@@ -2919,9 +4919,11 @@ mod tests {
             Fast::StW { s: 1, b: 8, off: 4 }, Fast::StWSp { s: 1, off: 8 },
             Fast::PopRets, Fast::PushRet, Fast::PopRet,
             Fast::CallR { r: 1 }, Fast::CallR { r: 8 }, Fast::GotoR { r: 2 }, Fast::GotoR { r: 9 },
-            Fast::SetIe { on: false }, Fast::SetIe { on: true }, Fast::IcfgRd { d: 3 }, Fast::IcfgWr { s: 4 }]);
+            Fast::SetIe { on: false }, Fast::SetIe { on: true }, Fast::IcfgRd { d: 3 }, Fast::IcfgWr { s: 4 }, Fast::PsrRd { d: 3 }]);
         // (route 22: rev8, rev16, revs inline, popcnt through the executor; into another and the same register)
         for form in 0..4u32 { for d in [0u32, 1] { cases.push(Fast::Raw { route: 22, raw: d << 28 | 1 << 24 | form << 22 | 0xe070 }); } }
+        // (route 27, `{rets, rN..rB} = [sp++]`, inline)
+        for n in [0u32, 2, 3, 4, 7, 15] { cases.push(Fast::Raw { route: 27, raw: 0x0430 | n }); }
         let mut jit = Jit::new(false).unwrap();
         for (j, mut fast) in cases.into_iter().enumerate() {
             for round in 0..24 {
@@ -2945,17 +4947,65 @@ mod tests {
                 if round % 6 == 1 { cpu.regs[2] = 0; }
                 if round % 6 == 2 { cpu.regs[1] = 0x8000_0000; cpu.regs[2] = u32::MAX; }
                 cpu.ie = round % 2 == 0;
+                // (the flags and psr's other bits, for the ops that read or write them exactly)
+                cpu.flags = rnd() & 0xf; cpu.sreg_store[5] = rnd();
                 let mut expected = Cpu::new(0);
+                expected.flags = cpu.flags;
                 expected.regs = cpu.regs; expected.sp = cpu.sp; expected.rets = cpu.rets;
                 (expected.ie, expected.sreg_store, expected.irq_levels) = (cpu.ie, cpu.sreg_store, cpu.irq_levels.clone());
                 expected.pc = expected.exec_fast(&mut reference, fast, 2).unwrap_or(2);
-                let code = hot(&mut jit, j * 24 + round, 0, &[op(fast)], &mem);
+                // (a register-pair op's C is compiled only when it is read later: `BOp::flags`)
+                let b = BOp { flags: matches!(fast, Fast::Raw { route: 21, .. }), ..op(fast) };
+                let code = hot(&mut jit, j * 24 + round, 0, &[b], &mem);
                 assert_eq!(unsafe { run(code, &mut cpu, &mut bus, &mem, 0, 1, false) }.0, 1, "{paths:?}: {fast:?}");
                 let regs = |c: &Cpu| c.regs.map(|r| format!("{r:08x}"));
                 assert_eq!((regs(&cpu), cpu.sp, cpu.rets, cpu.pc, cpu.ie), (regs(&expected), expected.sp, expected.rets, expected.pc, expected.ie),
                     "{paths:?} case {j} round {round}: {fast:?}");
                 assert_eq!((cpu.ie, cpu.sreg_store), (expected.ie, expected.sreg_store), "{paths:?} case {j} round {round}: {fast:?}");
                 assert_eq!(bus.data, reference.data, "{paths:?} case {j} round {round}: {fast:?}");
+                if matches!(fast, Fast::Raw { route: 21, .. } | Fast::PsrRd { .. } | Fast::AddC { .. }) {
+                    assert_eq!(cpu.flags, expected.flags, "{paths:?} case {j} round {round}: {fast:?} flags");
+                }
+            }
+        }
+    }
+
+    /// The ops compiled with their flags (`exact_flags`: read later, `BOp::flags`) leave the
+    /// flags as the interpreter does, the registers too.
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn exact_flags_match_the_interpreter() {
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let mut rnd = move || { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x as u32 };
+        let specials = [0u32, 1, 2, 0x7fff_ffff, 0x8000_0000, 0x8000_0001, 0xffff_ffff, 0xffff_fffe];
+        let mut cases = Vec::new();
+        for op in [Op::Add, Op::Sub, Op::RSub, Op::And, Op::AndNot, Op::Or, Op::Xor, Op::Mul] {
+            cases.push(Fast::Alu3 { d: 0, a: 1, b: 2, op });
+            cases.push(Fast::Alu3 { d: 1, a: 1, b: 1, op });
+            cases.push(Fast::Alu3I { d: 0, a: 1, v: 0x8000_0000, op });
+            cases.push(Fast::Alu3I { d: 0, a: 1, v: 1, op });
+            cases.push(Fast::Alu2 { d: 0, b: 2, op });
+            cases.push(Fast::Alu2I { d: 0, v: 0xffff_ffff, op });
+            for (rk, rv) in [(0u8, 2u32), (1, 0x2000_0000), (2, 2)] { cases.push(Fast::A4 { d: 1, s: 2, op, rk, rv }); }
+        }
+        for v in [0u32, 1, 0xffff_fffc, 0x8000_0000] { cases.push(Fast::AddRI { d: 0, s: 1, v }); }
+        for sub in [false, true] { cases.push(Fast::AddC { d: 0, a: 1, b: 2, sub }); cases.push(Fast::AddC { d: 1, a: 1, b: 1, sub }); }
+        let mut jit = Jit::new(false).unwrap();
+        for (j, fast) in cases.into_iter().enumerate() {
+            assert!(exact_flags(fast), "{fast:?}");
+            for round in 0..32 {
+                let mut bus = Memory::new(); let mut reference = Memory::new();
+                let mem = bus.jit_mem().unwrap();
+                let mut cpu = Cpu::new(0);
+                for r in &mut cpu.regs[..4] { *r = if rnd() % 2 == 0 { specials[rnd() as usize % specials.len()] } else { rnd() }; }
+                cpu.flags = rnd() & 0xf;
+                let mut expected = Cpu::new(0);
+                (expected.regs, expected.flags) = (cpu.regs, cpu.flags);
+                expected.exec_fast(&mut reference, fast, 2);
+                let b = BOp { careful: true, flags: true, ..op(fast) };
+                let code = hot(&mut jit, j * 32 + round, 0, &[b], &mem);
+                assert_eq!(unsafe { run(code, &mut cpu, &mut bus, &mem, 0, 1, false) }.0, 1, "{fast:?}");
+                assert_eq!((cpu.regs, cpu.flags), (expected.regs, expected.flags), "case {j} round {round}: {fast:?}");
             }
         }
     }

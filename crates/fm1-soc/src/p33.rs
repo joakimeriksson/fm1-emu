@@ -58,6 +58,9 @@ impl Default for P33 {
 
 impl P33 {
     pub const CON: u32 = 0x13e08;
+    /// (`Soc::jit_mmio`) where CON and DAT lie in the struct
+    pub(crate) const OFF_CON: usize = std::mem::offset_of!(P33, con);
+    pub(crate) const OFF_DAT: usize = std::mem::offset_of!(P33, dat);
     pub const DAT: u32 = 0x13e0c;
     pub const RST_SRC: u16 = 0x12;
     pub const WDT_CON: u16 = 0x80;
@@ -72,6 +75,20 @@ impl P33 {
         match con & 15 {
             t @ 0..=9 => 1 << t,
             t => 1000 << (t - 10),
+        }
+    }
+
+    /// (`Soc::jit_p33`) the fields' offsets (`p33` left 0 for the Soc to fill)
+    pub(crate) fn layout() -> crate::JitP33 {
+        let o = |x: usize| x as u32;
+        crate::JitP33 {
+            p33: 0,
+            con: o(std::mem::offset_of!(P33, con)),
+            dat: o(std::mem::offset_of!(P33, dat)),
+            step: o(std::mem::offset_of!(P33, step)),
+            cmd: o(std::mem::offset_of!(P33, cmd)),
+            addr: o(std::mem::offset_of!(P33, addr)),
+            regs: o(std::mem::offset_of!(P33, regs)),
         }
     }
 

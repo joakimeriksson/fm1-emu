@@ -71,6 +71,57 @@ impl Asm {
         self.code
     }
 
+    /// Is word w an unconditional way on elsewhere (`b`, `br`, `ret`): code after it is not run
+    /// by falling through?
+    fn ends_flow(w: u32) -> bool {
+        w & 0xfc00_0000 == 0x1400_0000 || w & 0xffff_fc1f == 0xd61f_0000 || w & 0xffff_fc1f == 0xd65f_0000
+    }
+    /// The two streams `finish_split` lays out, in words: hot (the code from `body` to `cold`,
+    /// and a branch on to `cold` if it could fall through there), cold (the code before
+    /// `body`, a branch to `body`, then the code from `cold` on).
+    pub fn split_lens(&self, body: usize, cold: usize) -> (usize, usize) {
+        let tail = !Self::ends_flow(self.code[cold - 1]) as usize;
+        (cold - body + tail, body + 1 + self.code.len() - cold)
+    }
+    /// Resolve the code for a split layout (`split_lens`): the hot stream placed at byte address
+    /// `hot`, the cold one at `cold_at`. None: a branch out of reach, or a literal pool (which
+    /// this layout does not place).
+    pub fn finish_split(&self, body: usize, cold: usize, hot: u64, cold_at: u64) -> Option<(Vec<u32>, Vec<u32>)> {
+        if !self.pool.is_empty() || body == 0 || cold <= body || cold >= self.code.len() {
+            return None;
+        }
+        let (hl, _) = self.split_lens(body, cold);
+        let addr = |pos: usize| -> i64 {
+            if pos < body { cold_at as i64 + 4 * pos as i64 }
+            else if pos < cold { hot as i64 + 4 * (pos - body) as i64 }
+            else { cold_at as i64 + 4 * (body + 1 + pos - cold) as i64 }
+        };
+        let mut h: Vec<u32> = self.code[body..cold].to_vec();
+        let mut c: Vec<u32> = self.code[..body].to_vec();
+        let b26 = |from: i64, to: i64| -> Option<u32> {
+            let off = (to - from) / 4;
+            (-(1 << 25)..(1 << 25)).contains(&off).then_some(0x1400_0000 | (off as u32) & 0x03ff_ffff)
+        };
+        // the prologue goes on into the body
+        c.push(b26(cold_at as i64 + 4 * body as i64, hot as i64)?);
+        if hl > cold - body {
+            h.push(b26(hot as i64 + 4 * (cold - body) as i64, addr(cold))?);
+        }
+        c.extend_from_slice(&self.code[cold..]);
+        for &(at, l, ref kind) in &self.fixups {
+            let target = self.labels[l].expect("unbound label");
+            let off = (addr(target) - addr(at)) / 4;
+            let w = if at < body { &mut c[at] } else if at < cold { &mut h[at - body] } else { &mut c[body + 1 + at - cold] };
+            match kind {
+                Fix::B26 => { if !(-(1 << 25)..(1 << 25)).contains(&off) { return None; } *w |= (off as u32) & 0x03ff_ffff; }
+                Fix::B19 => { if !(-(1 << 18)..(1 << 18)).contains(&off) { return None; } *w |= ((off as u32) & 0x7ffff) << 5; }
+                Fix::B14 => { if !(-(1 << 13)..(1 << 13)).contains(&off) { return None; } *w |= ((off as u32) & 0x3fff) << 5; }
+                Fix::Adr21 => { let b = off * 4; if !(-(1 << 20)..(1 << 20)).contains(&b) { return None; } let b = b as u32; *w |= (b & 3) << 29 | ((b >> 2) & 0x7ffff) << 5; }
+            }
+        }
+        Some((h, c))
+    }
+
     // ---------------------------------------------------------------- moves and immediates
     pub fn movz(&mut self, rd: Reg, imm16: u32, shift: u32) { self.e(0x5280_0000 | (shift / 16) << 21 | (imm16 & 0xffff) << 5 | rd); }
     pub fn movk(&mut self, rd: Reg, imm16: u32, shift: u32) { self.e(0x7280_0000 | (shift / 16) << 21 | (imm16 & 0xffff) << 5 | rd); }
@@ -86,9 +137,10 @@ impl Asm {
     }
     /// `ldr xd, =imm`: a 64-bit constant from the literal pool (one instruction; `mov64` is four).
     pub fn ldr_lit_x(&mut self, rd: Reg, imm: u64) {
-        let i = self.pool.iter().position(|&v| v == imm).unwrap_or_else(|| { self.pool.push(imm); self.pool.len() - 1 });
-        self.pool_refs.push((self.code.len(), i));
-        self.e(0x5800_0000 | rd);
+        // built in the register: a literal load reads the code page through the data cache,
+        // where it is rarely found (on the Brick's Cortex-A53 the RAM guard's literal was 8%
+        // of compiled code's time)
+        self.mov64(rd, imm);
     }
     /// 64-bit immediate (addresses).
     pub fn mov64(&mut self, rd: Reg, imm: u64) {
@@ -115,6 +167,12 @@ impl Asm {
     pub fn subs_imm(&mut self, rd: Reg, rn: Reg, imm: u32) { debug_assert!(imm < 4096); self.e(0x7100_0000 | imm << 10 | rn << 5 | rd); }
     pub fn add_imm_x(&mut self, rd: Reg, rn: Reg, imm: u32) { debug_assert!(imm < 4096); self.e(0x9100_0000 | imm << 10 | rn << 5 | rd); }
     pub fn cmp_imm(&mut self, rn: Reg, imm: u32) { self.subs_imm(ZR, rn, imm); }
+    /// w(rd) = w(rn) - (imm << 12)
+    pub fn sub_imm_lsl12(&mut self, rd: Reg, rn: Reg, imm: u32) { debug_assert!(imm < 4096); self.e(0x5140_0000 | imm << 10 | rn << 5 | rd); }
+    /// flags for w(rn) - (imm << 12)
+    pub fn cmp_imm_lsl12(&mut self, rn: Reg, imm: u32) { debug_assert!(imm < 4096); self.e(0x7140_0000 | imm << 10 | rn << 5 | ZR); }
+    /// flags for w(rn) + imm (adds wzr): `cmp rn, #-imm`
+    pub fn cmn_imm(&mut self, rn: Reg, imm: u32) { debug_assert!(imm < 4096); self.e(0x3100_0000 | imm << 10 | rn << 5 | ZR); }
     /// add/sub with a 32-bit immediate of any size (may use a scratch register).
     pub fn add_imm32(&mut self, rd: Reg, rn: Reg, imm: u32, scratch: Reg) {
         if imm < 4096 { self.add_imm(rd, rn, imm); }
@@ -129,8 +187,17 @@ impl Asm {
     pub fn eor_lsr(&mut self, rd: Reg, rn: Reg, rm: Reg, sh: u32) { self.e(0x4a40_0000 | rm << 16 | sh << 10 | rn << 5 | rd); }
     pub fn sub(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.e(0x4b00_0000 | rm << 16 | rn << 5 | rd); }
     pub fn sub_lsl(&mut self, rd: Reg, rn: Reg, rm: Reg, sh: u32) { self.e(0x4b00_0000 | rm << 16 | sh << 10 | rn << 5 | rd); }
+    pub fn adds(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.e(0x2b00_0000 | rm << 16 | rn << 5 | rd); }
+    pub fn adcs(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.e(0x3a00_0000 | rm << 16 | rn << 5 | rd); }
+    pub fn sbcs(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.e(0x7a00_0000 | rm << 16 | rn << 5 | rd); }
+    /// x(rt) = NZCV (bits 28-31)
+    pub fn mrs_nzcv(&mut self, rt: Reg) { self.e(0xd53b_4200 | rt); }
+    /// NZCV = x(rt) (bits 28-31)
+    pub fn msr_nzcv(&mut self, rt: Reg) { self.e(0xd51b_4200 | rt); }
     pub fn subs(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.e(0x6b00_0000 | rm << 16 | rn << 5 | rd); }
     pub fn cmp(&mut self, rn: Reg, rm: Reg) { self.subs(ZR, rn, rm); }
+    pub fn adds_x(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.e(0xab00_0000 | rm << 16 | rn << 5 | rd); }
+    pub fn subs_x(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.e(0xeb00_0000 | rm << 16 | rn << 5 | rd); }
     pub fn cmp_x(&mut self, rn: Reg, rm: Reg) { self.e(0xeb00_0000 | rm << 16 | rn << 5 | ZR); }
     pub fn neg(&mut self, rd: Reg, rm: Reg) { self.sub(rd, ZR, rm); }
     pub fn mvn(&mut self, rd: Reg, rm: Reg) { self.e(0x2a20_03e0 | rm << 16 | rd); }
@@ -153,6 +220,11 @@ impl Asm {
         debug_assert!((1..=31).contains(&ones) && ones + shift <= 32);
         self.e(0x1200_0000 | ((32 - shift) & 31) << 16 | (ones - 1) << 10 | rn << 5 | rd);
     }
+    /// `eor` with a contiguous mask `((1 << ones) - 1) << shift` (32-bit).
+    pub fn eor_mask(&mut self, rd: Reg, rn: Reg, ones: u32, shift: u32) {
+        debug_assert!((1..=31).contains(&ones) && ones + shift <= 32);
+        self.e(0x5200_0000 | ((32 - shift) & 31) << 16 | (ones - 1) << 10 | rn << 5 | rd);
+    }
     pub fn tst_mask(&mut self, rn: Reg, ones: u32, shift: u32) {
         debug_assert!((1..=31).contains(&ones) && ones + shift <= 32);
         self.e(0x7200_0000 | ((32 - shift) & 31) << 16 | (ones - 1) << 10 | rn << 5 | ZR);
@@ -163,6 +235,14 @@ impl Asm {
     pub fn lsr_imm_x(&mut self, rd: Reg, rn: Reg, sh: u32) { self.e(0xd340_0000 | sh << 16 | 63 << 10 | rn << 5 | rd); }
     pub fn asr_imm_x(&mut self, rd: Reg, rn: Reg, sh: u32) { self.e(0x9340_0000 | sh << 16 | 63 << 10 | rn << 5 | rd); }
     pub fn lsl_imm_x(&mut self, rd: Reg, rn: Reg, sh: u32) { self.e(0xd340_0000 | ((64 - sh) & 63) << 16 | (63 - sh) << 10 | rn << 5 | rd); }
+    /// x(rd) = x(rn) | 1 << 32
+    pub fn orr_bit32_x(&mut self, rd: Reg, rn: Reg) { self.e(0xb240_0000 | 32 << 16 | rn << 5 | rd); }
+    /// flags for x(rn) - (x(rm) >> 32)
+    pub fn cmp_x_lsr32(&mut self, rn: Reg, rm: Reg) { self.e(0xeb40_0000 | rm << 16 | 32 << 10 | rn << 5 | 31); }
+    /// x(rd) = x(rn) | x(rm) << sh
+    pub fn orr_x_lsl(&mut self, rd: Reg, rn: Reg, rm: Reg, sh: u32) { self.e(0xaa00_0000 | rm << 16 | sh << 10 | rn << 5 | rd); }
+    /// w(rd) bits lsb..lsb+width = w(rn)'s low bits, the rest kept
+    pub fn bfi(&mut self, rd: Reg, rn: Reg, lsb: u32, width: u32) { self.e(0x3300_0000 | ((32 - lsb) & 31) << 16 | (width - 1) << 10 | rn << 5 | rd); }
     pub fn ubfx(&mut self, rd: Reg, rn: Reg, lsb: u32, width: u32) { self.e(0x5300_0000 | lsb << 16 | (lsb + width - 1) << 10 | rn << 5 | rd); }
     pub fn sbfx(&mut self, rd: Reg, rn: Reg, lsb: u32, width: u32) { self.e(0x1300_0000 | lsb << 16 | (lsb + width - 1) << 10 | rn << 5 | rd); }
     pub fn sxth(&mut self, rd: Reg, rn: Reg) { self.sbfx(rd, rn, 0, 16); }
@@ -170,7 +250,16 @@ impl Asm {
     pub fn lslv(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.e(0x1ac0_2000 | rm << 16 | rn << 5 | rd); }
     pub fn lsrv(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.e(0x1ac0_2400 | rm << 16 | rn << 5 | rd); }
     pub fn asrv(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.e(0x1ac0_2800 | rm << 16 | rn << 5 | rd); }
+    pub fn lslv_x(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.e(0x9ac0_2000 | rm << 16 | rn << 5 | rd); }
+    pub fn asrv_x(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.e(0x9ac0_2800 | rm << 16 | rn << 5 | rd); }
+    pub fn csel_x(&mut self, rd: Reg, rn: Reg, rm: Reg, c: Cond) { self.e(0x9a80_0000 | rm << 16 | (c as u32) << 12 | rn << 5 | rd); }
     pub fn lsrv_x(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.e(0x9ac0_2400 | rm << 16 | rn << 5 | rd); }
+    /// 64-bit forms for TIMER4's count computed inline: xd = xn * xm, xd = xn / xm,
+    /// xd = xa - xn * xm, and `ldrb wt, [xn, #off]`
+    pub fn mul_x(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.e(0x9b00_7c00 | rm << 16 | rn << 5 | rd); }
+    pub fn udiv_x(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.e(0x9ac0_0800 | rm << 16 | rn << 5 | rd); }
+    pub fn msub_x(&mut self, rd: Reg, rn: Reg, rm: Reg, ra: Reg) { self.e(0x9b00_8000 | rm << 16 | ra << 10 | rn << 5 | rd); }
+    pub fn ldrb(&mut self, rt: Reg, rn: Reg, off: u32) { debug_assert!(off < 4096); self.e(0x3940_0000 | off << 10 | rn << 5 | rt); }
     pub fn mul(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.e(0x1b00_7c00 | rm << 16 | rn << 5 | rd); }
     pub fn umull(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.e(0x9ba0_7c00 | rm << 16 | rn << 5 | rd); }
     pub fn smull(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.e(0x9b20_7c00 | rm << 16 | rn << 5 | rd); }
@@ -192,6 +281,8 @@ impl Asm {
     /// `str wt, [xn, wm, uxtw #2]`
     pub fn str_idx(&mut self, rt: Reg, rn: Reg, wm: Reg) { self.e(0xb820_0800 | wm << 16 | 0b010 << 13 | 1 << 12 | rn << 5 | rt); }
     /// Byte-offset register forms `[xn, wm, uxtw]` (no scaling): loads zero-extend, `ldrsh`/`ldrsb` sign-extend to 32 bits.
+    /// x(rt) = [x(rn) + uxtw(w(rm))], 64 bits
+    pub fn ldr_xu(&mut self, rt: Reg, rn: Reg, wm: Reg) { self.e(0xf860_4800 | wm << 16 | rn << 5 | rt); }
     pub fn ldr_u(&mut self, rt: Reg, rn: Reg, wm: Reg) { self.e(0xb860_4800 | wm << 16 | rn << 5 | rt); }
     pub fn ldrh_u(&mut self, rt: Reg, rn: Reg, wm: Reg) { self.e(0x7860_4800 | wm << 16 | rn << 5 | rt); }
     pub fn ldrb_u(&mut self, rt: Reg, rn: Reg, wm: Reg) { self.e(0x3860_4800 | wm << 16 | rn << 5 | rt); }

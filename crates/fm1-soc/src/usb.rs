@@ -326,6 +326,11 @@ impl Usb {
         )
     }
 
+    /// Where compiled code finds `cable` (bool) and `con1` (u32), from the Usb.
+    pub(crate) fn layout() -> (u32, u32) {
+        (std::mem::offset_of!(Usb, cable) as u32, std::mem::offset_of!(Usb, con1) as u32)
+    }
+
     /// CON0's pending flags and CON1's done bit can change as USB runs.
     pub fn pure(&self, addr: u32) -> bool {
         !self.cable || !matches!(addr - USB_LO, 0 | 4)
