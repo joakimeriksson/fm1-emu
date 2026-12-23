@@ -1162,6 +1162,9 @@ impl Bus for Soc {
     fn service(&mut self) {
         self.periph.next_due = 0;
     }
+    fn pending_prio(&self) -> Option<Option<u8>> {
+        Some(if self.periph.any_pending() { self.pending_irq().map(|(_, p)| p) } else { None })
+    }
 
     /// A word an FM-1 raises the illegal-instruction exception on (fm1-isa's `illegal` classes:
     /// pi32v2-isa hw/fm1-2026-11-15-excprobe, group 14): EMU_MSG bit 1 and the CPU exception, as

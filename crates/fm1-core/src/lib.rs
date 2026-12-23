@@ -109,6 +109,11 @@ pub trait Bus {
     /// Interrupts may have just been unmasked (`sti`, `icfg = R`): with one pending, the run
     /// loop must look before the next instruction, as it does after a slow-path instruction.
     fn irq_window(&mut self) {}
+    /// For `Cpu::irq_window_if`: the priority of the highest interrupt pending for this core
+    /// (Some(None): none pending); None: not known, so every window is opened.
+    fn pending_prio(&self) -> Option<Option<u8>> {
+        None
+    }
     /// The run loop must look before the next instruction, as it does after an instruction off
     /// the micro-op paths: `rti` (the SoC keeps "in an ISR" for its idle skipping, updated there).
     fn service(&mut self) {}
@@ -543,6 +548,22 @@ impl Cpu {
             no_ram_blocks: std::env::var_os("FM1_NO_RAM_BLOCKS").is_some(),
             ..Default::default()
         }
+    }
+
+    /// `bus.irq_window()`, unless no pending interrupt could be taken now anyway (none pending,
+    /// or one at or below the level in progress, or masked): the run loop would look and do
+    /// nothing. Inside a rep block, a then-part or a pair the window always opens, as before.
+    #[inline]
+    fn irq_window_if<B: Bus>(&self, bus: &mut B) {
+        let transient = self.rep_end != 0 || !self.pred_skips.is_empty() || self.pair_pending.is_some() || self.hold_irq != 0;
+        if !transient {
+            match bus.pending_prio() {
+                Some(None) => return,
+                Some(Some(p)) if !self.irq_ready(p) => return,
+                _ => {}
+            }
+        }
+        bus.irq_window();
     }
 
     /// Would an interrupt of priority `prio` be taken now? Only between
@@ -1808,13 +1829,54 @@ impl Cpu {
         let active = self.irq_levels.iter().fold(0u32, |m, &p| m | 1 << p);
         (self.sreg_store[0] & !0x2ff) | active | if self.ie { 0x200 } else { 0 }
     }
+    /// `psr` as read: the flags in its low four bits
+    #[inline]
+    fn psr(&self) -> u32 {
+        (self.sreg_store[5] & !0xf) | self.flags
+    }
+    /// `SREG_LIST[i]` as `sreg_get_named` reads it, by index (the push and pop of special
+    /// registers in ISR wrappers, without a name to match)
+    #[inline]
+    fn sreg_get_idx(&self, i: usize) -> u32 {
+        match i {
+            0 => self.get_ssp(),
+            1 => self.get_usp(),
+            2 => self.icfg(),
+            3 => self.psr(),
+            4 => self.sreg_store[6],
+            5 => self.rets,
+            6 => self.sreg_store[2],
+            7 => self.sreg_store[3],
+            8 => self.sreg_store[1],
+            _ => self.sp,
+        }
+    }
+    /// `SREG_LIST[i]` written as `set_sreg_named` writes it, by index
+    #[inline]
+    fn set_sreg_idx(&mut self, i: usize, v: u32) {
+        match i {
+            0 => self.set_ssp(v),
+            1 => self.set_usp(v),
+            2 => self.set_icfg(v),
+            3 => {
+                self.flags = v & 0xf;
+                self.sreg_store[5] = v;
+            }
+            4 => self.sreg_store[6] = v,
+            5 => self.rets = v & RETS_MASK,
+            6 => self.sreg_store[2] = v,
+            7 => self.sreg_store[3] = v,
+            8 => self.sreg_store[1] = v,
+            _ => self.sp = v,
+        }
+    }
     fn sregs(&self, n: &str) -> u32 {
         if n == "cnum" {
             self.core_id
         } else if n == "icfg" {
             self.icfg()
         } else if n == "psr" {
-            (self.sreg_store[5] & !0xf) | self.flags
+            self.psr()
         } else {
             self.sreg_store[Self::sreg_index(n)]
         }
@@ -2143,7 +2205,7 @@ impl Cpu {
             Fast::SetIe { on } => {
                 self.ie = on;
                 if on {
-                    bus.irq_window();
+                    self.irq_window_if(bus);
                 }
             }
             Fast::PushRegs { mask } => {
@@ -2166,9 +2228,9 @@ impl Cpu {
                 if mask & SREG_RETI != 0 {
                     self.nest_ok = true;
                 }
-                for (i, name) in SREG_LIST.iter().enumerate() {
+                for i in 0..SREG_LIST.len() {
                     if mask >> i & 1 != 0 {
-                        let val = sreg_get_named(self, name);
+                        let val = self.sreg_get_idx(i);
                         self.sp = self.sp.wrapping_sub(4);
                         bus.write32(self.sp, val);
                     }
@@ -2178,20 +2240,20 @@ impl Cpu {
                     self.flags = 0;
                 }
                 // (nesting may have opened: the run loop looks, as it did after the slow path)
-                bus.irq_window();
+                self.irq_window_if(bus);
             }
             Fast::PopSregs { mask } => {
                 if mask & SREG_RETI != 0 {
                     self.nest_ok = false;
                 }
-                for (i, name) in SREG_LIST.iter().enumerate().rev() {
+                for i in (0..SREG_LIST.len()).rev() {
                     if mask >> i & 1 != 0 {
                         let val = bus.read32(self.sp);
                         self.sp = self.sp.wrapping_add(4);
-                        self.set_sreg_named(name, val);
+                        self.set_sreg_idx(i, val);
                     }
                 }
-                bus.irq_window();
+                self.irq_window_if(bus);
             }
             Fast::Rti => {
                 // back to the mode the interrupt came from; with none in progress, user mode
@@ -2218,7 +2280,7 @@ impl Cpu {
             Fast::IcfgRd { d } => self.regs[(d & 15) as usize] = self.icfg(),
             Fast::IcfgWr { s } => {
                 self.set_icfg(self.regs[(s & 15) as usize]);
-                bus.irq_window();
+                self.irq_window_if(bus);
             }
             Fast::BlockMove { base, mask, store, post, down } => {
                 let base = (base & 15) as usize;
@@ -5077,6 +5139,55 @@ mod tests {
         assert!(seen.keys().any(|s| s.starts_with("[--sp] = {psr")), "a special-register push: {seen:?}");
         assert!(seen.keys().any(|s| s.ends_with("} = [sp++]") && s.contains("reti")), "a special-register pop: {seen:?}");
     }
+    /// `irq_window_if` opens the window only when the pending interrupt could be taken now,
+    /// and always inside a construct; a bus that does not know (`pending_prio` None) gets every one.
+    #[test]
+    fn the_interrupt_window_opens_only_for_an_interrupt_that_can_be_taken() {
+        struct W { pending: Option<Option<u8>>, opened: u32 }
+        impl Bus for W {
+            fn read8(&mut self, _: u32) -> u8 { 0 }
+            fn read16(&mut self, _: u32) -> u16 { 0 }
+            fn read32(&mut self, _: u32) -> u32 { 0 }
+            fn write8(&mut self, _: u32, _: u8) {}
+            fn write16(&mut self, _: u32, _: u16) {}
+            fn write32(&mut self, _: u32, _: u32) {}
+            fn irq_window(&mut self) { self.opened += 1 }
+            fn pending_prio(&self) -> Option<Option<u8>> { self.pending }
+        }
+        let mut cpu = Cpu::new(0);
+        cpu.ie = true;
+        cpu.sreg_store[0] |= 0x100;
+        let opens = |cpu: &Cpu, pending: Option<Option<u8>>| {
+            let mut w = W { pending, opened: 0 };
+            cpu.irq_window_if(&mut w);
+            w.opened == 1
+        };
+        assert!(!opens(&cpu, Some(None)), "nothing pending");
+        assert!(opens(&cpu, None), "not known");
+        let p = (0..8).find(|&p| cpu.irq_ready(p)).expect("a priority that is taken");
+        assert!(opens(&cpu, Some(Some(p))), "one that is taken now");
+        cpu.ie = false;
+        assert!(!opens(&cpu, Some(Some(p))), "masked");
+        cpu.rep_end = 0x100;
+        assert!(opens(&cpu, Some(None)), "inside a rep block: as before");
+    }
+
+    /// The special registers pushed and popped by index read and write as by name.
+    #[test]
+    fn special_registers_by_index_are_the_named_ones() {
+        for (i, name) in SREG_LIST.iter().enumerate() {
+            for v in [0u32, 0xffff_ffff, 0x1234_5679, 0x8000_0203] {
+                let (mut a, mut b) = (Cpu::new(0), Cpu::new(0));
+                a.set_sreg_named(name, v);
+                b.set_sreg_idx(i, v);
+                for (j, other) in SREG_LIST.iter().enumerate() {
+                    assert_eq!(sreg_get_named(&a, other), b.sreg_get_idx(j), "{name} = {v:#x}, then {other}");
+                }
+                assert_eq!((a.flags, a.ie), (b.flags, b.ie), "{name} = {v:#x}");
+            }
+        }
+    }
+
     struct FlatRam {
         mem: Vec<u8>,
     }
