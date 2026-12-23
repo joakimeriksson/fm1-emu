@@ -307,6 +307,12 @@ pub struct Soc {
     /// in one go (an idle skip of more than 4.4 ms at 240 MHz), is dropped when the run used all
     /// 2^20. A run statistic, as `Periph::skipped`: a chip reset keeps it.
     pub core1_dropped: u64,
+    /// How many times core 1's next run may probe again from mid-run (`machine::run_cpu1_in`):
+    /// all of `core1_rearms` after a run where one found the idle loop, a quarter fewer after a
+    /// run where all of them found nothing, and at 0 one try every `REARM_RETRY` runs
+    /// (`core1_rearm_wait` counts them). Only the probes' cost depends on it: they are exact.
+    pub(crate) core1_rearm: u32,
+    pub(crate) core1_rearm_wait: u32,
     /// FM1_TPROF: flash cache misses by (core << 32 | line address)
     pub miss_hist: Option<Box<std::collections::HashMap<u64, u64>>>,
     /// Overlay RAM (second bank, 0x04000000), written by the app CRT.
@@ -546,6 +552,8 @@ impl Soc {
             core1_ticks: 0,
             core1_debt: 0,
             core1_dropped: 0,
+            core1_rearm: crate::machine::core1_rearms(),
+            core1_rearm_wait: 0,
             miss_hist: None,
             ticks: 0,
             periph: Periph::default(),
