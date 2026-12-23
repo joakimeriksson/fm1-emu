@@ -410,7 +410,7 @@ impl PlainState {
     }
 }
 
-/// The decoded-instruction cache (`Cpu::fetch_at`) and the block map (`Cpu::block_at`) are
+/// The decoded-instruction cache (`Cpu::fetch_at`) is
 /// direct-mapped on the halfword index: 256K lines cover 512 KiB of XIP code without aliasing
 /// (Felucca's image is 441 KiB; 64K lines re-decoded ~1M times per 6 s). Code below the XIP window
 /// (RAM: ISRs, flash drivers, a firmware's hot loop) has 64K lines of its own after them, so a
@@ -420,6 +420,21 @@ impl PlainState {
 const ICACHE_BITS: u32 = 18;
 const ICACHE_RAM_BITS: u32 = 16;
 const ICACHE_LINES: usize = (1 << ICACHE_BITS) + (1 << ICACHE_RAM_BITS);
+/// The block map has lines enough for all of both: 1 MiB of XIP, and 512 KiB of RAM. Two blocks on
+/// one line evict each other, each time to be built anew and never stay long enough to be
+/// compiled: two of Melodee's routines in RAM lie 256 KiB apart, a tenth of its time.
+const BMAP_BITS: u32 = 19;
+const BMAP_RAM_BITS: u32 = 18;
+const BMAP_LINES: usize = (1 << BMAP_BITS) + (1 << BMAP_RAM_BITS);
+
+#[inline(always)]
+fn bmap_slot(pc: u32) -> usize {
+    if pc < 0x0200_0000 {
+        (1 << BMAP_BITS) + ((pc >> 1) & ((1 << BMAP_RAM_BITS) - 1)) as usize
+    } else {
+        ((pc >> 1) & ((1 << BMAP_BITS) - 1)) as usize
+    }
+}
 
 #[inline(always)]
 fn icache_slot(pc: u32) -> usize {
@@ -799,6 +814,33 @@ impl Cpu {
                 }
             }
             let limit = if stretch { bound } else { budget };
+            // at the start of a rep loop's body: the loop compiled whole (`Jit::rep_entry`), as
+            // many laps as fit; it leaves at a lap's start, inside one (a tick due), or done
+            #[cfg(native_jit)]
+            if careful && self.rep_end != 0 && pc == self.rep_start && self.jit_on && !outside && self.rep_reg.is_none() && self.only_construct() {
+                if let Some(mem) = jit_mem {
+                    let end = self.rep_end;
+                    let code = self.jit.as_mut().and_then(|j| j.rep_entry::<B>(id, &self.bops[start as usize..(start + len) as usize], &self.swaps, pc, end, &mem));
+                    if let Some(code) = code {
+                        let extra = if n == 0 { 0 } else { 1 };
+                        sync!();
+                        // SAFETY: code was compiled for this bus type and memory map
+                        let (k, _, _) = unsafe { jit::run(code, self, bus, &mem, extra, limit - n, true) };
+                        if self.profile { self.jit_entries += 1; self.jit_insns += k as u64; }
+                        if k > 0 {
+                            n += k;
+                            pc = self.pc;
+                            careful = self.rep_end != 0 || self.hold_irq != 0;
+                            if self.rep_end == 0 && bus.irq_pending() {
+                                // (as the careful path stops when its last lap ends the loop)
+                                self.insn_count += (n - synced) as u64;
+                                return Ok((n, false));
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
             // (careful: inside a then-part or a rep loop with nothing else in progress, where a
             // compiled prefix that cannot reach the construct's end still runs: `prefix_inside`)
             #[cfg(native_jit)]
@@ -907,6 +949,35 @@ impl Cpu {
                     }
                 }
             }
+            // (a rep loop's body, as the native JIT above)
+            #[cfg(target_arch = "wasm32")]
+            if careful && self.rep_end != 0 && pc == self.rep_start && self.jit_on && !outside && self.rep_reg.is_none()
+                && self.pred_skips.is_empty() && self.pair_pending.is_none() && self.hold_irq == 0 {
+                if let Some(mem) = jit_mem {
+                    let (end, ver, profile) = (self.rep_end, bus.code_writes().unwrap_or(u64::MAX), self.profile);
+                    let code = self.wjit.as_mut().and_then(|j| j.rep_entry::<B>(id, &self.bops[start as usize..(start + len) as usize], &self.swaps, pc, end, &mem, ver, profile));
+                    if let Some((f, r)) = code {
+                        if self.wasm_region_ok(bus, r) {
+                            let extra = if n == 0 { 0 } else { 1 };
+                            sync!();
+                            // SAFETY: code was compiled for this bus type and memory map
+                            let (k, _) = unsafe { jit_wasm::run(f, 0, self, bus, extra, limit - n, false) };
+                            if self.profile { self.jit_entries += 1; self.jit_insns += k as u64; }
+                            if k > 0 {
+                                n += k;
+                                pc = self.pc;
+                                careful = self.rep_end != 0 || self.hold_irq != 0;
+                                interpreted = true;
+                                if self.rep_end == 0 && bus.irq_pending() {
+                                    self.insn_count += (n - synced) as u64;
+                                    return Ok((n, false));
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
             #[cfg(target_arch = "wasm32")]
             if self.jit_on && !outside && !careful {
                 if let Some(mem) = jit_mem {
@@ -932,7 +1003,7 @@ impl Cpu {
                             let ver = bus.code_writes().unwrap_or(u64::MAX);
                             // (profiling as the core is now: core 1 gets the flag after its release)
                             let profile = self.profile;
-                            let ok = !region.is_empty() && self.wjit.as_mut().is_some_and(|j| j.install::<B>(&region, &mem, ver, profile));
+                            let ok = !region.is_empty() && self.wjit.as_mut().is_some_and(|j| j.install::<B>(&region, &self.swaps, &mem, ver, profile));
                             if !ok {
                                 if let Some(j) = self.wjit.as_mut() {
                                     j.refuse(id);
@@ -951,8 +1022,11 @@ impl Cpu {
                         // the instruction: each block of the region runs only while it fits
                         let open = stretch && whole && self.wjit.as_ref().is_some_and(|j| j.stops);
                         let cap = if open { budget - n } else { limit - n };
+                        // (on from region to region: not where a stretch's call ends inside one, and
+                        // not for RAM blocks that only `block_at` can check)
+                        let chain = !self.no_ram_blocks && (open || !stretch);
                         // SAFETY: code was compiled for this bus type and memory map
-                        let k = unsafe { jit_wasm::run(code, at, self, bus, extra, cap) };
+                        let (k, stop) = unsafe { jit_wasm::run(code, at, self, bus, extra, cap, chain) };
                         if self.profile { self.jit_entries += 1; self.jit_insns += k as u64; }
                         if k > 0 {
                             n += k;
@@ -965,30 +1039,14 @@ impl Cpu {
                                 interpreted = true;
                             }
                             pc = self.pc;
+                            if stop {
+                                // a swapped pair ended with an interrupt pending (`exec_careful_op`)
+                                self.insn_count += (n - synced) as u64;
+                                return Ok((n, false));
+                            }
                             // (it left between the two instructions of a glued pair, or inside an
                             // if-else block's then-part)
                             careful = self.hold_irq != 0 || !self.pred_skips.is_empty();
-                            // straight on to the region at pc when its own check is all that is
-                            // left of the way round this loop (`block_at` is pure, and what it
-                            // checks of a RAM block `wasm_region_ok` checks of all the region's);
-                            // not in a stretch, whose calls the loop above bounds. A region that
-                            // does not fit (k = 0) or was dropped: round the loop, as ever
-                            while !stretch && !careful && n < limit && !self.no_ram_blocks && !bus.next_tick_due() {
-                                let Some((f, at, r)) = self.wjit.as_ref().and_then(|j| j.cached(pc)) else { break };
-                                if !self.wasm_region_ok(bus, r) {
-                                    break;
-                                }
-                                sync!();
-                                // SAFETY: as above; n > 0: the first instruction's tick is due
-                                let k = unsafe { jit_wasm::run(f, at, self, bus, 1, limit - n) };
-                                if self.profile { self.jit_entries += 1; self.jit_insns += k as u64; }
-                                if k == 0 {
-                                    break;
-                                }
-                                n += k;
-                                pc = self.pc;
-                                careful = self.hold_irq != 0 || !self.pred_skips.is_empty();
-                            }
                             continue;
                         }
                     }
@@ -1228,7 +1286,7 @@ impl Cpu {
             return Ok(None);
         }
         if !self.bmap.is_empty() {
-            let id = self.bmap[icache_slot(pc)];
+            let id = self.bmap[bmap_slot(pc)];
             if id != 0 {
                 let (bpc, start, len) = self.blocks[id as usize - 1].location();
                 if bpc == pc && (xip || self.ram_block_ok(bus, id as usize - 1)) {
@@ -1244,7 +1302,8 @@ impl Cpu {
     /// count of code-word writes is the one they were last found current at; else each is checked
     /// (`ram_block_ok`), and a region with one that changed is dropped.
     #[cfg(target_arch = "wasm32")]
-    fn wasm_region_ok<B: Bus>(&mut self, bus: &mut B, r: u32) -> bool {
+    #[inline]
+    pub(crate) fn wasm_region_ok<B: Bus>(&mut self, bus: &mut B, r: u32) -> bool {
         let Some(j) = self.wjit.as_ref() else { return false };
         let (ids, ver) = &j.rinfo[r as usize];
         if ids.is_empty() {
@@ -1291,7 +1350,11 @@ impl Cpu {
                 continue;
             }
             let all = &self.bops[start as usize..(start + len) as usize];
-            let mut ops: Vec<BOp> = all.iter().take_while(|o| !o.careful).copied().collect();
+            let mut ops: Vec<BOp> = all.iter().take_while(|o| match o.fast {
+                // (a swapped pair joins unless its second instruction jumps, as in jit.rs)
+                Fast::Swap { idx } => !self.swaps[idx as usize].1.may_jump(),
+                _ => !o.careful,
+            }).copied().collect();
             let (all_len, tail) = (all.len(), all.get(ops.len()).copied());
             // an if-else block at the end, its then-part plain: compiled with the then-part in
             // tow (`jit_wasm`'s IfBlk), going on at the else part or past it
@@ -1412,7 +1475,7 @@ impl Cpu {
         if self.bmap.is_empty() || (!ram_tracked && !(0x0200_0000..0x0400_0000).contains(&pc)) {
             return None;
         }
-        let id = self.bmap[icache_slot(pc)];
+        let id = self.bmap[bmap_slot(pc)];
         if id == 0 || self.blocks[id as usize - 1].pc != pc {
             return None;
         }
@@ -1422,7 +1485,7 @@ impl Cpu {
     #[inline(never)]
     fn build_block<B: Bus>(&mut self, bus: &mut B, pc: u32) -> Result<Option<(usize, u32, u32)>, CoreError> {
         if self.bmap.is_empty() {
-            self.bmap = vec![0; ICACHE_LINES];
+            self.bmap = vec![0; BMAP_LINES];
         }
         if self.bops.len() > 1 << 22 {
             // (cannot happen for one image, but never grow without bound)
@@ -1453,25 +1516,27 @@ impl Cpu {
             let slot = self.fetch_at(bus, p)?;
             let l = self.icache[slot];
             let Some(f) = l.fast else { break };
-            let mut op = BOp { fast: f, len: l.len, careful: l.careful, pair_head: l.pair_head, glue: false };
+            // (an op that is careful only for its flags runs plainly: the interpreter sets them
+            // always, and compiled code does for one marked `flags`)
+            let construct = |l: &Line| l.pair_head || matches!(l.fast, Some(Fast::IfBlk { has_else: true, .. }));
+            let mut op = BOp { fast: f, len: l.len, careful: construct(&l), pair_head: l.pair_head, glue: false, flags: l.flags_live };
             let q = p + l.len as u32;
             glued = false;
-            // (a head whose flags are read later keeps the careful path: the JITs do not set them)
-            if l.pair_head && !l.flags_live && !f.may_jump() && !matches!(f, Fast::IfBlk { .. }) && code(bus, q) {
+            if l.pair_head && !f.may_jump() && !matches!(f, Fast::IfBlk { .. }) && code(bus, q) {
                 let ts = self.fetch_at(bus, q)?;
                 let t = self.icache[ts];
-                if let (Some(tf), false, false) = (t.fast, t.pair_head, t.careful) {
+                if let (Some(tf), false, false) = (t.fast, t.pair_head, construct(&t)) {
                     if let (Some((_, hw)), Some((tr, tw))) = (f.regs_rw(), tf.regs_rw()) {
                         if hw & (tr | tw) == 0 && !matches!(tf, Fast::IfBlk { .. }) {
                             op.careful = false;
                             op.glue = true;
                             glued = true;
-                        } else if f.swappable_with(tf) {
+                        } else if !l.flags_live && !t.flags_live && f.swappable_with(tf) {
                             // the second reads what the head writes: one op for both, the
                             // second first (`exec_careful_op`; careful, the compilers keep away)
                             self.swaps.push((f, tf, l.len));
                             let idx = self.swaps.len() as u32 - 1;
-                            self.bops.push(BOp { fast: Fast::Swap { idx }, len: l.len + t.len, careful: true, pair_head: true, glue: false });
+                            self.bops.push(BOp { fast: Fast::Swap { idx }, len: l.len + t.len, careful: true, pair_head: true, glue: false, flags: false });
                             p = q + t.len as u32;
                             instructions += 2;
                             if tf.may_jump() {
@@ -1505,7 +1570,7 @@ impl Cpu {
             self.bver.resize(self.blocks.len() - 1, u64::MAX);
             self.bver.push(bus.code_writes().unwrap_or(u64::MAX));
         }
-        let slot = icache_slot(pc);
+        let slot = bmap_slot(pc);
         self.bmap[slot] = self.blocks.len() as u32;
         Ok(if len == 0 { None } else { Some((self.blocks.len() - 1, start, len)) })
     }
@@ -2061,7 +2126,8 @@ impl Cpu {
         match f {
             Fast::SetIe { on: false } => self.ie = false,
             Fast::IcfgRd { d } => self.regs[(d & 15) as usize] = self.icfg(),
-            _ => unreachable!("exec_quiet: {f:?}"),
+            // (registers and flags only: no bus to reach)
+            _ => { self.exec_fast(&mut NoBus, f, 0); }
         }
     }
 
@@ -7549,6 +7615,109 @@ mod tests {
         assert_eq!((want.0, want.1), (got.0, got.1));
     }
 
+    /// A rep loop compiled whole (`Jit::rep_entry`) against the interpreter, on the clock: the
+    /// body from the loop's start to 0xe (a swapped pair whose store is to RAM or to a peripheral,
+    /// an add, nops), 1 to 32 laps, random budgets and tick deadlines, an interrupt pending or
+    /// raised by the store. The same calls, each stopping at the same instruction, and the same state.
+    #[cfg(native_jit)]
+    #[test]
+    fn a_rep_loop_compiled_whole_matches_the_interpreter() {
+        let xip = clocked_loop(false);
+        let before = |cpu: &mut Cpu, round: u32, x: u64| {
+            if cpu.pair_pending.is_none() && round % 7 == 0 {
+                cpu.regs[0] = round & 0x3ff;
+            }
+            if cpu.pc == 0x0200_0000 && cpu.rep_end == 0 && cpu.pair_pending.is_none() && cpu.hold_irq == 0 {
+                (cpu.rep_start, cpu.rep_end, cpu.rep_reg, cpu.rep_count) = (cpu.pc, 0x0200_000e, None, 1 + (x >> 24) as u32 % 32);
+            }
+        };
+        for setup in CLOCKED_SETUPS {
+            let mut inside = 0;
+            for seed in 1..=6u64 {
+                let (want, got) = (drive_clocked(&xip, false, setup, seed, &before), drive_clocked(&xip, true, setup, seed, &before));
+                inside += got.5;
+                for (i, (w, g)) in want.0.iter().zip(&got.0).enumerate() {
+                    assert_eq!(w, g, "call {i} ({setup:?}, seed {seed})");
+                }
+                assert_eq!((want.1, &want.2, want.3), (got.1, &got.2, got.3), "{setup:?}, seed {seed}");
+            }
+            // (AArch64's code alone runs whole loops: compiled prefixes run 6,500 at most there, and
+            // the x86-64 JIT may run none of this body)
+            if cfg!(target_arch = "aarch64") {
+                assert!(inside > 8000, "{setup:?}: compiled code ran {inside} instructions inside the loop");
+            }
+        }
+    }
+
+    /// A rep loop that carries from lap to lap: `b8 e0 20 00` r0 = r2 + r0 + c and two nops, then
+    /// `b4 e0 30 33` r3 = r3 + r3 outside it, which sets the flags anew: nothing after the loop reads the carry
+    /// (`flags_read_later` finds no reader), only the add itself in the next lap.
+    #[cfg(native_jit)]
+    #[test]
+    fn a_carry_goes_from_lap_to_lap_of_a_compiled_rep_loop() {
+        let mut xip = vec![0u8; 0x1000];
+        xip[..4].copy_from_slice(&[0xb8, 0xe0, 0x20, 0x00]);
+        xip[8..12].copy_from_slice(&[0xb4, 0xe0, 0x30, 0x33]);
+        xip[0x10..0x12].copy_from_slice(&[0xf7, 0x97]);
+        let before = |cpu: &mut Cpu, _: u32, x: u64| {
+            if cpu.pc == 0x0200_0000 && cpu.rep_end == 0 && cpu.pair_pending.is_none() && cpu.hold_irq == 0 {
+                cpu.regs[2] = 0x9000_0001;
+                (cpu.rep_start, cpu.rep_end, cpu.rep_reg, cpu.rep_count) = (cpu.pc, 0x0200_0008, None, 2 + (x >> 24) as u32 % 32);
+            }
+        };
+        for seed in 1..=6u64 {
+            let (want, got) = (drive_clocked(&xip, false, CLOCKED_SETUPS[0], seed, &before), drive_clocked(&xip, true, CLOCKED_SETUPS[0], seed, &before));
+            for (i, (w, g)) in want.0.iter().zip(&got.0).enumerate() {
+                assert_eq!(w, g, "call {i} (seed {seed})");
+            }
+        }
+    }
+
+    /// The same with a writer of the flags after the carry add: the next lap's carry is that op's
+    /// (`rep_body`). `b4 e0 30 33` r3 = r3 + r3 once more after the loop, so that no scan past the
+    /// loop's end finds a reader.
+    #[cfg(native_jit)]
+    #[test]
+    fn a_rep_loops_last_carry_goes_to_its_next_lap() {
+        let mut xip = vec![0u8; 0x1000];
+        xip[..4].copy_from_slice(&[0xb8, 0xe0, 0x20, 0x00]);
+        xip[4..8].copy_from_slice(&[0xb4, 0xe0, 0x30, 0x33]);
+        xip[8..12].copy_from_slice(&[0xb4, 0xe0, 0x30, 0x33]);
+        xip[0x10..0x12].copy_from_slice(&[0xf7, 0x97]);
+        let before = |cpu: &mut Cpu, _: u32, x: u64| {
+            if cpu.pc == 0x0200_0000 && cpu.rep_end == 0 && cpu.pair_pending.is_none() && cpu.hold_irq == 0 {
+                (cpu.regs[2], cpu.regs[3]) = (0x9000_0001, x as u32 | 0x8000_0000);
+                (cpu.rep_start, cpu.rep_end, cpu.rep_reg, cpu.rep_count) = (cpu.pc, 0x0200_0008, None, 2 + (x >> 24) as u32 % 32);
+            }
+        };
+        for seed in 1..=6u64 {
+            let (want, got) = (drive_clocked(&xip, false, CLOCKED_SETUPS[0], seed, &before), drive_clocked(&xip, true, CLOCKED_SETUPS[0], seed, &before));
+            for (i, (w, g)) in want.0.iter().zip(&got.0).enumerate() {
+                assert_eq!(w, g, "call {i} (seed {seed})");
+            }
+        }
+    }
+
+    /// Which ops of a rep loop's body keep their flags for its next lap.
+    #[test]
+    fn a_rep_body_keeps_the_flags_its_next_lap_reads() {
+        let bop = |fast| BOp { fast, len: 2, careful: false, pair_head: false, glue: false, flags: false };
+        let kept = |ops: &[Fast]| rep_body(&ops.iter().map(|&f| bop(f)).collect::<Vec<_>>(), &[(Fast::Nop, Fast::AddRI { d: 1, s: 1, v: 1 }, 2), (Fast::Nop, Fast::Nop, 2)])
+            .map(|b| b.iter().map(|o| o.flags).collect::<Vec<_>>());
+        let carry = Fast::AddC { d: 0, a: 2, b: 0, sub: false };
+        let add = Fast::AddRI { d: 3, s: 3, v: 1 };
+        let and = Fast::Alu3 { d: 4, a: 4, b: 5, op: Op::And };
+        let shift = Fast::ShlI { d: 4, s: 4, n: 1 };
+        assert_eq!(kept(&[add, and, shift]), Some(vec![false; 3]), "nothing reads a flag");
+        assert_eq!(kept(&[add, carry, add]), Some(vec![false; 3]), "the add before the carry replaces the last lap's");
+        assert_eq!(kept(&[carry, add, add]), Some(vec![false, false, true]), "only the last add's carry is read");
+        assert_eq!(kept(&[carry, add, and]), Some(vec![false, true, false]), "a logic op leaves C");
+        assert_eq!(kept(&[and, carry, add, shift]), Some(vec![false, false, true, true]), "a shift by 0 leaves C");
+        assert_eq!(kept(&[carry, Fast::Swap { idx: 0 }]), None, "a swapped pair's flags are not kept");
+        assert_eq!(kept(&[carry, Fast::Swap { idx: 1 }]), Some(vec![false; 2]));
+        assert_eq!(kept(&[Fast::Swap { idx: 0 }, add]), Some(vec![false; 2]));
+    }
+
     /// A core whose JIT the host refused (`Cpu::jit_refused`) asks for no other and runs
     /// interpreted with `jit_on` set, to the interpreter's result. (That `jit::Jit::new` failing
     /// sets it is not run here: nothing on a test host refuses the mapping.)
@@ -7758,6 +7927,60 @@ fn flags_read_later<B: Bus>(bus: &mut B, pc: u32) -> bool {
     false
 }
 
+/// The psr flags `f` writes, and those of them it writes whatever they were (`Cpu::alu_f`).
+fn flags_written(f: Fast) -> (u32, u32) {
+    let all = F_N | F_Z | F_C | F_V;
+    let alu = |op| match op {
+        Op::Add | Op::Sub | Op::RSub => (all, all),
+        // (a shift by 0 leaves C)
+        Op::Shl | Op::Shr | Op::Sar => (F_N | F_Z | F_C, F_N | F_Z),
+        _ => (F_N | F_Z, F_N | F_Z),
+    };
+    match f {
+        Fast::Alu3 { op, .. } | Fast::Alu3I { op, .. } | Fast::Alu2 { op, .. } | Fast::Alu2I { op, .. } | Fast::A4 { op, .. } => alu(op),
+        Fast::AddRI { .. } | Fast::AddC { .. } => (all, all),
+        f if f.sets_flags() => (all, 0),
+        _ => (0, 0),
+    }
+}
+
+/// A rep loop's body for the JITs to compile whole (`Jit::rep_entry`), with `BOp::flags` also on the
+/// ops whose flags its own next lap reads: `flags_read_later` looks past the loop's end, not back to
+/// its start. None: a swapped pair would have to keep them, which compiled code does not do (the loop
+/// stays interpreted).
+#[cfg(any(native_jit, target_arch = "wasm32", test))]
+fn rep_body(ops: &[BOp], swaps: &[(Fast, Fast, u8)]) -> Option<Vec<BOp>> {
+    let all = F_N | F_Z | F_C | F_V;
+    // the flags read in a lap before the lap writes them
+    let (mut need, mut old) = (0, all);
+    for o in ops {
+        need |= old & match o.fast {
+            // (nothing that reads them is ever swapped)
+            Fast::Swap { .. } => 0,
+            Fast::AddC { .. } => F_C,
+            Fast::Raw { raw, .. } if o.fast.reads_flags() => decode_any(raw as u64, 0).map_or(all, |i| flags_read(i.entry.syntax)),
+            f if f.reads_flags() => all,
+            _ => 0,
+        };
+        old &= !flags_written(o.fast).1;
+    }
+    let mut body = ops.to_vec();
+    for o in body.iter_mut().rev() {
+        if let Fast::Swap { idx } = o.fast {
+            let (head, tail, _) = swaps[idx as usize];
+            if need & (flags_written(head).0 | flags_written(tail).0) != 0 {
+                return None;
+            }
+            continue;
+        }
+        let (writes, whatever) = flags_written(o.fast);
+        // (a carry add keeps its flags always)
+        o.flags |= need & writes != 0 && !matches!(o.fast, Fast::AddC { .. });
+        need &= !whatever;
+    }
+    Some(body)
+}
+
 /// Where control may go after `insn`, as far as its micro-op says: (on to the next instruction,
 /// a direct target). An if-block falls through (its parts are in line).
 fn successors(insn: &Instruction) -> (bool, Option<u32>) {
@@ -7840,6 +8063,9 @@ struct BOp {
     /// one after the other they give the pair's result, so the plain path (and compiled code)
     /// runs it like any op. The careful path still runs it as a pair (`pair_head` stays set).
     glue: bool,
+    /// a later instruction reads the flags this one sets (`Line::flags_live`): compiled code,
+    /// which drops an op's flags otherwise, sets them for this one.
+    flags: bool,
 }
 
 impl Fast {
@@ -7903,10 +8129,9 @@ impl Fast {
             // the 64-bit pair ops (`exec_raw`'s arm 21, whose forms these are): the pair at bits 29..31,
             // or the one register a pair is shifted into (`de` / `df`), from the pair at bits 21..23,
             // the registers at bits 20..23 and 24..27, or itself. With these a pair that has one as
-            // its head can be glued, and compiled code then runs it (SHRUB's filters and voices are
-            // such pairs, with a load or store after the head). Glued only: a pair op is never
-            // swapped, as head (`reg_only` has no `Raw`) or as tail (`reads_flags` holds for every
-            // `Raw`). A form not listed here has no registers, so its pair stays on the careful path
+            // its head can be glued, or swapped, and compiled code then runs it (SHRUB's filters and
+            // voices are such pairs, with a load or store after the head). A form not listed here
+            // has no registers, so its pair stays on the careful path
             Fast::Raw { route: 21, raw } => {
                 let (p, q, a, b) = (((raw >> 29) & 7) as u8, ((raw >> 21) & 7) as u8, (raw >> 20) as u8, (raw >> 24) as u8);
                 let pair = |p: u8| m(2 * p) | m(2 * p + 1);
@@ -7920,6 +8145,13 @@ impl Fast {
                     0xf6 => (pair(q) | m(b), pair(p)),
                     _ => return None,
                 }
+            }
+            // the other raw forms that work on registers only (`raw_reg_only`), d at bits 28..31:
+            // rev8 / rev16 / revs and sat16 (22, 34) from the register at 24..27, the saturating
+            // add and subtract (39) from those at 20..23 and 24..27, `Dsp`'s (41) from those and d
+            Fast::Raw { route, raw } if raw_reg_only(route, raw) => {
+                let (d, a, b) = ((raw >> 28) as u8, (raw >> 20) as u8, (raw >> 24) as u8);
+                (match route { 22 | 34 => m(b), 39 => m(a) | m(b), _ => m(a) | m(b) | m(d) }, m(d))
             }
             Fast::IfBlk { .. } | Fast::SetIe { .. } | Fast::IcfgWr { .. } | Fast::Raw { .. } | Fast::Swap { .. } => return None,
         })
@@ -7942,7 +8174,7 @@ impl Fast {
 
     /// Does this op work on registers only (no bus, sp, rets, special register or jump)?
     fn reg_only(&self) -> bool {
-        matches!(self, Fast::Mov { .. } | Fast::MovI { .. } | Fast::Alu3 { .. } | Fast::Alu3I { .. }
+        matches!(self, Fast::Raw { route, raw } if raw_reg_only(*route, *raw)) || matches!(self, Fast::Mov { .. } | Fast::MovI { .. } | Fast::Alu3 { .. } | Fast::Alu3I { .. }
             | Fast::Alu2 { .. } | Fast::Alu2I { .. } | Fast::A4 { .. } | Fast::AddRI { .. } | Fast::ShlI { .. }
             | Fast::SarI { .. } | Fast::Ext { .. } | Fast::BitExt { .. } | Fast::BitIns { .. } | Fast::Mov2 { .. }
             | Fast::Mov2I { .. } | Fast::Un { .. } | Fast::MinMax { .. } | Fast::FOp { .. } | Fast::AddC { .. })
@@ -7956,6 +8188,8 @@ impl Fast {
     /// new one has to say: `swappable_with` is only sound if this is right.
     fn sets_flags(&self) -> bool {
         match *self {
+            // (the saturating add and subtract set none)
+            Fast::Raw { route: 39, .. } => false,
             Fast::Alu3 { .. } | Fast::Alu3I { .. } | Fast::Alu2 { .. } | Fast::Alu2I { .. } | Fast::A4 { .. }
             | Fast::ShlI { .. } | Fast::SarI { .. } | Fast::Ext { .. } | Fast::BitExt { .. } | Fast::BitIns { .. } => true,
             Fast::AddRI { .. } | Fast::Raw { .. } | Fast::Swap { .. } | Fast::AddC { .. } => true,
@@ -7981,10 +8215,11 @@ impl Fast {
     }
 
     /// Does this op read the arithmetic flags? No micro-op does (`addc` / `subc` and `psr` reads
-    /// are `step`'s), but `Raw` and `Swap` may (neither is ever swapped). Every op is listed, as
+    /// are `step`'s), but `Raw` and `Swap` may (`Raw` but for its register forms, `raw_reg_only`; neither is ever swapped). Every op is listed, as
     /// for `sets_flags`, so a new one has to say.
     fn reads_flags(&self) -> bool {
         match *self {
+            Fast::Raw { route, raw } if raw_reg_only(route, raw) => false,
             Fast::Raw { .. } | Fast::Swap { .. } | Fast::AddC { .. } => true,
             Fast::PushSregs { mask } => mask & SREG_PSR != 0,
             Fast::PushRegs { .. } | Fast::PopRegs { .. } | Fast::PopSregs { .. } | Fast::Rti => false,
@@ -8005,10 +8240,11 @@ impl Fast {
     }
 
     /// Does this op touch only the CPU (no bus, no clock, no interrupt window) and never jump?
-    /// `cli` and `R = icfg`: compiled code calls `Cpu::exec_quiet` for them, not the executor.
+    /// `cli`, `R = icfg` and the register ops: compiled code calls `Cpu::exec_quiet` for them, not
+    /// the executor.
     #[cfg(native_jit)]
     fn quiet(&self) -> bool {
-        matches!(self, Fast::SetIe { on: false } | Fast::IcfgRd { .. })
+        matches!(self, Fast::SetIe { on: false } | Fast::IcfgRd { .. }) || self.reg_only()
     }
 
     /// May this op change pc to anything but the next instruction?
@@ -8504,6 +8740,31 @@ fn head_dest(insn: &Instruction, pre: &Pre) -> [(usize, u32); 2] {
 /// (popcnt, which writes nothing, excepted), 34 sat16, 39 the saturating add / subtract, 41 the
 /// DSP forms and 40 (one byte of it); for 21, the 64-bit pair ops, the pair at bits 29..31
 /// (`de` / `df`, a pair shifted into one register: bits 28..31).
+/// Is this raw form (`Cpu::exec_raw`) one that reads and writes only registers, and at most sets
+/// flags: the 64-bit pair ops `regs_rw` lists, rev8 / rev16 / revs (not popcnt, which writes
+/// nothing), sat16, the saturating add and subtract, `Dsp`'s?
+fn raw_reg_only(route: u8, raw: u32) -> bool {
+    match route {
+        21 => matches!(raw & 0xff, 0xd0 | 0xd4 | 0xd8 | 0xdc | 0xde | 0xdf | 0xf8 | 0xfc | 0xfe | 0xf6),
+        22 => (raw >> 22) & 3 != 3,
+        34 | 39 | 41 => true,
+        _ => false,
+    }
+}
+
+/// The bus of an op that uses none (`Cpu::exec_quiet`).
+#[cfg(native_jit)]
+struct NoBus;
+#[cfg(native_jit)]
+impl Bus for NoBus {
+    fn read8(&mut self, _: u32) -> u8 { unreachable!() }
+    fn read16(&mut self, _: u32) -> u16 { unreachable!() }
+    fn read32(&mut self, _: u32) -> u32 { unreachable!() }
+    fn write8(&mut self, _: u32, _: u8) { unreachable!() }
+    fn write16(&mut self, _: u32, _: u16) { unreachable!() }
+    fn write32(&mut self, _: u32, _: u32) { unreachable!() }
+}
+
 fn raw_dest(route: u8, raw: u64) -> [(usize, u32); 2] {
     let d = ((raw >> 28) & 0xf) as usize;
     let one = |m: u32| [(d, m), (0, 0)];
