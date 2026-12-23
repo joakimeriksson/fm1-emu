@@ -334,8 +334,8 @@ pub(crate) unsafe fn run<B: Bus>(f: u32, start: u32, cpu: &mut Cpu, bus: &mut B,
                 break;
             }
             // a stretch: not where the runner wants a look, nor into a block that may hold its stop
-            // pc (no block is as long as this)
-            if cpu.stop_pc != 0 && (cpu.stop_io != 0 || k + crate::STRETCH_ROOM >= cap || cpu.stop_pc.wrapping_sub(cpu.pc) < 256) {
+            // pc (none is as long as this: 33 ops and a then-part of as many, 12 bytes at most each)
+            if cpu.stop_pc != 0 && (cpu.stop_io != 0 || k + crate::STRETCH_ROOM >= cap || cpu.stop_pc.wrapping_sub(cpu.pc) < 1024) {
                 break;
             }
             let Some((f, at, r)) = cpu.wjit.as_ref().and_then(|j| j.cached(cpu.pc)) else { break };
@@ -1668,7 +1668,9 @@ fn block_ops<B: Bus>(g: &mut Gen<'_>, pc0: u32, ops: &[crate::BOp], probe: bool,
             // its flags are read later: the interpreter's executor, which sets them
             f if op.flags => bus_used = flags_op(g, f, idx, next_pc, count),
             Fast::Nop => {}
-            Fast::AddC { d, a, b, sub } => addc(g, d, a, b, sub, false),
+            // (with its flags always: in a rep loop its next lap reads the carry, which the scan for
+            // a later reader does not see)
+            Fast::AddC { d, a, b, sub } => addc(g, d, a, b, sub, true),
             // the saturating add and subtract: on overflow the end the first operand's sign is on
             Fast::Raw { route: 39, raw } => {
                 let sub = raw & 0x8_0000 != 0;

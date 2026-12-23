@@ -1885,7 +1885,9 @@ fn emit_op<B: Bus>(g: &mut Gen, fast: Fast, idx: u32, next_pc: u32, profile: boo
             g.call(if profile { h_sti::<B, true> as *const () as u64 } else { h_sti::<B, false> as *const () as u64 });
             bus_used = true;
         }
-        Fast::AddC { d, a, b, sub } => emit_addc(g, d, a, b, sub, false),
+        // (with its flags always: in a rep loop its next lap reads the carry, which the scan for a
+        // later reader does not see)
+        Fast::AddC { d, a, b, sub } => emit_addc(g, d, a, b, sub, true),
         // the saturating add and subtract: on overflow the end the first operand's sign is on
         Fast::Raw { route: 39, raw } => {
             g.ld_reg(0, (raw >> 20) as u8 & 15);

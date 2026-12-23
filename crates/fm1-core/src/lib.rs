@@ -7649,6 +7649,30 @@ mod tests {
         }
     }
 
+    /// A rep loop that carries from lap to lap: `b8 e0 20 00` r0 = r2 + r0 + c and two nops, then
+    /// `b4 e0 30 33` r3 = r3 + r3 outside it, which sets the flags anew: nothing after the loop reads the carry
+    /// (`flags_read_later` finds no reader), only the add itself in the next lap.
+    #[cfg(native_jit)]
+    #[test]
+    fn a_carry_goes_from_lap_to_lap_of_a_compiled_rep_loop() {
+        let mut xip = vec![0u8; 0x1000];
+        xip[..4].copy_from_slice(&[0xb8, 0xe0, 0x20, 0x00]);
+        xip[8..12].copy_from_slice(&[0xb4, 0xe0, 0x30, 0x33]);
+        xip[0x10..0x12].copy_from_slice(&[0xf7, 0x97]);
+        let before = |cpu: &mut Cpu, _: u32, x: u64| {
+            if cpu.pc == 0x0200_0000 && cpu.rep_end == 0 && cpu.pair_pending.is_none() && cpu.hold_irq == 0 {
+                cpu.regs[2] = 0x9000_0001;
+                (cpu.rep_start, cpu.rep_end, cpu.rep_reg, cpu.rep_count) = (cpu.pc, 0x0200_0008, None, 2 + (x >> 24) as u32 % 32);
+            }
+        };
+        for seed in 1..=6u64 {
+            let (want, got) = (drive_clocked(&xip, false, CLOCKED_SETUPS[0], seed, &before), drive_clocked(&xip, true, CLOCKED_SETUPS[0], seed, &before));
+            for (i, (w, g)) in want.0.iter().zip(&got.0).enumerate() {
+                assert_eq!(w, g, "call {i} (seed {seed})");
+            }
+        }
+    }
+
     /// A core whose JIT the host refused (`Cpu::jit_refused`) asks for no other and runs
     /// interpreted with `jit_on` set, to the interpreter's result. (That `jit::Jit::new` failing
     /// sets it is not run here: nothing on a test host refuses the mapping.)
