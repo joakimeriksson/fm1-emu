@@ -7,3 +7,11 @@ license.workspace = true
 
 [dependencies]
 fm1-core = { path = "../fm1-core" }
+
+[features]
+net = []
+nat-mock = ["net"]
+
+[[test]]
+name = "internet_e2e"
+required-features = ["net"]
