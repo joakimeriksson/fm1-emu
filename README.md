@@ -116,6 +116,9 @@ some units, to test a firmware's fallback to one core ([docs/stock-firmware.md](
 `fm1-live --flash FILE` keeps the flash chip (saved presets, samples) in FILE between runs: read
 at the start if it is there, written back at the end. `FM1_FLASH_CUT=N` cuts the power half way
 through the Nth erase or page program, to see what a firmware makes of a half-written save.
+`fm1-live --flash-size 4M` gives the chip more room than the FM-1's 1 MiB (`1M`, `2M`, `4M`, `8M`
+or `16M`, the most its three address bytes reach; the JEDEC id reports it): a `--flash` file must
+then be that long, a package is laid in from the start, and the rest reads erased.
 `fm1-live --usb` plugs in a USB cable: the FM-1's USB controller answers (without it, it stays
 silent, as on a unit with no cable), a host enumerates it, and a USB-MIDI firmware shows up on the
 computer (macOS and Linux; on Windows the bus runs, but no MIDI device appears) as a MIDI device
