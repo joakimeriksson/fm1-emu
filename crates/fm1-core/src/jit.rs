@@ -490,7 +490,9 @@ impl Jit {
             _ => !o.careful && !o.fast.may_jump(),
         };
         let code = if k > 0 && pc == end && !body[k - 1].glue && body.iter().all(plain) {
-            compile_rep::<B>(body, swaps, pc0, mem, &mut self.guards, &mut self.kept, self.profile, self.itab.as_ptr() as u64).and_then(|c| self.cache.write(&c))
+            crate::rep_body(body, swaps)
+                .and_then(|body| compile_rep::<B>(&body, swaps, pc0, mem, &mut self.guards, &mut self.kept, self.profile, self.itab.as_ptr() as u64))
+                .and_then(|c| self.cache.write(&c))
         } else {
             None
         };

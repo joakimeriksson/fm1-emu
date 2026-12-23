@@ -7673,6 +7673,51 @@ mod tests {
         }
     }
 
+    /// The same with a writer of the flags after the carry add: the next lap's carry is that op's
+    /// (`rep_body`). `b4 e0 30 33` r3 = r3 + r3 once more after the loop, so that no scan past the
+    /// loop's end finds a reader.
+    #[cfg(native_jit)]
+    #[test]
+    fn a_rep_loops_last_carry_goes_to_its_next_lap() {
+        let mut xip = vec![0u8; 0x1000];
+        xip[..4].copy_from_slice(&[0xb8, 0xe0, 0x20, 0x00]);
+        xip[4..8].copy_from_slice(&[0xb4, 0xe0, 0x30, 0x33]);
+        xip[8..12].copy_from_slice(&[0xb4, 0xe0, 0x30, 0x33]);
+        xip[0x10..0x12].copy_from_slice(&[0xf7, 0x97]);
+        let before = |cpu: &mut Cpu, _: u32, x: u64| {
+            if cpu.pc == 0x0200_0000 && cpu.rep_end == 0 && cpu.pair_pending.is_none() && cpu.hold_irq == 0 {
+                (cpu.regs[2], cpu.regs[3]) = (0x9000_0001, x as u32 | 0x8000_0000);
+                (cpu.rep_start, cpu.rep_end, cpu.rep_reg, cpu.rep_count) = (cpu.pc, 0x0200_0008, None, 2 + (x >> 24) as u32 % 32);
+            }
+        };
+        for seed in 1..=6u64 {
+            let (want, got) = (drive_clocked(&xip, false, CLOCKED_SETUPS[0], seed, &before), drive_clocked(&xip, true, CLOCKED_SETUPS[0], seed, &before));
+            for (i, (w, g)) in want.0.iter().zip(&got.0).enumerate() {
+                assert_eq!(w, g, "call {i} (seed {seed})");
+            }
+        }
+    }
+
+    /// Which ops of a rep loop's body keep their flags for its next lap.
+    #[test]
+    fn a_rep_body_keeps_the_flags_its_next_lap_reads() {
+        let bop = |fast| BOp { fast, len: 2, careful: false, pair_head: false, glue: false, flags: false };
+        let kept = |ops: &[Fast]| rep_body(&ops.iter().map(|&f| bop(f)).collect::<Vec<_>>(), &[(Fast::Nop, Fast::AddRI { d: 1, s: 1, v: 1 }, 2), (Fast::Nop, Fast::Nop, 2)])
+            .map(|b| b.iter().map(|o| o.flags).collect::<Vec<_>>());
+        let carry = Fast::AddC { d: 0, a: 2, b: 0, sub: false };
+        let add = Fast::AddRI { d: 3, s: 3, v: 1 };
+        let and = Fast::Alu3 { d: 4, a: 4, b: 5, op: Op::And };
+        let shift = Fast::ShlI { d: 4, s: 4, n: 1 };
+        assert_eq!(kept(&[add, and, shift]), Some(vec![false; 3]), "nothing reads a flag");
+        assert_eq!(kept(&[add, carry, add]), Some(vec![false; 3]), "the add before the carry replaces the last lap's");
+        assert_eq!(kept(&[carry, add, add]), Some(vec![false, false, true]), "only the last add's carry is read");
+        assert_eq!(kept(&[carry, add, and]), Some(vec![false, true, false]), "a logic op leaves C");
+        assert_eq!(kept(&[and, carry, add, shift]), Some(vec![false, false, true, true]), "a shift by 0 leaves C");
+        assert_eq!(kept(&[carry, Fast::Swap { idx: 0 }]), None, "a swapped pair's flags are not kept");
+        assert_eq!(kept(&[carry, Fast::Swap { idx: 1 }]), Some(vec![false; 2]));
+        assert_eq!(kept(&[Fast::Swap { idx: 0 }, add]), Some(vec![false; 2]));
+    }
+
     /// A core whose JIT the host refused (`Cpu::jit_refused`) asks for no other and runs
     /// interpreted with `jit_on` set, to the interpreter's result. (That `jit::Jit::new` failing
     /// sets it is not run here: nothing on a test host refuses the mapping.)
@@ -7880,6 +7925,60 @@ fn flags_read_later<B: Bus>(bus: &mut B, pc: u32) -> bool {
         }
     }
     false
+}
+
+/// The psr flags `f` writes, and those of them it writes whatever they were (`Cpu::alu_f`).
+fn flags_written(f: Fast) -> (u32, u32) {
+    let all = F_N | F_Z | F_C | F_V;
+    let alu = |op| match op {
+        Op::Add | Op::Sub | Op::RSub => (all, all),
+        // (a shift by 0 leaves C)
+        Op::Shl | Op::Shr | Op::Sar => (F_N | F_Z | F_C, F_N | F_Z),
+        _ => (F_N | F_Z, F_N | F_Z),
+    };
+    match f {
+        Fast::Alu3 { op, .. } | Fast::Alu3I { op, .. } | Fast::Alu2 { op, .. } | Fast::Alu2I { op, .. } | Fast::A4 { op, .. } => alu(op),
+        Fast::AddRI { .. } | Fast::AddC { .. } => (all, all),
+        f if f.sets_flags() => (all, 0),
+        _ => (0, 0),
+    }
+}
+
+/// A rep loop's body for the JITs to compile whole (`Jit::rep_entry`), with `BOp::flags` also on the
+/// ops whose flags its own next lap reads: `flags_read_later` looks past the loop's end, not back to
+/// its start. None: a swapped pair would have to keep them, which compiled code does not do (the loop
+/// stays interpreted).
+#[cfg(any(native_jit, target_arch = "wasm32", test))]
+fn rep_body(ops: &[BOp], swaps: &[(Fast, Fast, u8)]) -> Option<Vec<BOp>> {
+    let all = F_N | F_Z | F_C | F_V;
+    // the flags read in a lap before the lap writes them
+    let (mut need, mut old) = (0, all);
+    for o in ops {
+        need |= old & match o.fast {
+            // (nothing that reads them is ever swapped)
+            Fast::Swap { .. } => 0,
+            Fast::AddC { .. } => F_C,
+            Fast::Raw { raw, .. } if o.fast.reads_flags() => decode_any(raw as u64, 0).map_or(all, |i| flags_read(i.entry.syntax)),
+            f if f.reads_flags() => all,
+            _ => 0,
+        };
+        old &= !flags_written(o.fast).1;
+    }
+    let mut body = ops.to_vec();
+    for o in body.iter_mut().rev() {
+        if let Fast::Swap { idx } = o.fast {
+            let (head, tail, _) = swaps[idx as usize];
+            if need & (flags_written(head).0 | flags_written(tail).0) != 0 {
+                return None;
+            }
+            continue;
+        }
+        let (writes, whatever) = flags_written(o.fast);
+        // (a carry add keeps its flags always)
+        o.flags |= need & writes != 0 && !matches!(o.fast, Fast::AddC { .. });
+        need &= !whatever;
+    }
+    Some(body)
 }
 
 /// Where control may go after `insn`, as far as its micro-op says: (on to the next instruction,

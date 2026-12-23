@@ -207,9 +207,10 @@ impl Jit {
             _ => !o.careful && !o.fast.may_jump(),
         };
         let mut code = Entry::No;
-        if k > 0 && pc == end && !body[k - 1].glue && body.iter().all(plain) {
+        let body = if k > 0 && pc == end && !body[k - 1].glue && body.iter().all(plain) { crate::rep_body(body, swaps) } else { None };
+        if let Some(body) = body {
             COMPILE_BUDGET.fetch_sub(1, Ordering::Relaxed);
-            let m = compile_rep::<B>(body, swaps, pc0, mem, profile);
+            let m = compile_rep::<B>(&body, swaps, pc0, mem, profile);
             let [r, w, o] = helpers::<B>(profile);
             // SAFETY: a plain byte slice; the host copies it before returning
             let f = unsafe { fm1_jit_compile(m.as_ptr(), m.len(), r, w, o) };
@@ -3054,7 +3055,7 @@ impl Bus for Probe {
 /// block's goes back to Rust (to 1 too: no free slot of the jump table holds its own pc), to a
 /// block of the region goes on there; a load or store at the base of an inline window shorter
 /// than it takes the bus, of one just long enough is made in place. The mismatches, described
-/// in `SELFTEST_DETAIL`.
+/// in `SELFTEST_DETAIL`. And a rep loop's flags from lap to lap.
 #[allow(static_mut_refs)]
 fn exits_selftest() -> u32 {
     let mut fails = 0u32;
@@ -3128,6 +3129,35 @@ fn exits_selftest() -> u32 {
             check((got[0], got[1], stored, bus.stores) == want,
                 format!("windows of {len}, {w} wide: loads {:08x} {:08x}, RAM {stored:08x} after {} stores through the bus", got[0], got[1], bus.stores));
         }
+    }
+    // a rep loop compiled whole whose carry add takes the carry of its last lap's last op
+    // (`rep_body`): `r0 = r2 + r0 + c`, then the add, against the executor lap by lap
+    let carry = Fast::AddC { d: 0, a: 2, b: 0, sub: false };
+    for last in [Fast::Alu2 { d: 3, b: 3, op: Op::Add }, Fast::Alu2I { d: 3, v: 0x7000_0000, op: Op::Sub }, Fast::ShlI { d: 3, s: 3, n: 1 }] {
+        let mut bus = Probe::new();
+        let mem = bus.mem(64, 0);
+        let body = crate::rep_body(&[bop(carry), bop(last)], &[]).expect("no swapped pair");
+        let m = compile_rep::<Probe>(&body, &[], PC, &mem, false);
+        let [r, w, o] = helpers::<Probe>(false);
+        // SAFETY: a plain byte slice; the host copies it before returning
+        let f = unsafe { fm1_jit_compile(m.as_ptr(), m.len(), r, w, o) };
+        let mut cpu = Cpu::new(PC);
+        (cpu.regs[2], cpu.regs[3]) = (0x9000_0001, 0xb6d5_a5a5);
+        let mut want = cpu.regs;
+        {
+            let mut by_op = Cpu::new(PC);
+            by_op.regs = want;
+            for _ in 0..20 {
+                by_op.exec_fast(&mut bus, carry, PC + 2);
+                by_op.exec_fast(&mut bus, last, PC + 4);
+            }
+            want = by_op.regs;
+        }
+        (cpu.rep_start, cpu.rep_end, cpu.rep_reg, cpu.rep_count) = (PC, PC + 4, None, 20);
+        // SAFETY: as above
+        let k = if f == 0 { 0 } else { unsafe { run::<Probe>(f, 0, &mut cpu, &mut bus, 0, 1 << 20, false) }.0 };
+        check((k, cpu.pc, cpu.rep_end) == (40, PC + 4, 0) && cpu.regs == want,
+            format!("20 laps of a carry add and {last:?}: ran {k} to pc {:08x}, r0 {:08x}, the executor {:08x}", cpu.pc, cpu.regs[0], want[0]));
     }
     fails
 }
