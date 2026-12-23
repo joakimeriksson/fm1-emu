@@ -307,6 +307,12 @@ pub struct Soc {
     /// in one go (an idle skip of more than 4.4 ms at 240 MHz), is dropped when the run used all
     /// 2^20. A run statistic, as `Periph::skipped`: a chip reset keeps it.
     pub core1_dropped: u64,
+    /// How many times core 1's next run may probe again from mid-run (`machine::run_cpu1_in`):
+    /// all of `core1_rearms` after a run where one found the idle loop, a quarter fewer after a
+    /// run where all of them found nothing, and at 0 one try every `REARM_RETRY` runs
+    /// (`core1_rearm_wait` counts them). Only the probes' cost depends on it: they are exact.
+    pub(crate) core1_rearm: u32,
+    pub(crate) core1_rearm_wait: u32,
     /// FM1_TPROF: flash cache misses by (core << 32 | line address)
     pub miss_hist: Option<Box<std::collections::HashMap<u64, u64>>>,
     /// Overlay RAM (second bank, 0x04000000), written by the app CRT.
@@ -546,6 +552,8 @@ impl Soc {
             core1_ticks: 0,
             core1_debt: 0,
             core1_dropped: 0,
+            core1_rearm: crate::machine::core1_rearms(),
+            core1_rearm_wait: 0,
             miss_hist: None,
             ticks: 0,
             periph: Periph::default(),
@@ -1145,6 +1153,11 @@ pub fn lcd_timed_from_env() -> bool {
     (on("FM1_STRICT") || on("FM1_LCD_TIMED")) && !on("FM1_LCD_INSTANT")
 }
 
+fn rti_service() -> bool {
+    static V: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("FM1_RTI_SERVICE").is_some_and(|v| v != "0"));
+    *V
+}
+
 impl Bus for Soc {
     fn irq_window(&mut self) {
         if self.periph.any_pending() {
@@ -1153,6 +1166,25 @@ impl Bus for Soc {
     }
     fn service(&mut self) {
         self.periph.next_due = 0;
+    }
+    /// `rti` on core 0 (FM1_RTI_SERVICE=1: the old way, `service`): "in an ISR" is updated here,
+    /// as the run loop would before the next block (`machine::cpu0_between`), and the run stops
+    /// only with an interrupt pending, which the end of the handler may now let in, or where the
+    /// run loop would probe for an idle loop. Otherwise its stop would have found nothing to do. (Baud Girl returns from ~62,000
+    /// interrupts a guest second; each was a trip through the run loop.)
+    fn rti(&mut self, core: u32, depth: usize) {
+        if core != 0 || rti_service() {
+            return self.service();
+        }
+        self.periph.in_isr = depth > 0;
+        // (back from the last handler, where the firmware may be waiting: the run loop looks,
+        // as it did after every rti, when it would probe for an idle loop there, `LoopSkip`)
+        if self.periph.any_pending() || depth == 0 && self.loop_skip.would_probe(self.periph.cycles) {
+            self.periph.next_due = 0;
+        }
+    }
+    fn pending_prio(&self) -> Option<Option<u8>> {
+        Some(if self.periph.any_pending() { self.pending_irq().map(|(_, p)| p) } else { None })
     }
 
     /// A word an FM-1 raises the illegal-instruction exception on (fm1-isa's `illegal` classes:
@@ -1756,6 +1788,27 @@ pub fn write_boot_info(soc: &mut Soc, at: u32, flash: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Core 0's `rti` updates "in an ISR" itself, and stops the run (`next_due` 0) only with an
+    /// interrupt pending; core 1's goes through `service` as before.
+    #[test]
+    fn an_rti_stops_the_run_only_with_an_interrupt_pending() {
+        let mut soc = Soc::new(1 << 20, vec![0; 0x1000]);
+        soc.loop_skip.enabled = false;
+        soc.periph.in_isr = true;
+        soc.periph.next_due = 1000;
+        soc.rti(0, 0);
+        assert_eq!((soc.periph.in_isr, soc.periph.next_due), (false, 1000), "nothing pending: on");
+        soc.rti(0, 1);
+        assert!(soc.periph.in_isr, "an outer handler still in progress");
+        soc.periph.exc_pending = true;
+        soc.rti(0, 0);
+        assert_eq!(soc.periph.next_due, 0, "one pending: the run loop looks");
+        soc.periph.exc_pending = false;
+        soc.periph.next_due = 1000;
+        soc.rti(1, 0);
+        assert_eq!(soc.periph.next_due, 0, "core 1: `service`");
+    }
 
     #[test]
     fn core_1_starts_held_and_timer4_keeps_its_period() {
