@@ -117,6 +117,12 @@ pub trait Bus {
     /// The run loop must look before the next instruction, as it does after an instruction off
     /// the micro-op paths: `rti` (the SoC keeps "in an ISR" for its idle skipping, updated there).
     fn service(&mut self) {}
+    /// `rti` on `core`, with `depth` interrupts still in progress after it. The default is
+    /// `service`: the run loop looks before the next instruction. A bus that keeps "in an ISR"
+    /// itself and knows nothing is pending may let the run go on (fm1_soc's `Soc` for core 0).
+    fn rti(&mut self, _core: u32, _depth: usize) {
+        self.service()
+    }
     /// Writes so far to RAM words marked as code (`code_mark`), when the bus counts them: while
     /// the count stays the same, no block built from RAM can have changed. (None: compare.)
     fn code_writes(&self) -> Option<u64> {
@@ -2268,8 +2274,8 @@ impl Cpu {
                 }
                 // back in an outer ISR: it was interrupted with reti on its stack
                 self.nest_ok = !self.irq_levels.is_empty();
-                bus.service();
-                return Some(self.sregs("reti"));
+                bus.rti(self.core_id, self.irq_levels.len());
+                return Some(self.sreg_store[1]); // reti (`sreg_index`)
             }
             Fast::AddC { d, a, b, sub } => {
                 let y = self.regs[(b & 15) as usize];

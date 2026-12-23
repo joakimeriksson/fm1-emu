@@ -354,6 +354,12 @@ impl LoopSkip {
         self.credit > 0
     }
 
+    /// Would `may_probe` let a probe run now? (It does not take the time's share.)
+    pub(crate) fn would_probe(&self, now: u64) -> bool {
+        let earned = (now.saturating_sub(self.credit_at) / 2048).min(CREDIT_MAX as u64) as i64;
+        self.enabled && now >= self.next_try && (self.credit + earned).min(CREDIT_MAX) > 0
+    }
+
     /// No probe for a while (doubling up to ~17 ms at 240 MHz, from now).
     fn back_off(&mut self, now: u64) {
         self.backoff = (self.backoff * 2).clamp(1 << 11, 1 << 22);

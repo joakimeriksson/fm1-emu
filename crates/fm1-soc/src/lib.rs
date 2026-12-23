@@ -1153,6 +1153,11 @@ pub fn lcd_timed_from_env() -> bool {
     (on("FM1_STRICT") || on("FM1_LCD_TIMED")) && !on("FM1_LCD_INSTANT")
 }
 
+fn rti_service() -> bool {
+    static V: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("FM1_RTI_SERVICE").is_some_and(|v| v != "0"));
+    *V
+}
+
 impl Bus for Soc {
     fn irq_window(&mut self) {
         if self.periph.any_pending() {
@@ -1161,6 +1166,22 @@ impl Bus for Soc {
     }
     fn service(&mut self) {
         self.periph.next_due = 0;
+    }
+    /// `rti` on core 0 (FM1_RTI_SERVICE=1: the old way, `service`): "in an ISR" is updated here,
+    /// as the run loop would before the next block (`machine::cpu0_between`), and the run stops
+    /// only with an interrupt pending, which the end of the handler may now let in, or where the
+    /// run loop would probe for an idle loop. Otherwise its stop would have found nothing to do. (Baud Girl returns from ~62,000
+    /// interrupts a guest second; each was a trip through the run loop.)
+    fn rti(&mut self, core: u32, depth: usize) {
+        if core != 0 || rti_service() {
+            return self.service();
+        }
+        self.periph.in_isr = depth > 0;
+        // (back from the last handler, where the firmware may be waiting: the run loop looks,
+        // as it did after every rti, when it would probe for an idle loop there, `LoopSkip`)
+        if self.periph.any_pending() || depth == 0 && self.loop_skip.would_probe(self.periph.cycles) {
+            self.periph.next_due = 0;
+        }
     }
     fn pending_prio(&self) -> Option<Option<u8>> {
         Some(if self.periph.any_pending() { self.pending_irq().map(|(_, p)| p) } else { None })
@@ -1767,6 +1788,27 @@ pub fn write_boot_info(soc: &mut Soc, at: u32, flash: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Core 0's `rti` updates "in an ISR" itself, and stops the run (`next_due` 0) only with an
+    /// interrupt pending; core 1's goes through `service` as before.
+    #[test]
+    fn an_rti_stops_the_run_only_with_an_interrupt_pending() {
+        let mut soc = Soc::new(1 << 20, vec![0; 0x1000]);
+        soc.loop_skip.enabled = false;
+        soc.periph.in_isr = true;
+        soc.periph.next_due = 1000;
+        soc.rti(0, 0);
+        assert_eq!((soc.periph.in_isr, soc.periph.next_due), (false, 1000), "nothing pending: on");
+        soc.rti(0, 1);
+        assert!(soc.periph.in_isr, "an outer handler still in progress");
+        soc.periph.exc_pending = true;
+        soc.rti(0, 0);
+        assert_eq!(soc.periph.next_due, 0, "one pending: the run loop looks");
+        soc.periph.exc_pending = false;
+        soc.periph.next_due = 1000;
+        soc.rti(1, 0);
+        assert_eq!(soc.periph.next_due, 0, "core 1: `service`");
+    }
 
     #[test]
     fn core_1_starts_held_and_timer4_keeps_its_period() {
