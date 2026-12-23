@@ -1145,6 +1145,7 @@ impl Cpu {
                         let entry = pc;
                         let rep_end_was = self.rep_end;
                         // SAFETY: code was compiled for this bus type and memory map
+                        #[cfg_attr(not(target_arch = "aarch64"), allow(unused_mut))] // (`fwd_entry` moves it)
                         let (k, mut slot, stop) = unsafe { jit::run(code, self, bus, &mem, extra, cap, inside) };
                         if self.profile { self.jit_entries += 1; self.jit_insns += k as u64; }
                         if exit_hist_on() {

@@ -25,6 +25,9 @@
 //!   (instructions this call may run). Guest registers, sp and rets stay in the Cpu struct;
 //!   pc is stored at exit.
 
+// (the x86-64 backend, jit/x64.rs, uses only part of what the AArch64 one shares here)
+#![cfg_attr(target_arch = "x86_64", allow(dead_code))]
+
 #[cfg(target_arch = "aarch64")]
 use crate::jit_a64::{Asm, Cond as AC, Label, Reg, SP, ZR};
 #[cfg(target_arch = "aarch64")]
@@ -36,8 +39,20 @@ use std::ffi::c_void;
 
 #[cfg(target_arch = "x86_64")]
 mod x64;
+
+/// The x86-64 backend's `compile`, in the AArch64 one's shape. It has no register hint,
+/// fall-through blocks or rep-loop bodies: a hint and fall-through blocks are left out (as the
+/// AArch64 one does when it can't use them; no parts, no skip), and a rep body is not compiled
+/// (`Jit::rep_entry` gets no code, so the interpreter runs the loop).
 #[cfg(target_arch = "x86_64")]
-use x64::compile;
+#[allow(clippy::too_many_arguments, clippy::vec_box)]
+fn compile<B: Bus>(ops: &[crate::BOp], swaps: &[(Fast, Fast, u8)], then: &[crate::BOp], pc0: u32, mem: &JitMem, guards: &mut Vec<Box<RamGuard>>, kept: &mut Kept, profile: bool, itab: u64, stops: Option<bool>, _hint: Option<[u32; 16]>, _ext: &[(u32, Vec<crate::BOp>)], rep: Option<u32>) -> Option<(Vec<u8>, usize, usize, usize)> {
+    if rep.is_some() {
+        return None;
+    }
+    let (code, body) = x64::compile::<B>(ops, swaps, then, pc0, mem, guards, kept, profile, itab, stops)?;
+    Some((code, body, 0, 0))
+}
 
 /// Host view of the guest memory the inline paths read and write directly (`Bus::jit_mem`).
 /// What a bus that gives one promises a Cpu that compiles code on it, for as long as the two
@@ -4216,8 +4231,8 @@ mod tests {
             for (len, inline) in [(w as u32 - 1, false), (w as u32, true)] {
                 let mut bus = Short { ram: [0x11; 8], xip: [0x22; 8], len, stores: 0 };
                 let ld = Fast::Ld { d: 0, b: Base::Reg(2), off: 0, w, signed: false };
-                // (RAM inline only from a word's window up: `Gen::ram_inline`)
-                let ram_inline = len >= 4;
+                // (AArch64: RAM inline only from a word's window up, `Gen::ram_inline`)
+                let ram_inline = if cfg!(target_arch = "aarch64") { len >= 4 } else { inline };
                 assert_eq!(go(ld, &mut bus, RAM), all & if ram_inline { 0x1111_1111 } else { 0xbbbb_bbbb }, "RAM of {len}, {w} wide");
                 assert_eq!(go(ld, &mut bus, XIP), all & if inline { 0x2222_2222 } else { 0xbbbb_bbbb }, "XIP of {len}, {w} wide");
                 go(Fast::St { s: 1, b: Base::Reg(2), off: 0, w }, &mut bus, RAM);
