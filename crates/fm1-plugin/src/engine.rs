@@ -11,6 +11,8 @@ use fm1_map::{KeysMode, Mapper, Out, Profile, Target};
 use fm1_soc::{machine, Action, Board};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "macos")]
+use std::sync::atomic::AtomicUsize;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -441,6 +443,28 @@ fn high_priority(thread: u32) -> Result<(), String> {
     }
 }
 
+/// A place among the threads of this process at `high_priority`, free again when dropped.
+#[cfg(target_os = "macos")]
+struct Raised;
+
+#[cfg(target_os = "macos")]
+static RAISED: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(target_os = "macos")]
+impl Raised {
+    fn take(most: usize) -> Option<Raised> {
+        let place = Raised;
+        (RAISED.fetch_add(1, Ordering::Relaxed) < most).then_some(place)
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for Raised {
+    fn drop(&mut self) {
+        RAISED.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Sleeps, and notes when the thread last did.
 fn rest(rested: &mut Instant, d: Duration) {
     std::thread::sleep(d);
@@ -455,13 +479,15 @@ pub fn run(
     mut midi_in: rtrb::Consumer<Midi>,
     mut out: rtrb::Producer<[f32; 2]>,
 ) {
+    // Half of the CPU's threads at most: with one of these threads on each, nothing else on the
+    // Mac runs, and the 1 ms rests below are too short to let the window draw.
     #[cfg(target_os = "macos")]
-    if std::env::var_os("FM1_NO_PRIORITY").is_none() {
-        // SAFETY: the calling thread's own port
-        if let Err(why) = high_priority(unsafe { pthread_mach_thread_np(pthread_self()) }) {
-            params.rec.lock().unwrap().msg = Some(why);
-        }
-    }
+    let most_raised = match std::env::var_os("FM1_NO_PRIORITY") {
+        Some(_) => 0,
+        None => (std::thread::available_parallelism().map_or(1, |n| n.get()) / 2).max(1),
+    };
+    #[cfg(target_os = "macos")]
+    let mut raised: Option<Raised> = None;
     // macOS turns a fixed priority back into a timeshare one after about a second without
     // blocking, and a thread that never sleeps keeps the window off its core: there, one slower
     // than real time sleeps too
@@ -493,6 +519,16 @@ pub fn run(
         }
     };
     while !shared.quit.load(Ordering::Relaxed) {
+        #[cfg(target_os = "macos")]
+        if raised.is_none() {
+            raised = Raised::take(most_raised);
+            if raised.is_some() {
+                // SAFETY: the calling thread's own port
+                if let Err(why) = high_priority(unsafe { pthread_mach_thread_np(pthread_self()) }) {
+                    params.rec.lock().unwrap().msg = Some(why);
+                }
+            }
+        }
         while let Ok(c) = cmds.try_recv() {
             let (c, prepared, loaded) = match c {
                 Cmd::Load { firmware, sectors, reply } => {

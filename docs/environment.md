@@ -24,7 +24,7 @@ environment: the page's switches are its URL parameters (the README lists them).
 | `FM1_NO_JIT` | fm1-live | The interpreter instead of the JIT (the same audio, slower) |
 | `FM1_NO_BLOCKS` | fm1-live | The reference loop: cpu0 an instruction at a time, without the second core |
 | `FM1_NO_LOOPSKIP` | fm1-live, the plugin | Polling loops run round by round instead of being skipped (the same audio, slower). fm1-emu steps an instruction at a time and skips none |
-| `FM1_NO_PRIORITY` | the plugin, on macOS | Leaves the machine's thread at an ordinary thread's priority (by default it runs just above the host's window) |
+| `FM1_NO_PRIORITY` | the plugin, on macOS | Leaves the machine's thread at an ordinary thread's priority (by default it runs just above the host's window, in as many copies as half of the CPU's threads) |
 | `FM1_NO_RAM_BLOCKS` | fm1-live, fm1-emu, the plugin | Code in RAM runs a step at a time (the reference) |
 | `FM1_SUPERVISOR_START` | fm1-emu, fm1-live **†** | cpu0 starts in supervisor mode, with the one stack, instead of the user mode the loader hands it over in |
 | `FM1_FLASH_CUT=N` | fm1-live, fm1-emu, the plugin | Cuts the power half way through the Nth flash erase or page program (with `fm1-live --flash FILE`, the file keeps what is left) |

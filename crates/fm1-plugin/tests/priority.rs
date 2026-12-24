@@ -27,6 +27,9 @@ extern "C" {
     fn thread_info(thread: u32, flavor: u32, info: *mut ThreadExtendedInfo, count: *mut u32) -> i32;
 }
 
+/// One test at a time: on a CPU of few threads only one machine's thread is raised.
+static ALONE: Mutex<()> = Mutex::new(());
+
 const THREAD_EXTENDED_INFO: u32 = 5;
 const POLICY_TIMESHARE: i32 = 1;
 
@@ -62,6 +65,7 @@ fn shared() -> Arc<Shared> {
 
 #[test]
 fn the_machines_thread_runs_just_above_the_hosts_window() {
+    let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
     let shared = shared();
     let (_tx, rx) = mpsc::channel();
     let (_midi, midi_rx) = rtrb::RingBuffer::new(64);
@@ -83,6 +87,7 @@ fn the_machines_thread_runs_just_above_the_hosts_window() {
 /// firmware slower than real time. Needs reference/firmwares/felucca.fwsc (tools/fetch_firmwares.mjs).
 #[test]
 fn the_machines_thread_keeps_its_priority_when_it_cannot_keep_up() {
+    let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
     let pkg = match std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../reference/firmwares/felucca.fwsc")) {
         Ok(p) => p,
         Err(_) => return eprintln!("no reference/firmwares/felucca.fwsc: skipped"),
