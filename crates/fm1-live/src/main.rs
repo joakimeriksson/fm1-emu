@@ -27,6 +27,8 @@
 //! USB-MIDI firmware shows up here as a MIDI device named after it, "<product> (emu)", which
 //! any program can play and talk to (Felucca's tools/fm1_install.py, the web installer, a DAW).
 //! It goes when the firmware drops off USB (the update mode), as the real one does.
+//! A firmware's USB serial console (CDC-ACM) is a PTY here (console.rs; macOS and Linux), whose
+//! path is printed when the device comes up.
 //! Headless (`--shot`): FM1_USB_SEND='MS:HEX…;MS:HEX…' sends those MIDI messages over USB at
 //! those times, and what comes back is printed. FM1_USB_WAV=FILE (`--bench` or `--shot`): the
 //! computer records the device's USB audio into FILE (FM1_USB_RATE: at that rate).
@@ -43,6 +45,8 @@ use panel::{Ctl, ENCS, H, W};
 
 #[path = "../../fm1-emu/src/buildinfo.rs"]
 mod buildinfo;
+#[cfg(unix)]
+mod console;
 mod fit;
 #[cfg(windows)]
 mod exclusive;
@@ -159,7 +163,8 @@ struct Opts {
     /// --flash FILE: the flash chip's contents from FILE at the start (if it exists; after the
     /// package is installed), written back to it at the end (bench, shot, or the window closed)
     flash: Option<String>,
-    /// --usb: a USB cable to this computer (a host; USB-MIDI as a virtual MIDI device)
+    /// --usb: a USB cable to this computer (a host; USB-MIDI as a virtual MIDI device, a CDC-ACM
+    /// console as a PTY)
     usb: bool,
     /// --theme NAME: the panel color theme (default, cool-gray, black, orange, black-green, purple, white-blue)
     theme: String,
@@ -1339,6 +1344,7 @@ impl UsbPorts {
                     *self = UsbPorts::default();
                 }
                 fm1_soc::usb::UsbEvent::Failed(why) => eprintln!("USB: enumeration failed: {why}"),
+                fm1_soc::usb::UsbEvent::CdcLineState(why) => eprintln!("USB: the CDC console did not take the line state ({why}); used all the same"),
             }
         }
         for msg in m.soc.usb.midi_take() {
@@ -1864,6 +1870,8 @@ fn main() {
             let mut last_stat = Instant::now();
             let (mut stat_emu, mut stat_wall) = (0u64, Instant::now());
             let mut usb_ports = UsbPorts::default();
+            #[cfg(unix)]
+            let mut cdc_port = console::CdcPort::default();
             let mut target = AudioTarget::new(floor_ms, Instant::now());
             let mut underruns_seen = 0u64;
             let mut audio_lost = false;
@@ -1876,6 +1884,8 @@ fn main() {
                 }
                 if usb_on {
                     usb_ports.service(&mut m, &usb_rx, &usb_tx);
+                    #[cfg(unix)]
+                    cdc_port.service(&mut m.soc.usb);
                 }
                 let real = start.elapsed().as_secs_f64() * 1000.0 - offset_ms;
                 let emu_ms = m.soc.periph.cycles as f64 * 1000.0 / m.soc.periph.hz as f64;

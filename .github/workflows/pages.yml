@@ -203,6 +203,15 @@ jobs:
           # gain is diluted, and Windows runners are noisy: 1.49x on the first run)
           awk '/ms emulated/ { for (i = 1; i <= NF; i++) if ($i ~ /x$/ && $(i+1) == "real") print $i + 0 }' jit.txt int.txt | paste -sd' ' - | awk 'NF == 2 { ok = $1 > 1.3 * $2 } END { exit !ok }'
 
+  # macOS: fm1-live builds, and its tests pass there (the release workflow alone built it for macOS
+  # before; the USB console's PTY is code only macOS and Linux have, and not the same system's)
+  macos-live:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: fm1-live's tests
+        run: cargo test --release --locked -p fm1-live
+
   deploy:
     # (master alone: a run started by hand on another branch tests it and publishes nothing)
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'

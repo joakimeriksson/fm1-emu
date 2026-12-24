@@ -15,6 +15,11 @@ fm1-map = { path = "../fm1-map" }
 tungstenite = "0.24"
 serde_json = "1"
 
+# --usb's CDC console: a PTY, so a real terminal (screen, minicom) can talk to it
+[target.'cfg(unix)'.dependencies]
+# (0.24: the version minifb's Wayland side has in the lock file already)
+nix = { version = "0.24", default-features = false, features = ["fs", "term"] }
+
 # --exclusive: WASAPI exclusive mode
 [target.'cfg(windows)'.dependencies]
 wasapi = "0.26"

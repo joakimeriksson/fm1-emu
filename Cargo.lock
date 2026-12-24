@@ -648,6 +648,7 @@ dependencies = [
  "fm1-soc",
  "midir",
  "minifb",
+ "nix",
  "rfd",
  "serde_json",
  "tungstenite",
