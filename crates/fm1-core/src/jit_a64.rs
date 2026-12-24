@@ -130,6 +130,18 @@ impl Asm {
     pub fn sub(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.e(0x4b00_0000 | rm << 16 | rn << 5 | rd); }
     pub fn sub_lsl(&mut self, rd: Reg, rn: Reg, rm: Reg, sh: u32) { self.e(0x4b00_0000 | rm << 16 | sh << 10 | rn << 5 | rd); }
     pub fn subs(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.e(0x6b00_0000 | rm << 16 | rn << 5 | rd); }
+    pub fn adds(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.e(0x2b00_0000 | rm << 16 | rn << 5 | rd); }
+    pub fn adcs(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.e(0x3a00_0000 | rm << 16 | rn << 5 | rd); }
+    pub fn sbcs(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.e(0x7a00_0000 | rm << 16 | rn << 5 | rd); }
+    pub fn sub_x(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.e(0xcb00_0000 | rm << 16 | rn << 5 | rd); }
+    /// x(rt) = NZCV in bits 31..28
+    pub fn mrs_nzcv(&mut self, rt: Reg) { self.e(0xd53b_4200 | rt); }
+    pub fn msr_nzcv(&mut self, rt: Reg) { self.e(0xd51b_4200 | rt); }
+    /// w(rd) = w(rn) ^ 0x7fffffff
+    pub fn eor_mask31(&mut self, rd: Reg, rn: Reg) { self.e(0x5200_0000 | 30 << 10 | rn << 5 | rd); }
+    /// x(rn) against w(rm) sign- or zero-extended
+    pub fn cmp_x_sxtw(&mut self, rn: Reg, rm: Reg) { self.e(0xeb20_c000 | rm << 16 | rn << 5 | ZR); }
+    pub fn cmp_x_uxtw(&mut self, rn: Reg, rm: Reg) { self.e(0xeb20_4000 | rm << 16 | rn << 5 | ZR); }
     pub fn cmp(&mut self, rn: Reg, rm: Reg) { self.subs(ZR, rn, rm); }
     pub fn cmp_x(&mut self, rn: Reg, rm: Reg) { self.e(0xeb00_0000 | rm << 16 | rn << 5 | ZR); }
     pub fn neg(&mut self, rd: Reg, rm: Reg) { self.sub(rd, ZR, rm); }
@@ -210,6 +222,12 @@ impl Asm {
     pub fn ldp_post(&mut self, rt1: Reg, rt2: Reg, rn: Reg, off: i32) { self.e(0xa8c0_0000 | (((off / 8) as u32) & 0x7f) << 15 | rt2 << 10 | rn << 5 | rt1); }
 
     // ---------------------------------------------------------------- control
+    pub fn stp_w(&mut self, rt1: Reg, rt2: Reg, rn: Reg, off: i32) { self.e(0x2900_0000 | (((off / 4) as u32) & 0x7f) << 15 | rt2 << 10 | rn << 5 | rt1); }
+    pub fn ldp_w(&mut self, rt1: Reg, rt2: Reg, rn: Reg, off: i32) { self.e(0x2940_0000 | (((off / 4) as u32) & 0x7f) << 15 | rt2 << 10 | rn << 5 | rt1); }
+    /// rd = rn ^ (`ones` ones from bit `shift` up)
+    pub fn eor_mask(&mut self, rd: Reg, rn: Reg, ones: u32, shift: u32) { self.e(0x5200_0000 | ((32 - shift) & 31) << 16 | (ones - 1) << 10 | rn << 5 | rd); }
+    /// flags for rn & (every bit from `from` up, and the lowest `low`)
+    pub fn tst_mask_wrapped(&mut self, rn: Reg, from: u32, low: u32) { self.e(0x7200_0000 | ((32 - from) & 31) << 16 | (32 - from + low - 1) << 10 | rn << 5 | ZR); }
     pub fn b(&mut self, l: Label) { self.fixups.push((self.code.len(), l.0, Fix::B26)); self.e(0x1400_0000); }
     pub fn b_cond(&mut self, c: Cond, l: Label) { self.fixups.push((self.code.len(), l.0, Fix::B19)); self.e(0x5400_0000 | c as u32); }
     pub fn cbz(&mut self, rt: Reg, l: Label) { self.fixups.push((self.code.len(), l.0, Fix::B19)); self.e(0x3400_0000 | rt); }

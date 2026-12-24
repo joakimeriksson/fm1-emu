@@ -982,28 +982,41 @@ fn emit_op<B: Bus>(g: &mut Gen, fast: Fast, idx: u32, next_pc: u32, profile: boo
             g.ind_brk(count, true);
         }
         // ---- everything else: the interpreter's executor for this one op
-        other => {
-            let p = g.kept.op(other);
-            g.a.mov_rr64(RDI, CTX);
-            g.a.mov_ri64(RSI, p as u64);
-            g.idx(RDX, idx);
-            g.a.mov_ri(RCX, next_pc);
-            g.call(op_helper::<B>(&other, profile));
-            let fall = g.a.label();
-            g.a.bt64(RAX, 32); // bit 32: jumped (target in eax)
-            g.a.jcc(Cc::Ae, fall);
-            g.ind_brk(count, true);
-            g.a.bind(fall);
-            bus_used = true;
-            if other.may_jump() {
-                // a jump through the interpreter (`pop` with pc in its mask) that fell
-                // through: leave first if the next tick is due, as after any bus access
-                g.check_brk(next_pc, count, false, 0);
-                g.chain(next_pc, count);
-            }
-        }
+        other => bus_used = emit_exec::<B>(g, other, idx, next_pc, profile),
     }
     bus_used
+}
+
+/// An op through the interpreter's executor (as the AArch64 code's `emit_exec`), its flags set.
+fn emit_exec<B: Bus>(g: &mut Gen, other: Fast, idx: u32, next_pc: u32, profile: bool) -> bool {
+    let count = idx + 1;
+    let p = g.kept.op(other);
+    g.a.mov_rr64(RDI, CTX);
+    g.a.mov_ri64(RSI, p as u64);
+    g.idx(RDX, idx);
+    g.a.mov_ri(RCX, next_pc);
+    g.call(op_helper::<B>(&other, profile));
+    if other.quiet() {
+        return false;
+    }
+    let fall = g.a.label();
+    g.a.bt64(RAX, 32); // bit 32: jumped (target in eax)
+    g.a.jcc(Cc::Ae, fall);
+    g.ind_brk(count, true);
+    g.a.bind(fall);
+    if other.may_jump() {
+        // a jump through the interpreter (`pop` with pc in its mask) that fell
+        // through: leave first if the next tick is due, as after any bus access
+        g.check_brk(next_pc, count, false, 0);
+        g.chain(next_pc, count);
+    }
+    true
+}
+
+/// Native code for one op of a block that is no pair or if-else block, its flags with it when they
+/// are read later.
+fn emit_bop<B: Bus>(g: &mut Gen, op: &crate::BOp, idx: u32, next_pc: u32, profile: bool) -> bool {
+    if op.flags { emit_exec::<B>(g, op.fast, idx, next_pc, profile) } else { emit_op::<B>(g, op.fast, idx, next_pc, profile) }
 }
 
 /// The ops of a block (and an if-else block's then-part), and the chain off its end; `probe`:
@@ -1046,7 +1059,7 @@ fn emit_ops<B: Bus>(g: &mut Gen, ops: &[crate::BOp], swaps: &[(Fast, Fast, u8)],
             let (mut tpc, mut j) = (next_pc, ins + 1);
             for (k, t) in then.iter().enumerate() {
                 let tnext = tpc + t.len as u32;
-                if emit_op::<B>(g, t.fast, j, tnext, profile) && k + 1 < then.len() {
+                if emit_bop::<B>(g, t, j, tnext, profile) && k + 1 < then.len() {
                     g.check_brk_pred(tnext, j + 1, te, ee, next_pc);
                 }
                 (tpc, j) = (tnext, j + 1);
@@ -1058,7 +1071,7 @@ fn emit_ops<B: Bus>(g: &mut Gen, ops: &[crate::BOp], swaps: &[(Fast, Fast, u8)],
             ins = j;
             break;
         }
-        let bus_used = emit_op::<B>(g, op.fast, ins, next_pc, profile);
+        let bus_used = emit_bop::<B>(g, op, ins, next_pc, profile);
         if bus_used && !op.fast.may_jump() {
             // leaving between a glued pair's two instructions: interrupts wait for the second
             g.check_brk(next_pc, ins + 1, op.glue, insns(ops) - (ins + 1));

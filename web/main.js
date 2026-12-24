@@ -68,15 +68,21 @@ function tell(state, text = "") {
   if (typeof window === "undefined" || window.parent === window) return;
   try { window.parent.postMessage({ source: "fm1-emu", type: "tryout", state, text }, location.origin); } catch { /* not ours */ }
 }
+// the last part of a link's path: its file name, where it has one. It is decoded and then split
+// again: a link can carry its path in one part with the slashes written %2F (a storage bucket's
+// object name), and the parts before the last can be a share's key.
+function lastPart(url) {
+  let part = url.pathname.split("/").pop();
+  // (a malformed escape: the name as written, but for its written slashes)
+  try { part = decodeURIComponent(part); } catch { part = part.replace(/%2f/gi, "/").replace(/%5c/gi, "\\"); }
+  return part.split(/[/\\]/).pop() || url.host;
+}
 function linkedFirmware(q) {
   let url;
   try { url = new URL(q.get("package")); } catch { return null; }
   if (url.protocol !== "https:") return null;
-  const raw = url.pathname.split("/").pop() || url.host;
-  let file = raw;
-  try { file = decodeURIComponent(raw); } catch { /* a malformed escape: the name as written */ }
-  file = file.replace(/\.fwsc$/i, "");
-  return { id: "link", name: q.get("name") || file, version: "", author: "", license: "", about: "",
+  const name = q.get("name") || lastPart(url).replace(/\.fwsc$/i, "");
+  return { id: "link", name, version: "", author: "", license: "", about: "",
     repo: url.href, package: url.href, link: true };
 }
 function endTryOut() {
@@ -100,6 +106,9 @@ let mhz = pickedMhz, floorMhz = 0;
 // (an AudioContext refuses any other word)
 const latencyOf = (v) => (["interactive", "balanced", "playback"].includes(v) ? v : null);
 let latency = latencyOf(params.get("latency")) || latencyOf(stored("fm1.latency")) || "interactive";
+
+// whether the browser read that option: one without support for latencyHint (Firefox) never does
+let bufferRead = false;
 
 const canvas = document.getElementById("panel");
 const ctx = canvas.getContext("2d");
@@ -608,11 +617,15 @@ function draw() {
     return;
   }
   const p = ui.panel_draw();
-  const img = new ImageData(new Uint8ClampedArray(mem(), p, W * H * 4), W, H);
-  ctx.putImageData(img, 0, 0);
+  if (p) ctx.putImageData(new ImageData(new Uint8ClampedArray(mem(), p, W * H * 4), W, H), 0, 0);
   requestAnimationFrame(draw);
 }
 requestAnimationFrame(draw);
+// a browser short of memory drops what a canvas holds, and a still panel is not drawn again by itself
+canvas.addEventListener("contextrestored", () => ui.panel_redraw());
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") ui.panel_redraw();
+});
 
 // ---------------------------------------------------------------- input to the machine
 const send = (m) => node && node.port.postMessage(m);
@@ -647,7 +660,10 @@ const NKEY = 37, BTN0 = 37;
 
 // pointer: keys and buttons held while pressed (drag across keys: glissando), knobs dragged
 // up / down or scrolled, MASTER as a pot. Every pointer on its own, so on a touch screen
-// several fingers play a chord, or hold a key while one turns a knob.
+// several fingers play a chord, or hold a key while one turns a knob. With a mouse there is
+// one pointer, so Shift + click leaves a key or button held when the mouse lets go (for a chord,
+// or a firmware's gesture: one button held while another is pressed); a click on it, or Esc,
+// lets it go.
 const at = (e) => {
   const r = canvas.getBoundingClientRect();
   return [(e.clientX - r.left) * (W / r.width), (e.clientY - r.top) * (H / r.height)];
@@ -659,14 +675,20 @@ const yOf = (e) => (view3d ? e.clientY : at(e)[1]);
 const holds = new Uint8Array(64);          // pointers holding each key / button
 function press(id) { if (holds[id]++ === 0) setKey(id, true); }
 function unpress(id) { if (holds[id] && --holds[id] === 0) setKey(id, false); }
+const stuck = new Uint8Array(64);          // keys / buttons left held by a Shift + click
+function unstick(id) { if (stuck[id]) { stuck[id] = 0; unpress(id); } }
+function unstickAll() { for (let id = 0; id < 64; id++) unstick(id); }
 const pointers = new Map();                // pointerId -> { grab, lastY, acc, held }
 function onDown(e) {
   const y = yOf(e);
-  const p = { grab: hitOf(e), lastY: y, acc: 0, held: -1 };
+  const p = { grab: hitOf(e), lastY: y, acc: 0, held: -1, stick: false };
   pointers.set(e.pointerId, p);
   e.currentTarget.setPointerCapture(e.pointerId);
   if (p.grab >= 100 && p.grab < 200) {
+    // a key or button left held: this click lets it go, and presses nothing
+    if (stuck[p.grab - 100]) { unstick(p.grab - 100); p.grab = -1; return; }
     p.held = p.grab - 100;
+    p.stick = e.shiftKey;
     // SMK-37: a key hit further down sounds harder
     if (board === 1 && p.held < NKEY) setVelocity(ui.panel_hit_y());
     press(p.held);
@@ -684,6 +706,7 @@ function onMove(e) {
   const y = yOf(e);
   const keys = board === 1 ? [0, NKEY] : [14, 41];
   if (p.grab >= 100 && p.grab < 200 && p.held >= keys[0] && p.held < keys[1]) {
+    if (p.stick) return;                       // a key being left held stays the one clicked
     const h = hitOf(e);                        // glissando over the note keys
     if (h >= 100 + keys[0] && h < 100 + keys[1] && h - 100 !== p.held) {
       unpress(p.held);
@@ -705,7 +728,8 @@ function onMove(e) {
 const release = (e) => {
   const p = pointers.get(e.pointerId);
   if (!p) return;
-  if (p.held >= 0) unpress(p.held);
+  // (a Shift + click: the pointer's hold stays as the key's, until a click on it or Esc)
+  if (p.held >= 0) { if (p.stick && !stuck[p.held]) stuck[p.held] = 1; else unpress(p.held); }
   if (board === 1 && p.grab >= 200 && p.grab < 216) setAnalog(p.grab - 200, 0);   // a pad let go
   if (board === 1 && p.grab === 400) setAnalog(20, PITCH_REST);                   // the pitch wheel springs back
   pointers.delete(e.pointerId);
@@ -774,7 +798,7 @@ set3d(want3d());
 boardChanged = () => set3d(want3d());   // the SMK-37 has no 3D model: its flat panel
 
 // computer keyboard: A W S E D F T G Y H U J K O L P ; ' = C4..F5, Z X OCT- OCT+, Space PLAY,
-// Shift+Space REC, 1..0 FX SCL ENV LFO EDIT GLO HOME SAVE ARP SEQ, arrows / , . encoders. SMK-37:
+// Shift+Space REC, 1..0 FX SEL ENV LFO EDIT GLO HOME SAVE ARP SEQ, arrows / , . encoders. SMK-37:
 // the same notes (keys 12..29), Z X OCTAVE- / +, Space SEQ PLAY, Shift+Space SEQ REC, 1..8 the top
 // pads, arrows K1 / K2, , . K3. (REC was R, in the gap of the black keys' row: a slip started a
 // recording.)
@@ -796,6 +820,7 @@ function keyId(k, shift = false) {
 }
 const padKey = (k) => (board === 1 && /^[1-8]$/.test(k) ? Number(k) - 1 : -1);
 addEventListener("keydown", (e) => {
+  if (e.key === "Escape") { unstickAll(); return; }
   if (e.metaKey || e.ctrlKey || e.target instanceof HTMLSelectElement) return;
   if (ENC_KEYS[e.key]) { e.preventDefault(); turn(...ENC_KEYS[e.key]); return; }
   const pad = padKey(e.key);
@@ -812,7 +837,8 @@ addEventListener("keyup", (e) => {
   if (pad >= 0) { setAnalog(pad, 0); return; }
   const id = held.get(e.code) ?? keyId(e.key, e.shiftKey);
   held.delete(e.code);
-  if (id >= 0) setKey(id, false);
+  // (a key the mouse holds, or left held by a Shift + click, stays down: its click or Esc lets it go)
+  if (id >= 0 && !holds[id]) setKey(id, false);
 });
 
 // ---------------------------------------------------------------- MIDI in (Web MIDI)
@@ -844,7 +870,7 @@ function midiMessage(e) {
     if ((st === 0x90 || st === 0x80) && k >= 0 && k < NKEY) {
       const on = st === 0x90 && bytes[2] > 0;
       if (on) setVelocity((bytes[2] - 1) / 126);
-      setKey(k, on);
+      if (on || !holds[k]) setKey(k, on);       // (a note off leaves a key the mouse holds)
     } else if (st === 0xe0) {
       const bend = ((bytes[2] << 7) | bytes[1]) - 8192;
       setAnalog(20, PITCH_REST + (bend >= 0 ? bend / 8191 * (640 - PITCH_REST) : bend / 8192 * (PITCH_REST - 445)));
@@ -1034,17 +1060,34 @@ const perf = {
     }
     warnBox.hidden = false;
   },
-  // for a bug report: what the device is and how it kept up
-  report() {
+  // for a public bug report: what ran, what the device is and how it kept up, as a Markdown code block.
+  // What it holds is listed for the user in index.html and smk37/index.html (#perfwarn-copy's title).
+  report(processor) {
     const r = (v, d = 0) => (Number.isFinite(v) ? v.toFixed(d) : "?");
     const loads = this.loads.map((l) => Math.round(100 * l)), jit = this.jit;
+    const on = running || { fw, mhz }, firmware = [on.fw.id, on.fw.version];
+    // (a link's name is anyone's text: a backtick in it could end the code block)
+    const quoted = (s) => JSON.stringify(s.replaceAll("`", "'").slice(0, 60));
+    if (on.fw.id === "local") firmware.push(quoted(on.fw.name));
+    if (on.fw.link) {
+      // (any other part of the address can be a share's key, the last one too unless it is a .fwsc file;
+      // a link without &name= is named after that last part)
+      const url = new URL(on.fw.package), last = lastPart(url);
+      if (on.fw.name !== last) firmware.push(quoted(on.fw.name));
+      firmware.push(`from ${url.origin}${/\.fwsc$/i.test(last) ? `, file ${quoted(last)}` : ""}`);
+    }
+    const build = /[?&]v=([\w.-]+)/.exec(document.querySelector('script[src^="main.js"]')?.src)?.[1];
     return [
-      `FM-1 emulator report (${location.origin}${location.pathname})`,
-      `firmware: ${fw.id} ${fw.version || ""} · clock ${mhz} MHz · JIT ${params.get("jit") === "0" ? "off" : "on"}` +
+      "```",
+      `FM-1 emulator report (${location.origin}${location.pathname} · build ${build ?? "?"})`,
+      `firmware: ${firmware.filter(Boolean).join(" ")} · package ${running?.record.hash.slice(0, 16) ?? "?"} · ` +
+        `clock ${on.mhz} MHz · JIT ${params.get("jit") === "0" ? "off" : "on"}` +
         (CHIP === "p25q80" ? "" : ` · flash ${CHIP}`),
       `browser: ${navigator.userAgent}`,
-      `cores: ${navigator.hardwareConcurrency ?? "?"} · memory: ${navigator.deviceMemory ?? "?"} GB`,
-      `audio: ${ac ? `${ac.sampleRate} Hz, buffer "${latency}", base latency ${r(1000 * (ac.baseLatency ?? NaN), 1)} ms, ` +
+      `cores: ${navigator.hardwareConcurrency ?? "?"} · memory: ${navigator.deviceMemory ?? "?"} GB · processor: ${processor ||
+        (/Macintosh/.test(navigator.userAgent) ? "? (browsers say Intel on every Mac)" : "?")}`,
+      `audio: ${ac ? `${ac.sampleRate} Hz, buffer "${latency}"${bufferRead ? "" : " (this browser did not read it)"}, ` +
+        `base latency ${r(1000 * (ac.baseLatency ?? NaN), 1)} ms, ` +
         `output latency ${r(1000 * (ac.outputLatency ?? NaN), 1)} ms` : "not started"}`,
       `speed (emulated time per time spent emulating, last ${this.speeds.length} s): ${this.speeds.map((v) => r(v, 2)).join(" ")}x real time`,
       `load (last ${loads.length} s): ${loads.join(" ")}% · worst quantum since the audio started ${r(this.worst, 1)} ms of ${r(128 / 44.1, 1)}`,
@@ -1054,16 +1097,20 @@ const perf = {
       `jit: ${jit ? `${jit.regions} regions compiled, ${jit.failed} failed${jit.error ? ` (${jit.error})` : ""} · ` +
         `compiling took ${r(jit.compileMs)} ms, the longest ${r(jit.compileMaxMs, 1)} ms` : "?"}`,
       `emulated: ${frame ? r(frame.ms / 1000, 1) : "?"} s · short audio quanta: ${frame?.short ?? "?"}`,
+      "```",
     ].join("\n");
   },
 };
 document.getElementById("perfwarn-copy").addEventListener("click", async (e) => {
-  const b = e.currentTarget;
+  const b = e.currentTarget, ua = navigator.userAgentData;
+  // (awaited only where there is one: Safari copies only while it still handles the click)
+  const processor = ua?.getHighEntropyValues && (await ua.getHighEntropyValues(["architecture"]).catch(() => null))?.architecture;
+  const text = perf.report(processor);
   try {
-    await navigator.clipboard.writeText(perf.report());
+    await navigator.clipboard.writeText(text);
     b.textContent = "Copied";
   } catch {
-    prompt("Copy this report:", perf.report());     // (no clipboard access: let them copy it)
+    prompt("Copy this report:", text);     // (no clipboard access: let them copy it)
   }
   setTimeout(() => { b.textContent = "Copy a report"; }, 2000);
 });
@@ -1230,7 +1277,10 @@ function boot(options = {}) {
       floorMhz = floor;
       mhzSel.value = clock;
       showFirmware();
-      down.fill(0); holds.fill(0); pointers.clear(); encClicks.fill(0);
+      // every key let go on the machine that runs, before the page forgets it holds them: if this
+      // boot fails, that machine plays on, and a key left held would sound with nothing to let it go
+      for (let id = 0; id < 64; id++) if (down[id]) setKey(id, false);
+      down.fill(0); holds.fill(0); stuck.fill(0); pointers.clear(); encClicks.fill(0);
       frame = last = null;
       booting = seq;
       perf.reset();
@@ -1325,7 +1375,8 @@ function show(session) {
 
 // the audio graph: a context with the chosen buffer, the emulator's worklet node in it
 async function startAudio(auto = false) {
-  ac = new AudioContext({ sampleRate: 44100, latencyHint: latency });
+  bufferRead = false;
+  ac = new AudioContext({ sampleRate: 44100, get latencyHint() { bufferRead = true; return latency; } });
   // (auto: without a click, only where the browser lets this page play: else the context is closed again)
   if (auto && ac.state !== "running" && !await new Promise((resolve) => {
     const timer = setTimeout(() => resolve(false), 500);

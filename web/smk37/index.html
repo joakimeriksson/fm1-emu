@@ -22,7 +22,7 @@
 <header class="site">
   <div class="wrap">
     <a class="brand" href="../"><span class="logo" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M2 11C4 3 6 3 8 8s4 5 6-3"/></svg></span><span class="wordmark"><b>fm1-emu</b><small>the M-VAVE FM-1 and SMK-37, emulated</small></span></a>
-    <!-- release:pill --><a class="ver" href="https://github.com/joakimeriksson/fm1-emu/releases/tag/v0.6.0" title="Release notes and downloads for 0.6.0">v0.6.0</a><!-- /release:pill -->
+    <!-- release:pill --><a class="ver" href="https://github.com/joakimeriksson/fm1-emu/releases/tag/v0.6.1" title="Release notes and downloads for 0.6.1">v0.6.1</a><!-- /release:pill -->
     <nav class="devices" aria-label="Device"><a href="../">FM-1</a><span aria-current="page">SMK-37</span></nav>
     <nav class="sitenav" aria-label="Site">
       <a href="#firmwares">Firmwares</a><a href="#guide">Guide</a><a href="#plugin">DAW plugin</a><a href="../dev/">Developers</a>
@@ -58,7 +58,7 @@
         <p id="perfwarn-text"></p>
         <div class="acts">
           <button type="button" id="perfwarn-fix" class="primary"></button>
-          <button type="button" id="perfwarn-copy" title="A short text about this device and how it kept up, to paste into a bug report">Copy a report</button>
+          <button type="button" id="perfwarn-copy" title="A text to paste into a bug report: the page's build, the firmware (with your file's name, or a linked package's site and file name), the start of the package's hash, your browser and processor, and how this device kept up">Copy a report</button>
           <a href="https://github.com/joakimeriksson/fm1-emu/issues/new" target="_blank" rel="noopener">Report on GitHub ↗</a>
           <button type="button" id="perfwarn-close" aria-label="Dismiss">✕</button>
         </div>
@@ -80,6 +80,7 @@
         <span class="keyb"><kbd>Space</kbd> SEQ PLAY</span>
         <span class="keyb"><kbd>1</kbd>…<kbd>8</kbd> pads</span>
         <span class="keyb">a key clicked lower plays harder</span>
+        <span class="keyb"><kbd>Shift</kbd> + click holds a key or button</span>
         <span class="touch">Play chords with several fingers · drag faders, wheels and knobs</span>
         <a class="more" href="#guide">How to use it ↓</a>
       </p>
@@ -211,6 +212,9 @@
         <ul>
           <li>Click a key, or drag across the keys for a glissando. A key hit near its far end plays harder: the
             emulator closes the key's second contact sooner, which is how the SMK-37 measures velocity.</li>
+          <li><kbd>Shift</kbd> + click leaves a key or button held down when you let go of the mouse: for a chord, or
+            for a firmware's gesture of one button held while another is pressed. Click it again, or press
+            <kbd>Esc</kbd>, to let it go.</li>
           <li>Press a pad to hit it. Drag a fader, or scroll over it. The pitch wheel springs back when you let go; the
             mod wheel stays.</li>
           <li>Drag a knob up or down, or scroll over it.</li>

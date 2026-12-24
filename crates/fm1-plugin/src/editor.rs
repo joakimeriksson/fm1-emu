@@ -25,6 +25,8 @@ struct Ui {
     buf: Vec<u32>,
     rgba: Vec<u8>,
     tex: Option<egui::TextureHandle>,
+    /// what `tex` shows
+    drawn: panel::Drawn,
     down: [bool; 64],
     enc_clicks: [i32; 8],
     turning: [u32; 9],
@@ -32,6 +34,8 @@ struct Ui {
     analog: [u16; 23],
     grab: Option<Grab>,
     wheel_acc: f32,
+    /// `Fm1Params::flash_changes` as last passed on to the host
+    flash_seen: u32,
     msg: String,
     msg_until: Option<std::time::Instant>,
     /// the file dialog's answer, while it is open
@@ -59,12 +63,14 @@ impl Default for Ui {
             buf: Vec::new(),
             rgba: Vec::new(),
             tex: None,
+            drawn: panel::Drawn::default(),
             down: [false; 64],
             enc_clicks: [0; 8],
             turning: [0; 9],
             analog,
             grab: None,
             wheel_acc: 0.0,
+            flash_seen: 0,
             msg: String::new(),
             msg_until: None,
             picking: None,
@@ -81,14 +87,33 @@ impl Default for Ui {
 
 const NKEY: i32 = 37;
 
+/// `flash_rev`'s next value: one more than the project holds now, wrapping at 256, so it always
+/// differs from the value a host restored (the counter that drives it starts at 0 in a new
+/// instance, while the parameter comes back from the project).
+fn next_flash_rev(current: i32) -> i32 {
+    (current + 1) % 256
+}
+
 pub fn create(params: Arc<Fm1Params>, link: Arc<Link>) -> Option<Box<dyn Editor>> {
     // (the state outlives a window: one opened again has a new egui context, so the panel's
     // texture, which belongs to the old one, is made again)
-    let build = |_: &egui::Context, ui: &mut Ui| {
+    let params_build = params.clone();
+    let build = move |_: &egui::Context, ui: &mut Ui| {
         ui.tex = None;
+        ui.drawn = panel::Drawn::default();
         ui.grab = None;
+        ui.flash_seen = params_build.flash_changes.load(std::sync::atomic::Ordering::Relaxed);
     };
     create_egui_editor(params.editor_state.clone(), Ui::default(), build, move |ctx, setter, ui| {
+        // The firmware wrote its flash: the host is told a parameter moved, the only way it learns
+        // the state it would save is another now (see `Fm1Params::flash_rev`).
+        let changes = params.flash_changes.load(std::sync::atomic::Ordering::Relaxed);
+        if changes != ui.flash_seen {
+            ui.flash_seen = changes;
+            setter.begin_set_parameter(&params.flash_rev);
+            setter.set_parameter(&params.flash_rev, next_flash_rev(params.flash_rev.value()));
+            setter.end_set_parameter(&params.flash_rev);
+        }
         let (lcd, leds, pads, board, booted, halted, speed, late) = {
             let v = link.shared.view.lock().unwrap();
             (v.lcd.clone(), v.leds, v.pads, v.board, v.booted, v.halted, v.speed, v.late)
@@ -97,6 +122,7 @@ pub fn create(params: Arc<Fm1Params>, link: Arc<Link>) -> Option<Box<dyn Editor>
             ui.board = board;
             ui.base = if board == Board::Smk37 { panel_smk::base() } else { panel::base(panel::Theme::by_name("default")) };
             ui.buf = vec![0; ui.base.len()];
+            ui.drawn = panel::Drawn::default();
         }
         let smk = board == Board::Smk37;
         let (w, h) = if smk { (panel_smk::W, panel_smk::H) } else { (panel::W, panel::H) };
@@ -386,8 +412,8 @@ pub fn create(params: Arc<Fm1Params>, link: Arc<Link>) -> Option<Box<dyn Editor>
                 }
             }
 
-            // the panel
-            if smk {
+            // the panel, when it shows something else than the texture does
+            let changed = if smk {
                 let a = &ui.analog;
                 let st = panel_smk::State {
                     lcd: &lcd,
@@ -401,7 +427,11 @@ pub fn create(params: Arc<Fm1Params>, link: Arc<Link>) -> Option<Box<dyn Editor>
                     pitch: a[fm1_soc::smk::ANALOG_PITCH as usize],
                     modw: a[fm1_soc::smk::ANALOG_MOD as usize],
                 };
-                panel_smk::draw(&mut ui.buf, &ui.base, &st);
+                let changed = st.changed(&mut ui.drawn, ());
+                if changed {
+                    panel_smk::draw(&mut ui.buf, &ui.base, &st);
+                }
+                changed
             } else {
                 let st = panel::State {
                     lcd: &lcd,
@@ -411,22 +441,28 @@ pub fn create(params: Arc<Fm1Params>, link: Arc<Link>) -> Option<Box<dyn Editor>
                     leds: &leds,
                     turning: &std::array::from_fn(|i| ui.turning[i]),
                 };
-                panel::draw(&mut ui.buf, &ui.base, &st, panel::Theme::by_name("default"));
-                if ui.labels {
-                    if let Some(p) = &ui.map_profile {
-                        crate::labels::draw(&mut ui.buf, p, learning);
+                let changed = st.changed(&mut ui.drawn, ui.labels.then_some((ui.map_rev, learning)));
+                if changed {
+                    panel::draw(&mut ui.buf, &ui.base, &st, panel::Theme::by_name("default"));
+                    if ui.labels {
+                        if let Some(p) = &ui.map_profile {
+                            crate::labels::draw(&mut ui.buf, p, learning);
+                        }
                     }
                 }
-            }
+                changed
+            };
             for t in ui.turning.iter_mut() {
                 *t = t.saturating_sub(1);
             }
-            ui.rgba.clear();
-            ui.rgba.extend(ui.buf.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]));
-            let img = egui::ColorImage::from_rgba_unmultiplied([w, h], &ui.rgba);
-            match ui.tex.as_mut() {
-                Some(t) if t.size() == [w, h] => t.set(img, egui::TextureOptions::LINEAR),
-                _ => ui.tex = Some(ctx.load_texture("panel", img, egui::TextureOptions::LINEAR)),
+            if changed {
+                ui.rgba.clear();
+                ui.rgba.extend(ui.buf.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]));
+                let img = egui::ColorImage::from_rgba_unmultiplied([w, h], &ui.rgba);
+                match ui.tex.as_mut() {
+                    Some(t) if t.size() == [w, h] => t.set(img, egui::TextureOptions::LINEAR),
+                    _ => ui.tex = Some(ctx.load_texture("panel", img, egui::TextureOptions::LINEAR)),
+                }
             }
             if let Some(t) = &ui.tex {
                 c.painter().image(t.id(), rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
@@ -631,4 +667,20 @@ fn slide(ui: &mut Ui, link: &Link, ctl: i32, y: f32) {
 fn velocity(link: &Link, f: f32) {
     let us = (80000f32.ln() + (2000f32.ln() - 80000f32.ln()) * f.clamp(0.0, 1.0)).exp();
     let _ = link.cmds.send(Cmd::Vel(us as u32));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::next_flash_rev;
+
+    /// A host restored the parameter at n and one flash write follows: the next value must differ
+    /// from n, or a host that compares values sees no change and drops that edit. The counter that
+    /// drives it restarts at 0 in a new instance, so n and the counter cannot be compared.
+    #[test]
+    fn one_flash_write_moves_off_what_a_host_restored() {
+        assert_ne!(next_flash_rev(1), 1);
+        assert_eq!(next_flash_rev(1), 2);
+        assert_eq!(next_flash_rev(255), 0);
+        assert_eq!(next_flash_rev(0), 1);
+    }
 }

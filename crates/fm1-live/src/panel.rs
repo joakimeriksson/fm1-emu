@@ -4,6 +4,9 @@
 //! middle, KNOB1-4 and two rows of six buttons on the right, and the 27
 //! pill keys (F3..G5) across the bottom.
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
 pub const W: usize = 1280;
 pub const H: usize = 820;
 pub const LCD_X: usize = 370;
@@ -127,7 +130,7 @@ pub const POT: (f32, f32, f32) = (110.0, 135.0, 44.0);
 pub fn buttons() -> Vec<(&'static str, u8, usize, usize, usize, usize)> {
     let mut v = vec![("OCT-", 0, 62, 398, 112, 44), ("OCT+", 1, 186, 398, 112, 44)];
     let rows: [[(&str, u8); 6]; 2] = [
-        [("FX", 2), ("SCL", 3), ("ENV", 4), ("LFO", 5), ("EDIT", 6), ("GLO", 7)],
+        [("FX", 2), ("SEL", 3), ("ENV", 4), ("LFO", 5), ("EDIT", 6), ("GLO", 7)],
         [("HOME", 8), ("SAVE", 9), ("ARP", 10), ("SEQ", 11), ("PLAY", 12), ("REC", 13)],
     ];
     for (r, row) in rows.iter().enumerate() {
@@ -377,9 +380,56 @@ pub struct State<'a> {
 
 /// LED fraction -> brightness: a fully lit LED is on ~1 tick in 11. As the eye sees it (about the square root of the
 /// light), so the firmware's glow, a lit LED's ~1/24 (fm1_input.h FM1_GLOW_NS), shows as the dim light it is on the
-/// panel instead of nothing.
+/// panel instead of nothing. Less than one step of a colour is 0: the average of a LED put out nears 0 and never is 0.
 fn bright(f: f32) -> f32 {
-    (f / 0.08).clamp(0.0, 1.0).sqrt()
+    let led = (f / 0.08).clamp(0.0, 1.0).sqrt();
+    if led < 1.0 / 255.0 { 0.0 } else { led }
+}
+
+/// A button's caption is dark over a LED this bright.
+fn dark_caption(led: f32) -> bool {
+    led > 0.5
+}
+
+/// What a panel was last drawn from.
+#[derive(Default)]
+pub struct Drawn {
+    lcd: Vec<u16>,
+    leds: Vec<f32>,
+    controls: u64,
+}
+
+/// A LED's step on the panel: its level is an average that moves on every read, also with the LED
+/// steady, so an exact compare never finds a still panel. Out (0) and full on (1) are always drawn:
+/// a LED that stops there would keep the tint of the step before.
+const LED_SEEN: f32 = 1.0 / 32.0;
+
+impl Drawn {
+    /// Whether the panel has to be drawn again for this screen, these LEDs (as bright as drawn) and
+    /// controls; it then counts as drawn.
+    pub fn update(&mut self, lcd: &[u16], leds: impl Iterator<Item = f32>, controls: impl Hash) -> bool {
+        let leds: Vec<f32> = leds.collect();
+        let mut h = DefaultHasher::new();
+        controls.hash(&mut h);
+        let controls = h.finish();
+        let same = |a: f32, b: f32| a == b || (a > 0.0 && a < 1.0 && (a - b).abs() <= LED_SEEN);
+        let same_leds = leds.len() == self.leds.len() && leds.iter().zip(&self.leds).all(|(&a, &b)| same(a, b));
+        if controls == self.controls && same_leds && lcd == self.lcd {
+            return false;
+        }
+        self.lcd.clear();
+        self.lcd.extend_from_slice(lcd);
+        (self.leds, self.controls) = (leds, controls);
+        true
+    }
+}
+
+impl State<'_> {
+    /// `Drawn::update` for this state, with `over`: what else is drawn over the panel.
+    pub fn changed(&self, drawn: &mut Drawn, over: impl Hash) -> bool {
+        let captions = self.leds.map(|f| dark_caption(bright(f)));
+        drawn.update(self.lcd, self.leds.iter().map(|&f| bright(f)), (self.enc_clicks, self.pot, self.down, self.turning, captions, over))
+    }
 }
 
 pub fn draw(buf: &mut [u32], base: &[u32], st: &State, theme: &Theme) {
@@ -412,7 +462,7 @@ pub fn draw(buf: &mut [u32], base: &[u32], st: &State, theme: &Theme) {
         let off = if down { 2.0 } else { 0.0 };
         let (top, bot) = (mix(theme.btn_top, tint, led * 0.85), mix(theme.btn_bot, tint, led * 0.7));
         rrect(buf, x as f32, y as f32 + off, w as f32, h as f32, 9.0, top, bot);
-        let ink = if led > 0.5 { 0x2a1a03 } else { theme.btn_ink };
+        let ink = if dark_caption(led) { 0x2a1a03 } else { theme.btn_ink };
         text(buf, (x + w / 2) as f32, (y + h / 2) as f32 - 7.0 + off, name, 2, ink);
     }
     // note keys: pills with a ridge; pressed and lit keys glow
@@ -430,6 +480,75 @@ pub fn draw(buf: &mut [u32], base: &[u32], st: &State, theme: &Theme) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_still_panel_is_drawn_once_and_a_changed_one_again() {
+        let (lcd, leds) = (vec![0u16; 240 * 240], [0.04f32; 41]);
+        let still = State { lcd: &lcd, enc_clicks: &[0; 7], pot: 0, down: &[false; 41], leds: &leds, turning: &[0; 8] };
+        let mut drawn = Drawn::default();
+        assert!(still.changed(&mut drawn, 0), "a first panel is drawn");
+        assert!(!still.changed(&mut drawn, 0), "the same one is not");
+
+        let mut px = lcd.clone();
+        px[57_599] = 1;
+        let mut down = [false; 41];
+        down[40] = true;
+        let mut lit = leds;
+        lit[12] = 0.06;
+        for (what, st) in [
+            ("a pixel", State { lcd: &px, ..still }),
+            ("an encoder", State { enc_clicks: &[0, 0, 0, 0, 0, 0, 1], ..still }),
+            ("the pot", State { pot: 1, ..still }),
+            ("a key", State { down: &down, ..still }),
+            ("a LED", State { leds: &lit, ..still }),
+            ("a knob's glow", State { turning: &[0, 0, 0, 0, 0, 0, 0, 1], ..still }),
+        ] {
+            assert!(st.changed(&mut drawn, 0), "{what}");
+            assert!(!st.changed(&mut drawn, 0), "{what}, drawn");
+            assert!(still.changed(&mut drawn, 0), "{what}, back");
+        }
+        assert!(still.changed(&mut drawn, 1), "what is drawn over the panel");
+    }
+
+    #[test]
+    fn a_steady_leds_drift_is_not_a_change_but_a_slow_fade_is() {
+        let lcd = vec![0u16; 240 * 240];
+        let mut drawn = Drawn::default();
+        let mut at = |f: f32| State { lcd: &lcd, enc_clicks: &[0; 7], pot: 0, down: &[false; 41], leds: &[f; 41], turning: &[0; 8] }.changed(&mut drawn, 0);
+        assert!(at(0.04));
+        assert!((0..100).all(|i| !at(0.04 + 0.0005 * (i % 3) as f32)), "drift");
+        assert!((0..100).any(|i| at(0.04 + 0.0004 * i as f32)), "a fade in steps each too small to see");
+    }
+
+    #[test]
+    fn a_led_that_fades_out_or_comes_full_on_is_drawn_there() {
+        let lcd = vec![0u16; 240 * 240];
+        let mut drawn = Drawn::default();
+        let mut at = |f: f32| State { lcd: &lcd, enc_clicks: &[0; 7], pot: 0, down: &[false; 41], leds: &[f; 41], turning: &[0; 8] }.changed(&mut drawn, 0);
+        // (`led_shown`'s average of a dim LED put out: it nears 0 and never is 0)
+        let (mut f, mut shown) = (0.004f32, 0.0);
+        for _ in 0..1000 {
+            if at(f) {
+                shown = bright(f);
+            }
+            f -= 0.33 * f;
+        }
+        assert!(f > 0.0);
+        assert_eq!(shown, 0.0, "out");
+        assert!(at(0.079));
+        assert!(at(0.08), "full on");
+        assert!((0..100).all(|i| !at(0.08 - 0.0005 * (i % 3) as f32)), "drift just under full on");
+    }
+
+    #[test]
+    fn a_led_that_turns_its_caption_dark_is_a_change() {
+        // (brightness 0.49 to 0.51: a step too small to see but for the caption's colour)
+        let lcd = vec![0u16; 240 * 240];
+        let mut drawn = Drawn::default();
+        let mut at = |b: f32| State { lcd: &lcd, enc_clicks: &[0; 7], pot: 0, down: &[false; 41], leds: &[b * b * 0.08; 41], turning: &[0; 8] }.changed(&mut drawn, 0);
+        assert!(at(0.49));
+        assert!(at(0.51));
+    }
 
     #[test]
     fn theme_struct_has_all_color_fields() {
