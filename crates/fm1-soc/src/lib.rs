@@ -647,7 +647,8 @@ impl Soc {
         if old.cable {
             self.usb.plug(self.periph.hz);
         }
-        self.usb.keep_recording(&mut old); // (a computer's recording goes on across the reset)
+        self.usb.keep_recording(&mut old); // (a computer's recording goes on across the reset,
+        self.usb.keep_console(&mut old); // and its terminal stays)
         (self.paused, self.lock_owner, self.cpu1_release, self.cpu1_released_once, self.crc) = ([false; 2], None, false, false, 0);
         (self.cpu1_idle, self.cpu1_fault) = (false, None);
         (self.cpu1_running, self.waits) = (false, [None; 2]);

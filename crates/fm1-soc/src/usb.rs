@@ -27,7 +27,9 @@
 //! then enumeration (device descriptor, SET_ADDRESS, the configuration and the product
 //! string, SET_CONFIGURATION), then a USB-MIDI device's bulk endpoints: one OUT packet a frame
 //! from what the computer sends (`midi_send`), one IN poll a frame into what it receives
-//! (`midi_take`). USB audio (`audio_record`, fm1-live FM1_USB_WAV): a USB Audio Class 1
+//! (`midi_take`). A CDC-ACM serial console is opened only when asked for (`cdc_open`, which
+//! fm1-live does once it has a PTY for it): SET_CONTROL_LINE_STATE, then its bulk endpoints as
+//! MIDI's, raw bytes (`cdc_send`, `cdc_take`). USB audio (`audio_record`, fm1-live FM1_USB_WAV): a USB Audio Class 1
 //! device's audio streaming interface with an isochronous IN endpoint is recorded as a
 //! computer's recording program does: SET_INTERFACE to the alternate setting that has the
 //! endpoint, SET_CUR of its sampling frequency (when its class-specific endpoint descriptor has
@@ -139,6 +141,17 @@ struct Ctl {
     out: Vec<u8>,
     /// Frames this stage has been NAKed (a stuck device is given up on).
     naks: u32,
+    owner: Owner,
+}
+
+/// Whose control transfer is under way. There is one endpoint 0, so one transfer at a time: a
+/// function moves on (`Usb::control`) only the one it started, and starts one only when none is.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+enum Owner {
+    #[default]
+    Enumeration,
+    Audio,
+    Cdc,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
@@ -183,7 +196,8 @@ enum AudioStep {
 /// A USB CDC-ACM (serial) function: where it is in being opened.
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 enum CdcStep {
-    /// Not found in the configuration, or configuration not reached yet.
+    /// Not opened: no console on the device, nobody here who wants it (`cdc_open`), or
+    /// endpoint 0 is still another function's.
     #[default]
     Off,
     /// SET_CONTROL_LINE_STATE (DTR + RTS) to the communications interface, in flight.
@@ -191,6 +205,26 @@ enum CdcStep {
     /// The bulk endpoints move data; the host side's "the port is open" (DTR asserted).
     Open,
 }
+
+/// A USB CDC-ACM function as the configuration describes it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CdcAcm {
+    /// The communications interface (SET_CONTROL_LINE_STATE goes to it) and its data interface.
+    pub comm_if: u8,
+    pub data_if: u8,
+    /// The data interface's bulk endpoints, and the most the OUT one takes in a packet.
+    pub in_ep: u8,
+    pub out_ep: u8,
+    pub out_max: u16,
+    /// It takes SET_CONTROL_LINE_STATE (the ACM descriptor's bmCapabilities bit 1; assumed
+    /// where there is no such descriptor).
+    pub line_state: bool,
+}
+
+/// The most console bytes held each way: the device's output nobody has taken (the oldest go
+/// first), and what waits to go to a device that does not read (no more is accepted).
+const CDC_IN_MAX: usize = 64 * 1024;
+const CDC_OUT_MAX: usize = 4 * 1024;
 
 /// A USB audio device's stream as its configuration describes it: the audio streaming
 /// interface's alternate setting with an isochronous IN endpoint, and its Type I format.
@@ -231,6 +265,8 @@ pub enum UsbEvent {
     Detached,
     /// Enumeration failed.
     Failed(String),
+    /// The console did not take SET_CONTROL_LINE_STATE (why); it is used all the same.
+    CdcLineState(String),
 }
 
 #[derive(Default)]
@@ -269,14 +305,12 @@ pub struct Usb {
     out_q: VecDeque<[u8; 4]>,
     in_q: VecDeque<[u8; 4]>,
     rx_sysex: Vec<u8>,
-    /// USB CDC-ACM: the communications interface (for SET_CONTROL_LINE_STATE) and the data
-    /// interface's bulk endpoints, found the same way `find_midi` finds MIDI's.
-    cdc_comm_if: u8,
-    cdc_in_ep: u8,
-    cdc_out_ep: u8,
+    /// USB CDC-ACM: somebody here wants the console (`cdc_open`), the one found, where it is.
+    cdc_want: bool,
+    cdc: Option<CdcAcm>,
     cdc_step: CdcStep,
     /// Host -> device (what a connected terminal typed), device -> host (the console's output),
-    /// byte-oriented: CDC has no USB-MIDI-style event framing.
+    /// byte-oriented: CDC has no USB-MIDI-style event framing. Bounded: CDC_OUT_MAX, CDC_IN_MAX.
     cdc_out_q: VecDeque<u8>,
     cdc_in_q: VecDeque<u8>,
     /// Bytes moved each way, for the front end (`UsbPorts`-style diagnostics).
@@ -320,6 +354,13 @@ impl Usb {
         self.audio = std::mem::take(&mut old.audio);
         (self.audio_rate, self.audio_packets, self.audio_empty, self.audio_underruns) =
             (old.audio_rate, old.audio_packets, old.audio_empty, old.audio_underruns);
+    }
+
+    /// After a chip reset too: the console stays wanted, and what it printed last is not lost.
+    pub fn keep_console(&mut self, old: &mut Usb) {
+        self.cdc_want = old.cdc_want;
+        self.cdc_in_q = std::mem::take(&mut old.cdc_in_q);
+        (self.cdc_in_bytes, self.cdc_out_bytes) = (old.cdc_in_bytes, old.cdc_out_bytes);
     }
 
     /// Record the device's USB audio (if it has any) at `rate` Hz, as a computer's recording
@@ -758,6 +799,7 @@ impl Usb {
                 self.ctl = None;
                 self.out_q.clear();
                 self.audio_step = AudioStep::Off;
+                self.cdc = None;
                 self.cdc_step = CdcStep::Off;
                 self.cdc_out_q.clear();
             }
@@ -807,7 +849,11 @@ impl Usb {
     }
 
     /// Control transfer transactions for this frame; Some(data) when the transfer is done.
-    fn control(&mut self, dma: &mut dyn Dma) -> Result<Option<Vec<u8>>, String> {
+    /// Only of `owner`'s own transfer: another function's is left alone (None, as not done yet).
+    fn control(&mut self, dma: &mut dyn Dma, owner: Owner) -> Result<Option<Vec<u8>>, String> {
+        if self.ctl.as_ref().is_some_and(|c| c.owner != owner) {
+            return Ok(None);
+        }
         let addr = self.addr;
         for _ in 0..8 {
             let Some(mut c) = self.ctl.take() else { return Ok(None) };
@@ -868,7 +914,7 @@ impl Usb {
     }
 
     fn enumerate(&mut self, dma: &mut dyn Dma, step: Step) {
-        let got = match self.control(dma) {
+        let got = match self.control(dma, Owner::Enumeration) {
             Ok(Some(d)) => d,
             Ok(None) => return,
             Err(e) => return self.fail(e),
@@ -920,7 +966,8 @@ impl Usb {
             }
             Step::SetConfig => {
                 self.find_midi();
-                self.find_cdc();
+                self.cdc = find_cdc(&self.conf);
+                self.cdc_step = CdcStep::Off;
                 self.audio_stream = find_audio(&self.conf);
                 self.audio_step = AudioStep::Off;
                 let vid = u16::from_le_bytes([self.dev_desc[8], self.dev_desc[9]]);
@@ -930,18 +977,10 @@ impl Usb {
                 self.events.push(UsbEvent::Configured { product: self.product.clone(), vid, pid });
                 self.host = HostState::Configured;
                 self.ctl = None;
-                if self.cdc_in_ep != 0 || self.cdc_out_ep != 0 {
-                    self.log(|| format!("cdc: comm IF {} data OUT ep {:#04x} IN ep {:#04x}",
-                                        self.cdc_comm_if, self.cdc_out_ep, self.cdc_in_ep));
-                    self.cdc_step = CdcStep::SetControlLineState;
-                    self.cdc_control();
-                } else {
-                    self.cdc_step = CdcStep::Off;
+                if let Some(c) = self.cdc {
+                    self.log(|| format!("cdc: {c:?}"));
                 }
-                // Known limitation: a device with both CDC and a wanted audio stream would have
-                // audio_control's Ctl overwrite cdc_control's here, losing SET_CONTROL_LINE_STATE.
-                // Neither felucca-bsp's own CDC+audio builds nor this project's own firmware ask
-                // for audio recording at the same time as CDC today, so this hasn't come up.
+                // (audio's transfers go first; the console's starts when endpoint 0 is free, `cdc_frame`)
                 if let (Some(_), Some(a)) = (self.audio_want, &self.audio_stream) {
                     self.log(|| format!("audio: IF {} alt {} ep {:#04x}, {} ch x {} B, {:?} Hz", a.interface, a.alt, a.ep,
                                         a.channels, a.sample_bytes, a.rates));
@@ -982,109 +1021,103 @@ impl Usb {
         }
     }
 
-    /// The CDC-ACM function's data interface (class 0x0A) bulk endpoints, and the communications
-    /// interface (class 2, subclass 2 ACM) right before it in the descriptor -- felucca-bsp's own
-    /// layout (chip/usb.c's D_CDC) always pairs them that way, as the CDC spec's Union functional
-    /// descriptor also says this configuration's interface `comm_if` is bound to.
-    fn find_cdc(&mut self) {
-        let (mut i, mut comm_if, mut in_data) = (0usize, None::<u8>, false);
-        self.cdc_comm_if = 0;
-        self.cdc_in_ep = 0;
-        self.cdc_out_ep = 0;
-        while i + 2 <= self.conf.len() {
-            let (len, ty) = (self.conf[i] as usize, self.conf[i + 1]);
-            if len < 2 || i + len > self.conf.len() {
-                break;
-            }
-            let d = &self.conf[i..i + len];
-            match ty {
-                4 if len >= 9 => {
-                    // reset every interface descriptor (find_midi's own pattern): an endpoint
-                    // belongs to whichever interface's descriptor came just before it, so a
-                    // bulk endpoint on, say, the MIDI streaming interface must not look like
-                    // CDC's just because it is also bulk.
-                    in_data = d[5] == 0x0A;
-                    if in_data && self.cdc_in_ep == 0 && self.cdc_out_ep == 0 {
-                        self.cdc_comm_if = comm_if.unwrap_or(0);
-                    }
-                    comm_if = (d[5] == 2 && d[6] == 2).then_some(d[2]);
-                }
-                5 if in_data && len >= 7 && d[3] & 3 == 2 => {
-                    // bulk (TXCSR2/RXCSR2's type bits: 2 = bulk, matching find_midi's own check)
-                    let ep = d[2];
-                    if ep & 0x80 != 0 && self.cdc_in_ep == 0 {
-                        self.cdc_in_ep = ep;
-                    } else if ep & 0x80 == 0 && self.cdc_out_ep == 0 {
-                        self.cdc_out_ep = ep;
-                    }
-                }
-                _ => {}
-            }
-            i += len;
-        }
-    }
-
-    /// Start (or restart) SET_CONTROL_LINE_STATE (class, to the comm interface): DTR + RTS on,
-    /// as a host's CDC-ACM driver sends when a program opens the port. Sent once, right after
-    /// configuration -- there is no real terminal here to open or close a PTY's slave end and
-    /// change it, so the device sees the line as always open, the simplest useful behaviour.
-    fn cdc_control(&mut self) {
-        let s = [0x21, 0x22, 0x03, 0x00, self.cdc_comm_if, 0, 0, 0];
-        self.ctl = Some(Ctl { setup: s, want: 0, ..Default::default() });
-    }
-
-    /// The console's part of a frame: the control transfer that opens it, once: then one bulk
-    /// OUT and one bulk IN transaction a frame, raw bytes (no USB-MIDI-style event framing).
+    /// The console's part of a frame: the control transfer that opens it, once, then one bulk
+    /// OUT and one bulk IN transaction a frame.
     fn cdc_frame(&mut self, dma: &mut dyn Dma) {
+        let Some(c) = self.cdc.filter(|_| self.cdc_want) else { return };
+        match self.cdc_step {
+            CdcStep::Off if !c.line_state => self.cdc_step = CdcStep::Open,
+            CdcStep::Off if self.ctl.is_some() => return, // (audio's: after it)
+            CdcStep::Off => {
+                // SET_CONTROL_LINE_STATE (class, to the interface): DTR + RTS on, as a computer
+                // sends when a program opens the port
+                let setup = [0x21, 0x22, 0x03, 0x00, c.comm_if, 0, 0, 0];
+                self.ctl = Some(Ctl { setup, owner: Owner::Cdc, ..Default::default() });
+                self.cdc_step = CdcStep::SetControlLineState;
+            }
+            _ => {}
+        }
         if self.cdc_step == CdcStep::SetControlLineState {
-            match self.control(dma) {
+            match self.control(dma, Owner::Cdc) {
                 Ok(None) => return,
-                Ok(Some(_)) => self.cdc_step = CdcStep::Open,
+                Ok(Some(_)) => {}
                 Err(e) => {
-                    // Some CDC-ACM functions don't implement this request's data stage quite as
-                    // the host expects (felucca-bsp's own doesn't touch it). Open the port
-                    // anyway: most firmwares, this project's included, don't gate their console
-                    // on it actually being acknowledged.
-                    self.log(|| format!("cdc: SET_CONTROL_LINE_STATE: {e}; opening anyway"));
-                    self.ctl = None;
-                    self.cdc_step = CdcStep::Open;
+                    // (its data endpoints may work without it: said, and used)
+                    self.log(|| format!("cdc: SET_CONTROL_LINE_STATE: {e}"));
+                    self.events.push(UsbEvent::CdcLineState(e));
                 }
             }
-        }
-        if self.cdc_step != CdcStep::Open {
-            return;
+            self.cdc_step = CdcStep::Open;
         }
         let addr = self.addr;
-        if self.cdc_out_ep != 0 && !self.cdc_out_q.is_empty() {
-            let n = self.cdc_out_q.len().min(64);
+        if !self.cdc_out_q.is_empty() {
+            let n = self.cdc_out_q.len().min(c.out_max as usize);
             let data: Vec<u8> = self.cdc_out_q.iter().take(n).copied().collect();
-            if self.dev_out(dma, addr, (self.cdc_out_ep & 0xf) as usize, &data) == Reply::Ack {
+            if self.dev_out(dma, addr, (c.out_ep & 0xf) as usize, &data) == Reply::Ack {
                 self.cdc_out_q.drain(..n);
                 self.cdc_out_bytes += n as u64;
             }
         }
-        if self.cdc_in_ep != 0 {
-            if let Reply::Data(d) = self.dev_in(dma, addr, (self.cdc_in_ep & 0xf) as usize, false) {
-                self.cdc_in_bytes += d.len() as u64;
-                self.cdc_in_q.extend(d);
-            }
+        if let Reply::Data(d) = self.dev_in(dma, addr, (c.in_ep & 0xf) as usize, false) {
+            self.cdc_in_bytes += d.len() as u64;
+            self.cdc_in_q.extend(d);
+            let over = self.cdc_in_q.len().saturating_sub(CDC_IN_MAX);
+            self.cdc_in_q.drain(..over);
         }
     }
 
-    /// Is there a CDC-ACM console open on this device? (found in the configuration, and its
-    /// SET_CONTROL_LINE_STATE done.)
+    /// Does the device, as configured now, have a CDC-ACM console?
+    pub fn cdc_present(&self) -> bool {
+        self.host == HostState::Configured && self.cdc.is_some()
+    }
+
+    /// Open the device's console, now or when one is configured, and again after it has left
+    /// the bus and come back. Until then the device's console is neither told of a terminal
+    /// nor polled.
+    pub fn cdc_open(&mut self) {
+        self.cdc_want = true;
+    }
+
+    /// No more console: it is not polled any longer, and what was queued is dropped.
+    pub fn cdc_close(&mut self) {
+        self.cdc_want = false;
+        self.cdc_step = CdcStep::Off;
+        if self.ctl.as_ref().is_some_and(|c| c.owner == Owner::Cdc) {
+            self.ctl = None;
+        }
+        self.cdc_in_q.clear();
+        self.cdc_out_q.clear();
+    }
+
+    /// Is the device's console open (SET_CONTROL_LINE_STATE done)?
     pub fn cdc_connected(&self) -> bool {
         self.cdc_step == CdcStep::Open
     }
 
-    /// Queue bytes to send to the device (what a connected terminal typed).
-    pub fn cdc_send(&mut self, bytes: &[u8]) {
-        self.cdc_out_q.extend(bytes);
+    /// How many bytes `cdc_send` takes now.
+    pub fn cdc_room(&self) -> usize {
+        CDC_OUT_MAX - self.cdc_out_q.len()
     }
 
-    /// Bytes the device has sent (its console output) since the last call.
+    /// Queue bytes to send to the device (what a terminal typed): as many as there is room
+    /// for (`cdc_room`). How many that was.
+    pub fn cdc_send(&mut self, bytes: &[u8]) -> usize {
+        let n = bytes.len().min(self.cdc_room());
+        self.cdc_out_q.extend(&bytes[..n]);
+        n
+    }
+
+    /// The device's console output since the last call.
     pub fn cdc_take(&mut self) -> Vec<u8> {
         self.cdc_in_q.drain(..).collect()
+    }
+
+    /// The device's console output to `write`, which says how much of it it took; the rest stays.
+    pub fn cdc_take_with(&mut self, write: impl FnOnce(&[u8]) -> usize) {
+        if !self.cdc_in_q.is_empty() {
+            let n = write(self.cdc_in_q.make_contiguous());
+            self.cdc_in_q.drain(..n);
+        }
     }
 
     fn midi_frame(&mut self, dma: &mut dyn Dma) {
@@ -1122,7 +1155,7 @@ impl Usb {
             AudioStep::SetRate => ([0x22, 0x01, 0x00, 0x01, a.ep, 0, 3, 0], rate.to_le_bytes()[..3].to_vec()),
             _ => return,
         };
-        self.ctl = Some(Ctl { setup: s, want: out.len(), out, ..Default::default() });
+        self.ctl = Some(Ctl { setup: s, want: out.len(), out, owner: Owner::Audio, ..Default::default() });
     }
 
     /// The recording's part of a frame: the stream's start (control transfers), then one
@@ -1132,7 +1165,7 @@ impl Usb {
             AudioStep::Off => {}
             AudioStep::SetInterface | AudioStep::SetRate => {
                 let step = self.audio_step;
-                match self.control(dma) {
+                match self.control(dma, Owner::Audio) {
                     Ok(None) => {}
                     Ok(Some(_)) => {
                         let rate = self.audio_want.unwrap_or(44_100);
@@ -1182,6 +1215,53 @@ impl Usb {
             }
         }
     }
+}
+
+/// The CDC-ACM function of a configuration: the first communications interface (class 2,
+/// subclass 2) whose data interface (class 0x0A) has a bulk endpoint each way. The Union
+/// descriptor (CS_INTERFACE, subtype 6) names the data interface; without one it is the
+/// interface that follows. Other functions' data interfaces (ECM's, NCM's) are not consoles.
+pub fn find_cdc(conf: &[u8]) -> Option<CdcAcm> {
+    let mut descs = Vec::new();
+    let mut i = 0usize;
+    while i + 2 <= conf.len() {
+        let len = conf[i] as usize;
+        if len < 2 || i + len > conf.len() {
+            break;
+        }
+        descs.push(&conf[i..i + len]);
+        i += len;
+    }
+    let is_if = |d: &[u8]| d.len() >= 9 && d[1] == 4;
+    for (at, comm) in descs.iter().enumerate().filter(|(_, d)| is_if(d) && d[5] == 2 && d[6] == 2) {
+        let mut c = CdcAcm { comm_if: comm[2], line_state: true, ..Default::default() };
+        let rest = &descs[at + 1..];
+        let end = rest.iter().position(|d| is_if(d)).unwrap_or(rest.len());
+        let mut data_if = rest.get(end).map(|d| d[2]);
+        for d in rest[..end].iter().filter(|d| d.len() >= 4 && d[1] == 0x24) {
+            match d[2] {
+                2 => c.line_state = d[3] & 2 != 0,
+                6 if d.len() >= 5 && d[3] == c.comm_if => data_if = Some(d[4]),
+                _ => {}
+            }
+        }
+        // the data interface's endpoints (its alternate setting 0, the one SET_CONFIGURATION selects)
+        let Some(data_if) = data_if else { continue };
+        c.data_if = data_if;
+        let Some(at) = descs.iter().position(|d| is_if(d) && d[2] == data_if && d[3] == 0 && d[5] == 0x0A) else { continue };
+        for d in descs[at + 1..].iter().take_while(|d| !is_if(d)).filter(|d| d.len() >= 7 && d[1] == 5 && d[3] & 3 == 2) {
+            let max = u16::from_le_bytes([d[4], d[5]]) & 0x7ff;
+            if d[2] & 0x80 != 0 && c.in_ep == 0 {
+                c.in_ep = d[2];
+            } else if d[2] & 0x80 == 0 && c.out_ep == 0 && max != 0 {
+                (c.out_ep, c.out_max) = (d[2], max.min(64)); // (64: a full-speed bulk packet's most)
+            }
+        }
+        if c.in_ep != 0 && c.out_ep != 0 {
+            return Some(c);
+        }
+    }
+    None
 }
 
 /// The audio streaming interface (class 1, subclass 2) of a configuration: the first
@@ -1343,13 +1423,19 @@ mod tests {
         feed: bool,
         /// SET_CUR stalled (a device with a fixed rate).
         refuse_cur: bool,
+        /// SET_CONTROL_LINE_STATE: its value and interface as they came; stalled.
+        line: Option<(u8, u8)>,
+        refuse_line: bool,
+        /// EP1 OUT is not read; the size of its last packet.
+        deaf: bool,
+        last_out: usize,
         /// The rest of a descriptor longer than a packet (EP0 sends 64 bytes at a time).
         rest: Vec<u8>,
     }
     impl Fw {
         fn new(conf: Vec<u8>) -> Self {
             Fw { t: 0, conf, addr: None, got: Vec::new(), alt: 0, rate: 0, cur_data: false, next: 0, feed: true,
-                 refuse_cur: false, rest: Vec::new() }
+                 refuse_cur: false, line: None, refuse_line: false, deaf: false, last_out: 0, rest: Vec::new() }
         }
         fn w(&mut self, u: &mut Usb, r: u32, v: u8) {
             u.write(USB_LO + 4, r << 8 | v as u32, self.t);
@@ -1414,7 +1500,10 @@ mod tests {
                             self.w(u, S_INDEX, 0);
                             self.w(u, S_CSR0, 0x40 | 0x08);
                         }
-                        (0x21, 0x22) => self.w(u, S_CSR0, 0x40 | 0x08), // SET_CONTROL_LINE_STATE: no data stage
+                        (0x21, 0x22) => {
+                            self.line = Some((s[2], s[4])); // SET_CONTROL_LINE_STATE: no data stage
+                            self.w(u, S_CSR0, 0x40 | if self.refuse_line { 0x20 } else { 0x08 });
+                        }
                         (0x22, 0x01) if self.refuse_cur => self.w(u, S_CSR0, 0x40 | 0x20), // SendStall
                         (0x22, 0x01) => {
                             self.cur_data = true; // the data stage follows
@@ -1424,9 +1513,10 @@ mod tests {
                     }
                 }
             }
-            if self.r(u, S_INTRRX1) & 2 != 0 {
+            if !self.deaf && self.r(u, S_INTRRX1) & 2 != 0 {
                 self.w(u, S_INDEX, 1);
                 let n = self.r(u, S_COUNT0) as u32;
+                self.last_out = n as usize;
                 self.got.extend((0..n).map(|i| ram.dma_read8(EP1_RX + i)));
                 self.w(u, S_RXCSR1, 0);
             }
@@ -1493,18 +1583,19 @@ mod tests {
         c
     }
 
-    /// A configuration with a CDC-ACM function: communications IF 0 (class 2, subclass 2 ACM),
-    /// data IF 1 (class 0x0A) with bulk OUT 1 and IN 0x81. felucca-bsp's own build (chip/usb.c's
-    /// D_CDC) uses EP3/EP2 instead and an IAD and CS_INTERFACE functional descriptors in
-    /// between -- irrelevant to find_cdc, which only looks at the standard INTERFACE and
-    /// ENDPOINT descriptors; EP1 here lets this test reuse Fw's existing bulk polling.
-    fn cdc_conf(total: u16) -> Vec<u8> {
-        let mut c = vec![9, 2, total as u8, (total >> 8) as u8, 2, 1, 0, 0x80, 50];
-        c.extend([9, 4, 0, 0, 0, 2, 2, 1, 0]);
-        c.extend([9, 4, 1, 0, 2, 0x0A, 0, 0, 0]);
-        c.extend([9, 5, 0x01, 2, 64, 0, 0, 0, 0]);
-        c.extend([9, 5, 0x81, 2, 64, 0, 0, 0, 0]);
+    fn conf(ifs: u8, descs: &[&[u8]]) -> Vec<u8> {
+        let mut c = vec![9, 2, 0, 0, ifs, 1, 0, 0x80, 50];
+        c.extend(descs.concat());
+        let n = c.len() as u16;
+        c[2..4].copy_from_slice(&n.to_le_bytes());
         c
+    }
+
+    /// A configuration with a CDC-ACM function: communications IF 0 (class 2, subclass 2 ACM),
+    /// data IF 1 (class 0x0A) with bulk OUT 1 (`max` bytes a packet) and IN 0x81.
+    fn cdc_conf(max: u8) -> Vec<u8> {
+        conf(2, &[&[9, 4, 0, 0, 0, 2, 2, 1, 0], &[9, 4, 1, 0, 2, 0x0A, 0, 0, 0],
+                  &[7, 5, 0x01, 2, max, 0, 0], &[7, 5, 0x81, 2, max, 0, 0]])
     }
 
     fn device(conf: Vec<u8>) -> (Usb, Fw, Ram) {
@@ -1552,8 +1643,18 @@ mod tests {
     /// both ways -- no USB-MIDI-style 4-byte event framing, raw bytes on the bulk endpoints.
     #[test]
     fn a_polling_device_enumerates_and_talks_cdc() {
-        let (mut u, mut fw, mut ram) = device(cdc_conf(9 + 9 + 9 + 9 + 9));
+        let (mut u, mut fw, mut ram) = device(cdc_conf(64));
         run(&mut u, &mut fw, &mut ram, 200);
+        assert!(u.cdc_present() && !u.cdc_connected(), "nobody asked for it");
+        assert_eq!(fw.line, None, "the device is not told of a terminal");
+        fw.send_bytes(&mut u, &mut ram, b"early");
+        run(&mut u, &mut fw, &mut ram, 5);
+        assert_eq!(u.cdc_in_bytes, 0, "nor polled");
+
+        u.cdc_open();
+        run(&mut u, &mut fw, &mut ram, 5);
+        assert_eq!(fw.line, Some((3, 0)), "DTR and RTS, to the communications interface");
+        assert_eq!(u.cdc_take(), b"early");
         assert_eq!(u.events, [UsbEvent::Configured { product: "Test".into(), vid: 0x1234, pid: 0x5678 }]);
         assert!(u.cdc_connected(), "SET_CONTROL_LINE_STATE went through");
 
@@ -1597,11 +1698,12 @@ mod tests {
         u.write(USB_LO + 0x20, 0x300, 0); // EP1 RX
         u.write(USB_LO + 0x2c, 0x400, 0); // EP3 TX (tadr(3), regs[11])
         u.write(USB_LO + 0x30, EP3_RX, 0); // EP3 RX (radr(3), regs[12])
+        u.cdc_open();
         let mut fw = Fw::new(real_conf);
         let mut ram = Ram(vec![0; 0x1000]);
         run(&mut u, &mut fw, &mut ram, 200);
         assert!(u.cdc_connected(), "SET_CONTROL_LINE_STATE went through");
-        assert_eq!((u.cdc_comm_if, u.cdc_in_ep, u.cdc_out_ep), (2, 0x83, 0x03));
+        assert_eq!(u.cdc, Some(CdcAcm { comm_if: 2, data_if: 3, in_ep: 0x83, out_ep: 0x03, out_max: 64, line_state: true }));
 
         u.cdc_send(b"AB");
         run(&mut u, &mut fw, &mut ram, 5);
@@ -1616,6 +1718,90 @@ mod tests {
         assert_eq!(csr & 1, 1, "RXCSR1 bit 0 (RxPktRdy) not set: ep3_rx() would see nothing to read");
         let n = fw.r(&mut u, S_COUNT0) as u16 | (fw.r(&mut u, S_RXCOUNT2) as u16) << 8;
         assert_eq!(n, 2, "ep3_rx()'s own byte count computation would see 0, not 2 -- it would skip copying");
+    }
+
+    /// Neither queue grows without end: output nobody takes loses its oldest, and a device that
+    /// does not read is sent no more than there is room for.
+    #[test]
+    fn the_cdc_queues_are_bounded() {
+        let (mut u, mut fw, mut ram) = device(cdc_conf(64));
+        u.cdc_open();
+        run(&mut u, &mut fw, &mut ram, 200);
+        let packets = CDC_IN_MAX / 64 + 10;
+        for k in 0..packets {
+            fw.send_bytes(&mut u, &mut ram, &[k as u8; 64]);
+            run(&mut u, &mut fw, &mut ram, 1);
+        }
+        assert_eq!(u.cdc_in_bytes as usize, packets * 64);
+        let got = u.cdc_take();
+        assert_eq!((got.len(), got[0], got[CDC_IN_MAX - 1]), (CDC_IN_MAX, 10, (packets - 1) as u8));
+
+        fw.deaf = true;
+        let sent: usize = (0..100).map(|_| u.cdc_send(&[b'x'; 100])).sum();
+        assert_eq!((sent, u.cdc_room()), (CDC_OUT_MAX, 0));
+        assert_eq!(u.cdc_send(b"y"), 0);
+
+        u.cdc_close();
+        assert!(!u.cdc_connected() && u.cdc_room() == CDC_OUT_MAX);
+    }
+
+    /// OUT packets are no longer than the endpoint's wMaxPacketSize.
+    #[test]
+    fn cdc_out_packets_keep_to_the_endpoints_size() {
+        let (mut u, mut fw, mut ram) = device(cdc_conf(16));
+        u.cdc_open();
+        run(&mut u, &mut fw, &mut ram, 200);
+        let text: Vec<u8> = (0..40).collect();
+        u.cdc_send(&text);
+        run(&mut u, &mut fw, &mut ram, 1);
+        assert_eq!(fw.last_out, 16);
+        run(&mut u, &mut fw, &mut ram, 5);
+        assert_eq!(fw.got, text);
+    }
+
+    /// SET_CONTROL_LINE_STATE stalled: the front end is told, and the console works. One whose
+    /// ACM descriptor says it does not take the request is not sent it.
+    #[test]
+    fn a_cdc_device_without_line_state_still_talks() {
+        let (mut u, mut fw, mut ram) = device(cdc_conf(64));
+        fw.refuse_line = true;
+        u.cdc_open();
+        run(&mut u, &mut fw, &mut ram, 200);
+        assert!(matches!(u.events.as_slice(), [UsbEvent::Configured { .. }, UsbEvent::CdcLineState(_)]), "{:?}", u.events);
+        u.cdc_send(b"ok");
+        run(&mut u, &mut fw, &mut ram, 5);
+        assert_eq!(fw.got, b"ok");
+
+        let (mut u, mut fw, mut ram) = device(conf(2, &[
+            &[9, 4, 0, 0, 0, 2, 2, 1, 0], &[4, 0x24, 2, 0], &[9, 4, 1, 0, 2, 0x0A, 0, 0, 0],
+            &[7, 5, 0x01, 2, 64, 0, 0], &[7, 5, 0x81, 2, 64, 0, 0]]));
+        u.cdc_open();
+        run(&mut u, &mut fw, &mut ram, 200);
+        assert!(u.cdc_connected());
+        assert_eq!(fw.line, None);
+    }
+
+    /// Only an ACM function's data interface is a console, the one its Union descriptor names.
+    #[test]
+    fn find_cdc_wants_an_acm_function() {
+        let data = |n: u8, ep: u8| [vec![9, 4, n, 0, 2, 0x0A, 0, 0, 0], vec![7, 5, ep, 2, 64, 0, 0], vec![7, 5, 0x80 | ep, 2, 64, 0, 0]].concat();
+        let comm = |n: u8, subclass: u8| vec![9, 4, n, 0, 0, 2, subclass, 0, 0];
+        // ECM (6), NCM (0x0D), and a data interface on its own
+        for sub in [6, 0x0D] {
+            assert_eq!(find_cdc(&conf(2, &[&comm(0, sub), &[5, 0x24, 6, 0, 1], &data(1, 1)])), None);
+        }
+        assert_eq!(find_cdc(&conf(1, &[&data(0, 1)])), None);
+        // ECM first, then ACM: ACM's
+        let two = conf(4, &[&comm(0, 6), &[5, 0x24, 6, 0, 1], &data(1, 1), &comm(2, 2), &[5, 0x24, 6, 2, 3], &data(3, 2)]);
+        let c = find_cdc(&two).unwrap();
+        assert_eq!((c.comm_if, c.data_if, c.in_ep, c.out_ep), (2, 3, 0x82, 2));
+        // the Union's, not the next one
+        let far = conf(3, &[&comm(0, 2), &[5, 0x24, 6, 0, 2], &data(1, 1), &data(2, 2)]);
+        assert_eq!(find_cdc(&far).map(|c| (c.data_if, c.out_ep)), Some((2, 2)));
+        // cut short anywhere: no panic
+        for n in 0..two.len() {
+            find_cdc(&two[..n]);
+        }
     }
 
     /// MIDI's configuration and a USB audio streaming interface: IF 2, alt 0 without an
@@ -1711,6 +1897,36 @@ mod tests {
         let mut fresh = Usb { cable: true, sie_cycles: 1, ..Default::default() };
         fresh.keep_recording(&mut u);
         assert_eq!((fresh.audio.len(), fresh.audio_want, fresh.audio_rate), (n, Some(48_000), 44_100));
+    }
+
+    /// A device with a console and audio, both wanted: each gets its own control transfers.
+    #[test]
+    fn cdc_and_audio_share_endpoint_0() {
+        let mut both = cdc_conf(64);
+        both.extend(&audio_conf()[midi_conf(0).len()..]);
+        let n = both.len() as u16;
+        both[2..4].copy_from_slice(&n.to_le_bytes());
+        for refuse in [false, true] {
+            let (mut u, mut fw, mut ram) = device(both.clone());
+            fw.refuse_cur = refuse;
+            u.audio_record(48_000);
+            u.cdc_open();
+            run(&mut u, &mut fw, &mut ram, 200);
+            assert_eq!((fw.alt, fw.rate, u.audio_rate), if refuse { (1, 0, 44_100) } else { (1, 48_000, 48_000) });
+            assert!(u.audio_packets > 10 && u.audio_empty == 0, "{} packets, {} empty", u.audio_packets, u.audio_empty);
+            assert_eq!(fw.line, Some((3, 0)), "SET_CONTROL_LINE_STATE went out too");
+            u.cdc_send(b"hi");
+            run(&mut u, &mut fw, &mut ram, 5);
+            assert_eq!(fw.got, b"hi");
+
+            // a chip reset: the console stays wanted, its last output kept
+            fw.send_bytes(&mut u, &mut ram, b"bye");
+            run(&mut u, &mut fw, &mut ram, 2);
+            let mut fresh = Usb::default();
+            fresh.keep_console(&mut u);
+            assert!(fresh.cdc_want);
+            assert_eq!(fresh.cdc_take(), b"bye");
+        }
     }
 
     /// A configuration whose wTotalLength is too short for one (or 0) fails the enumeration
