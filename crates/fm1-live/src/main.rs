@@ -2012,11 +2012,7 @@ fn main() {
             let mut audio_lost = false;
             while !quit.load(Ordering::Relaxed) {
                 while let Ok(a) = rx.try_recv() {
-                    if a == Action::Reset {
-                        m.soc.request_reset();
-                    } else {
-                        m.soc.periph.apply(&a);
-                    }
+                    m.soc.periph.apply(&a);
                 }
                 if let Some(jobs) = &jobs {
                     jobs.run(&mut m);
@@ -2180,7 +2176,7 @@ fn main() {
     };
     let mut space_rec = false;
     eprintln!("mouse: click/drag the keys (lower = harder; drag down on a held key = aftertouch), click buttons, drag or scroll the knobs (MASTER = volume)");
-    eprintln!("keys: A W S E D F T G Y H U J K O L P ; ' = C4..F5, Z/X OCT, Space PLAY, Shift+Space REC, 1..0 buttons, arrows and , . for SELECT/PRESETS/ALGORITHM; F3 records a WAV (to Music/fm1-emu); F4 another firmware; F5 resets the chip (handy to watch the boot banner on an already-attached --usb CDC console); Esc quits");
+    eprintln!("keys: A W S E D F T G Y H U J K O L P ; ' = C4..F5, Z/X OCT, Space PLAY, Shift+Space REC, 1..0 buttons, arrows and , . for SELECT/PRESETS/ALGORITHM; F3 records a WAV (to Music/fm1-emu); F4 another firmware; Esc quits");
     if control.on {
         eprintln!("controller: right-click a control, then move or press one of yours (MIDI learn; right-click again cancels, Delete unbinds); F1 labels, F2 keys: panel / MIDI / auto");
     }
@@ -2390,9 +2386,6 @@ fn main() {
                 Key::Comma => turn(2, -1, &mut enc_clicks, &mut turning),
                 Key::Period => turn(2, 1, &mut enc_clicks, &mut turning),
                 Key::F4 => next = open_another(),
-                Key::F5 => {
-                    let _ = tx.send(Action::Reset);
-                }
                 _ => {}
             }
         }
