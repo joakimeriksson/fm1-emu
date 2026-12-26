@@ -8490,6 +8490,10 @@ fn op_cost8(f: &Fast, len: u8, taken: bool, back: bool) -> u32 {
 /// rets or pc) as the 4-byte masks, a pop into pc a return too; anything else one cycle, or a
 /// taken branch's when it left its fall-through.
 fn named_cost8(name: &str, raw: u64, taken: bool) -> u32 {
+    if name.starts_with("pi:copex.ppi") {
+        // pi32v2-isa docs/COPEX.md: 18 cycles, 5 for modes 11-14 and 27-30 (n = bits 16-20)
+        return if matches!((raw >> 16) & 15, 11..=14) { 5 * 8 } else { 18 * 8 };
+    }
     let push = name.starts_with("sp_mov_");
     let pop = name.contains("_mov_sp");
     if push || pop {

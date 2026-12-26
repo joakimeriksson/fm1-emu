@@ -611,6 +611,11 @@ pub(super) fn handler(base: usize) -> Option<Handler> {
                 x.w(d + k, r);
             }
         },
+        // the CORDIC unit (see copex.rs)
+        id::COPEX_PPI => |x, o, _| {
+            let v = x.pair(o.r(b's'));
+            x.wp(o.r(b'r'), super::copex::copex(v, o.v(b'n') as u32));
+        },
         _ => return None,
     })
 }

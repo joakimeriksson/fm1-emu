@@ -254,3 +254,102 @@ fn carry_rotate_counts_and_corpus_words() {
     }
     assert_eq!(checked, 25_856);
 }
+
+/// Run one `copex` word on `cpu` the way the clock loop does: run_fast hands a fallback form
+/// back to step.
+fn copex_run(cpu: &mut Cpu, mem: &mut Memory, word: u32, fast: bool) {
+    mem.write32(0, word);
+    cpu.pc = 0;
+    if fast {
+        assert_eq!(cpu.run_fast(mem, 1).unwrap().0, 0, "copex is a step form");
+    }
+    cpu.step(mem).unwrap();
+    assert_eq!(cpu.pc, 4);
+}
+
+#[test]
+fn copex_words_of_loom8() {
+    // LOOM-8 0.44 halted at its first copex (felucca-bsp chip/fm1_copex.h, -DFM_COPEX=1):
+    // `ff e1 16 00` is r1_r0 = copex(r1_r0) (22), exp. 0x4210e1ff: r5_r4 = copex(r3_r2) (16),
+    // cos and sin of pi x, to pin the operand pairs and which word holds which result.
+    let f = f32::from_bits;
+    for fast in [false, true] {
+        let mut mem = Memory::default();
+        let mut cpu = Cpu::new(0);
+        cpu.regs[0] = 1.0f32.to_bits();
+        copex_run(&mut cpu, &mut mem, 0x0016_e1ff, fast);
+        assert!((f(cpu.regs[0]) / std::f32::consts::E - 1.0).abs() < 2.5e-7, "{}", f(cpu.regs[0]));
+        cpu.regs[2] = (1.0f32 / 6.0).to_bits();
+        cpu.regs[3] = 0;
+        copex_run(&mut cpu, &mut mem, 0x4210_e1ff, fast);
+        assert!((f(cpu.regs[4]) - 0.866_025_4).abs() < 2.5e-7, "cos {}", f(cpu.regs[4]));
+        assert!((f(cpu.regs[5]) - 0.5).abs() < 2.5e-7, "sin {}", f(cpu.regs[5]));
+        assert_eq!(cpu.regs[2], (1.0f32 / 6.0).to_bits(), "the source pair stays");
+    }
+}
+
+#[test]
+fn copex_fm1_capture() {
+    // tests/copex.cases (tools/copex_cases.py): FM-1 results from pi32v2-isa's copex capture,
+    // in the domain of its verify.py. The unit and this are each within verify.py's limit of
+    // the formula (2.5e-7; 4e-7 for 7 and 23, 6e-7 for 9), so they agree within twice it;
+    // the conversions and the copied odd words exactly.
+    let s32 = |u: u32| u as i32 as f64;
+    // a result pair as numbers: (even, odd), the odd one None where no result is defined
+    let read = |mode: u32, lo: u32, hi: u32| -> (f64, Option<f64>) {
+        match mode {
+            0 | 3 => (s32(lo) / 2f64.powi(29), Some(s32(hi) / 2f64.powi(29))),
+            1 | 4 => (s32(lo) / 2f64.powi(29), None),
+            7 => (s32(lo) / 2f64.powi(24), None),
+            2 | 5 | 6 | 8 | 9 | 10 => (s32(lo) * 2f64.powi(-((hi as u8 as i8) as i32)), None),
+            13 | 29 => (s32(lo), Some(hi as f64)),
+            11 | 12 | 14 | 27 | 28 | 30 => (f32::from_bits(lo) as f64, Some(hi as f64)),
+            16..=21 => (f32::from_bits(lo) as f64, Some(f32::from_bits(hi) as f64)),
+            _ => (f32::from_bits(lo) as f64, None),
+        }
+    };
+    let mut mem = Memory::default();
+    let mut cpu = Cpu::new(0);
+    let mut count = 0;
+    for line in include_str!("copex.cases").lines().filter(|l| !l.starts_with('#')) {
+        let t: Vec<u32> = line.split_whitespace().map(hex).collect();
+        let mode: u32 = line.split_whitespace().next().unwrap().parse().unwrap();
+        let (x, y, lo, hi) = (t[1], t[2], t[3], t[4]);
+        cpu.regs[0] = x;
+        cpu.regs[1] = y;
+        copex_run(&mut cpu, &mut mem, 0xe1ff | mode << 16, false);
+        let (want, got) = (read(mode, lo, hi), read(mode, cpu.regs[0], cpu.regs[1]));
+        let limit = 2.0 * match mode {
+            9 => 6e-7,
+            7 | 23 => 4e-7,
+            _ => 2.5e-7,
+        };
+        let exact = matches!(mode, 13 | 14 | 29 | 30);
+        let absolute = matches!(mode, 0 | 1 | 3 | 4 | 7 | 16);
+        let close = |w: f64, g: f64, absolute: bool| {
+            let err = (w - g).abs();
+            if mode == 23 {
+                err <= limit || err / w.abs().max(1e-30) <= limit
+            } else if absolute || w == 0.0 {
+                err <= limit
+            } else {
+                err / w.abs() <= limit
+            }
+        };
+        if exact {
+            assert_eq!(cpu.regs[0], lo, "{line}: even word");
+        } else {
+            assert!(close(want.0, got.0, absolute), "{line}: even {} here {}", want.0, got.0);
+        }
+        if let (Some(w), Some(g)) = (want.1, got.1) {
+            if matches!(mode, 11..=14 | 27..=30) {
+                assert_eq!(cpu.regs[1], hi, "{line}: the odd word is y");
+            } else {
+                // (the odd word of 17, 18, 20, 21 is an angle or an atanh: absolute; sinh too)
+                assert!(close(w, g, absolute || (17..=21).contains(&mode)), "{line}: odd {w} here {g}");
+            }
+        }
+        count += 1;
+    }
+    assert_eq!(count, 1200);
+}
