@@ -23,6 +23,8 @@ struct ThreadExtendedInfo {
 
 extern "C" {
     fn getpriority(which: i32, who: u32) -> i32;
+    fn pthread_self() -> usize;
+    fn pthread_set_qos_class_self_np(qos: u32, relative: i32) -> i32;
     fn pthread_mach_thread_np(thread: usize) -> u32;
     fn thread_info(thread: u32, flavor: u32, info: *mut ThreadExtendedInfo, count: *mut u32) -> i32;
 }
@@ -46,6 +48,13 @@ fn raised() -> i32 {
     31 - unsafe { getpriority(0, 0) } + 17
 }
 
+/// Whether macOS holds this process below `raised` (in the background, or a CI runner): no thread
+/// of it gets there, and the plugin says so instead (tests/priority_held.rs).
+fn held() -> bool {
+    // SAFETY: the calling thread
+    info(unsafe { pthread_self() }).maxpriority < raised()
+}
+
 fn info(thread: usize) -> ThreadExtendedInfo {
     // SAFETY: zeroes are a valid ThreadExtendedInfo, whose 28 words the count says
     let mut info: ThreadExtendedInfo = unsafe { std::mem::zeroed() };
@@ -66,12 +75,21 @@ fn shared() -> Arc<Shared> {
 #[test]
 fn the_machines_thread_runs_just_above_the_hosts_window() {
     let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+    if held() {
+        return eprintln!("this process is held below {}: skipped", raised());
+    }
     let shared = shared();
     let (_tx, rx) = mpsc::channel();
     let (_midi, midi_rx) = rtrb::RingBuffer::new(64);
     let (audio_tx, _audio) = rtrb::RingBuffer::new(16384);
-    let sh = shared.clone();
-    let t = std::thread::spawn(move || engine::run(sh, Arc::new(fm1_plugin::Fm1Params::default()), rx, midi_rx, audio_tx));
+    let (sh, params) = (shared.clone(), Arc::new(fm1_plugin::Fm1Params::default()));
+    let p = params.clone();
+    // made by a thread of a window's class, as in a host: it starts higher (37) than the 31 of
+    // one made by an ordinary thread, and the priority it reaches is the same
+    const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+    // SAFETY: a plain call on the calling thread
+    assert_eq!(unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) }, 0);
+    let t = std::thread::spawn(move || engine::run(sh, p, rx, midi_rx, audio_tx));
     let thread = t.as_pthread_t() as usize;
     let started = Instant::now();
     while sched(thread).1 != raised() {
@@ -81,6 +99,7 @@ fn the_machines_thread_runs_just_above_the_hosts_window() {
     assert_ne!(sched(thread).0, POLICY_TIMESHARE, "a timeshare priority: macOS lowers it on a busy Mac");
     shared.quit.store(true, std::sync::atomic::Ordering::Relaxed);
     t.join().unwrap();
+    assert_eq!(params.rec.lock().unwrap().msg, None, "a warning for a priority that was taken");
 }
 
 /// A host that takes every frame as soon as it is made: the machine never gets ahead, as with a
@@ -88,6 +107,9 @@ fn the_machines_thread_runs_just_above_the_hosts_window() {
 #[test]
 fn the_machines_thread_keeps_its_priority_when_it_cannot_keep_up() {
     let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+    if held() {
+        return eprintln!("this process is held below {}: skipped", raised());
+    }
     let pkg = match std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../reference/firmwares/felucca.fwsc")) {
         Ok(p) => p,
         Err(_) => return eprintln!("no reference/firmwares/felucca.fwsc: skipped"),

@@ -417,6 +417,36 @@ extern "C" {
     fn pthread_self() -> usize;
     fn pthread_mach_thread_np(thread: usize) -> u32;
     fn thread_policy_set(thread: u32, flavor: u32, info: *const i32, count: u32) -> i32;
+    fn thread_info(thread: u32, flavor: u32, info: *mut ThreadExtendedInfo, count: *mut u32) -> i32;
+    fn getpriority(which: i32, who: u32) -> i32;
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct ThreadExtendedInfo {
+    user_time: u64,
+    system_time: u64,
+    cpu_usage: i32,
+    policy: i32,
+    run_state: i32,
+    flags: i32,
+    sleep_time: i32,
+    curpri: i32,
+    priority: i32,
+    maxpriority: i32,
+    name: [u8; 64],
+}
+
+/// The thread's base priority and the most its process may give it.
+#[cfg(target_os = "macos")]
+fn priority(thread: u32) -> Option<(i32, i32)> {
+    const THREAD_EXTENDED_INFO: u32 = 5;
+    // SAFETY: zeroes are a valid ThreadExtendedInfo, whose 28 words the count says
+    let mut info: ThreadExtendedInfo = unsafe { std::mem::zeroed() };
+    let mut count = 28;
+    // SAFETY: a plain call; the count matches the buffer
+    let r = unsafe { thread_info(thread, THREAD_EXTENDED_INFO, &mut info, &mut count) };
+    (r == 0).then_some((info.priority, info.maxpriority))
 }
 
 /// The thread just above the host's window thread, whose work otherwise makes the audio late: what
@@ -436,10 +466,19 @@ fn high_priority(thread: u32) -> Result<(), String> {
     let (fixed, raised) = unsafe {
         (thread_policy_set(thread, THREAD_EXTENDED_POLICY, &timeshare, 1), thread_policy_set(thread, THREAD_PRECEDENCE_POLICY, &importance, 1))
     };
-    if (fixed, raised) == (0, 0) {
-        Ok(())
-    } else {
-        Err(format!("The machine runs at the usual priority: macOS answered {fixed} and {raised}"))
+    if (fixed, raised) != (0, 0) {
+        return Err(format!("The machine runs at the usual priority: macOS answered {fixed} and {raised}"));
+    }
+    // The importance adds to the process's priority, not the thread's: a thread made by a
+    // window's thread starts higher (37) and still ends at the same target.
+    // SAFETY: a plain call; PRIO_PROCESS (0) of this process (0)
+    let target = 31 - unsafe { getpriority(0, 0) } + importance;
+    // a process macOS holds low (in the background, or a CI runner) takes both calls and stays
+    match priority(thread) {
+        Some((now, most)) if now < target => {
+            Err(format!("The machine runs at priority {now}, not {target}: macOS holds this host at {most} or lower"))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -522,6 +561,8 @@ pub fn run(
         #[cfg(target_os = "macos")]
         if raised.is_none() {
             raised = Raised::take(most_raised);
+            // TODO: said once, when the thread is raised: a host held low later on, or a copy
+            // past `most_raised`, says nothing; revisit if a host reports late audio with no word
             if raised.is_some() {
                 // SAFETY: the calling thread's own port
                 if let Err(why) = high_priority(unsafe { pthread_mach_thread_np(pthread_self()) }) {
