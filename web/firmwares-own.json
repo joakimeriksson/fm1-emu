@@ -109,6 +109,16 @@
       "repo": "https://github.com/profikid/fm1-break-choppah",
       "package": "https://profikid.github.io/fm1-break-choppah/firmware/choppah-latest.fwsc",
       "installer": "https://profikid.github.io/fm1-break-choppah/install/"
+    },
+    {
+      "id": "nibble",
+      "name": "Nibble",
+      "version": "1.0 RC1",
+      "author": "nonlineartom",
+      "license": "MPL-2.0",
+      "about": "An LSDj-style tracker with two pulse channels, a four-bit wave channel and noise. Press PLAY to hear Bit Test, or hold SEQ and use the white keys to toggle steps. No cartridge ROM required. Tested in emulation only.",
+      "repo": "https://github.com/nonlineartom/nibble-fm1",
+      "package": "https://nonlineartom.github.io/nibble-fm1/Nibble-FM1-1.0-rc1.fwsc"
     }
   ]
 }
