@@ -2376,7 +2376,23 @@ impl<const N: usize> Stuck<N> {
     }
 }
 
+/// Shift, as it is now. minifb hears of it only as it goes down or up with this window in front: held
+/// while another program was there (Shift, then the click that brings this one up) it stays unknown,
+/// so on a Mac the system is asked as well.
 fn shift_down(win: &Window) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        #[link(name = "CoreGraphics", kind = "framework")]
+        extern "C" {
+            fn CGEventSourceFlagsState(state: i32) -> u64;
+        }
+        const SESSION: i32 = 0; // kCGEventSourceStateCombinedSessionState
+        const SHIFT: u64 = 1 << 17; // kCGEventFlagMaskShift
+        // SAFETY: takes a constant and gives back the modifier bits; needs no permission and keeps nothing
+        if unsafe { CGEventSourceFlagsState(SESSION) } & SHIFT != 0 {
+            return true;
+        }
+    }
     win.is_key_down(Key::LeftShift) || win.is_key_down(Key::RightShift)
 }
 
