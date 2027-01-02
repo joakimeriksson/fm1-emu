@@ -125,6 +125,13 @@ included. It goes away when the firmware drops off USB. The controller supports 
 `FM1_USB_SEND='MS:HEX;…'` sends MIDI over USB at those times and prints what comes back
 (`FM1_USB_TRACE`: the bus's transactions; `FM1_USB_SIE_NS`: the controller's register access time,
 an estimate, 1 µs by default).
+A firmware whose USB-MIDI endpoints have several cables (more than one embedded jack in an
+endpoint's class-specific descriptor) gets a port for each, as on a computer:
+"<its product name> (emu) Port 1", "… Port 2", or "<its product name> (emu) <jack name>" where the
+jack has a name (iJack). What the firmware sends on cable N comes in on port N + 1, what is sent to
+that port reaches it on cable N, and a packet on a cable its endpoint does not have reaches no
+port. Headless, `MS/N:HEX` in `FM1_USB_SEND` sends on cable N, and what comes in on it is printed
+as `usb in/N`.
 USB audio: with `FM1_USB_WAV=FILE` (`--bench` or `--shot`) the host also records the firmware's
 USB audio input as a computer's recording program would: it chooses the audio streaming
 interface's setting that has the isochronous endpoint, asks for `FM1_USB_RATE` (44100 by

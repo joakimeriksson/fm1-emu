@@ -27,7 +27,12 @@
 //! then enumeration (device descriptor, SET_ADDRESS, the configuration and the product
 //! string, SET_CONFIGURATION), then a USB-MIDI device's bulk endpoints: one OUT packet a frame
 //! from what the computer sends (`midi_send`), one IN poll a frame into what it receives
-//! (`midi_take`). USB audio (`audio_record`, fm1-live FM1_USB_WAV): a USB Audio Class 1
+//! (`midi_take`). An endpoint with several embedded jacks (its class-specific descriptor) has as
+//! many cables, each a port of its own on the computer (`MidiPorts`, `midi_send_on`; `midi_take`
+//! says which cable a message came on): an event packet's cable number is its jack's place in
+//! the endpoint's list, and a packet on a cable the endpoint does not have reaches no port, as
+//! with a computer's driver. The host reads such a device's jack names (iJack) too, as it names
+//! the ports after them. USB audio (`audio_record`, fm1-live FM1_USB_WAV): a USB Audio Class 1
 //! device's audio streaming interface with an isochronous IN endpoint is recorded as a
 //! computer's recording program does: SET_INTERFACE to the alternate setting that has the
 //! endpoint, SET_CUR of its sampling frequency (when its class-specific endpoint descriptor has
@@ -151,6 +156,8 @@ enum Step {
     Conf,
     Lang,
     Product,
+    /// The name of a cable's jack (its iJack string): the nth of `jack_strs`.
+    JackName(u8),
     SetConfig,
 }
 
@@ -210,6 +217,60 @@ impl AudioStream {
     }
 }
 
+/// One cable of a USB-MIDI endpoint: an embedded MIDI jack of the device.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MidiCable {
+    /// The jack's id (0: the endpoint names no jacks, and has the one cable).
+    pub jack: u8,
+    /// Its name's string descriptor (iJack; 0: none), and the name once the host has read it.
+    pub istr: u8,
+    pub name: String,
+}
+
+/// A USB-MIDI device's ports as its configuration describes them: the MIDI streaming
+/// interface's bulk endpoints, and the cables of each (the embedded jacks its class-specific
+/// endpoint descriptor lists, in that order: an event packet's cable number is the place in the
+/// list; an endpoint without the descriptor has one cable).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MidiPorts {
+    /// The bulk OUT endpoint (0: none) and its cables, computer to device.
+    pub out_ep: u8,
+    pub out: Vec<MidiCable>,
+    /// The bulk IN endpoint (0: none) and its cables, device to computer.
+    pub in_ep: u8,
+    pub inp: Vec<MidiCable>,
+}
+
+impl MidiPorts {
+    /// More than one cable in a direction: a port a cable on the computer, each with a name.
+    pub fn several(&self) -> bool {
+        self.out.len() > 1 || self.inp.len() > 1
+    }
+
+    /// What a computer calls the ports of the device it knows as `device`, a name a cable: those
+    /// to the device, and those from it. One cable each way is the device itself; of several,
+    /// each is the device and its jack's name, or "Port N" (from 1) without one (as macOS does).
+    pub fn names(&self, device: &str) -> (Vec<String>, Vec<String>) {
+        let several = self.several();
+        let of = |cables: &[MidiCable]| -> Vec<String> {
+            cables.iter().enumerate().map(|(n, c)| match (several, c.name.trim()) {
+                (false, _) => device.to_string(),
+                (true, "") => format!("{device} Port {}", n + 1),
+                (true, name) => format!("{device} {name}"),
+            }).collect()
+        };
+        (of(&self.out), of(&self.inp))
+    }
+
+    /// The string descriptors of the cables' names, each once.
+    fn name_strings(&self) -> Vec<u8> {
+        let mut v: Vec<u8> = self.out.iter().chain(&self.inp).map(|c| c.istr).filter(|&i| i != 0).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+}
+
 /// Something that happened on the bus, for the front end.
 #[derive(Clone, Debug, PartialEq)]
 pub enum UsbEvent {
@@ -252,11 +313,14 @@ pub struct Usb {
     conf: Vec<u8>,
     lang: u16,
     product: String,
-    midi_in_ep: u8,
-    midi_out_ep: u8,
+    /// The device's MIDI endpoints and their cables (from its configuration, at enumeration).
+    pub midi: MidiPorts,
+    /// The jack names still to read (string descriptors; only of a device with several cables).
+    jack_strs: Vec<u8>,
     out_q: VecDeque<[u8; 4]>,
     in_q: VecDeque<[u8; 4]>,
-    rx_sysex: Vec<u8>,
+    /// A SysEx under way, a cable.
+    rx_sysex: [Vec<u8>; 16],
     /// USB audio: the rate to record at (`audio_record`), the stream found, where it is.
     audio_want: Option<u32>,
     pub audio_stream: Option<AudioStream>,
@@ -277,6 +341,8 @@ pub struct Usb {
     /// Packets each way on the MIDI endpoints.
     pub out_packets: u64,
     pub in_packets: u64,
+    /// MIDI event packets from the device on a cable its IN endpoint does not have (dropped).
+    pub in_stray: u64,
 }
 
 impl Usb {
@@ -687,9 +753,20 @@ impl Usb {
         (self.host == HostState::Configured).then_some(self.product.as_str())
     }
 
-    /// One MIDI message from the computer (a complete one, SysEx included) to the device.
+    /// One MIDI message from the computer (a complete one, SysEx included) to the device, on
+    /// its first cable (the only one of most devices).
     pub fn midi_send(&mut self, msg: &[u8]) {
-        self.out_q.extend(usb_midi_packets(msg));
+        self.midi_send_on(0, msg);
+    }
+
+    /// One MIDI message from the computer to the device on this cable (a port of the computer's:
+    /// `midi.out`). A cable the device does not have is no port: the message goes nowhere (false).
+    pub fn midi_send_on(&mut self, cable: u8, msg: &[u8]) -> bool {
+        if cable != 0 && usize::from(cable) >= self.midi.out.len() {
+            return false;
+        }
+        self.out_q.extend(usb_midi_packets(msg).into_iter().map(|p| [p[0] | cable << 4, p[1], p[2], p[3]]));
+        true
     }
 
     /// Bytes waiting to go to the device.
@@ -697,11 +774,14 @@ impl Usb {
         self.out_q.len()
     }
 
-    /// What the device sent the computer: complete MIDI messages.
-    pub fn midi_take(&mut self) -> Vec<Vec<u8>> {
+    /// What the device sent the computer: complete MIDI messages, each with the cable it came
+    /// on (a port of the computer's: `midi.inp`).
+    pub fn midi_take(&mut self) -> Vec<(u8, Vec<u8>)> {
         let mut out = Vec::new();
         while let Some(p) = self.in_q.pop_front() {
-            midi_from_packet(&p, &mut self.rx_sysex, &mut out);
+            let (cable, mut msgs) = (p[0] >> 4, Vec::new());
+            midi_from_packet(&p, &mut self.rx_sysex[usize::from(cable)], &mut msgs);
+            out.extend(msgs.into_iter().map(|m| (cable, m)));
         }
         out
     }
@@ -772,6 +852,7 @@ impl Usb {
             Step::Conf => (0x8006, 0x0200, 0, u16::from_le_bytes([self.conf[2], self.conf[3]])),
             Step::Lang => (0x8006, 0x0300, 0, 255),
             Step::Product => (0x8006, 0x0300 | self.dev_desc[15] as u16, self.lang, 255),
+            Step::JackName(n) => (0x8006, 0x0300 | self.jack_strs[n as usize] as u16, self.lang, 255),
             Step::SetConfig => (0x0009, self.conf[5] as u16, 0, 0),
         };
         let s = [(req >> 8) as u8, req as u8, wv as u8, (wv >> 8) as u8, wi as u8, (wi >> 8) as u8, len as u8, (len >> 8) as u8];
@@ -843,8 +924,13 @@ impl Usb {
         let got = match self.control(dma) {
             Ok(Some(d)) => d,
             Ok(None) => return,
+            // (a jack's name the device will not give is a cable without one)
+            Err(_) if matches!(step, Step::JackName(_)) => Vec::new(),
             Err(e) => return self.fail(e),
         };
+        let string = |d: &[u8]| -> String { d.get(2..).unwrap_or(&[]).chunks(2).map(|c| c[0] as char).collect() };
+        // the next jack name to read, or none left
+        let name_step = |n: usize| if n < self.jack_strs.len() { Step::JackName(n as u8) } else { Step::SetConfig };
         let next = match step {
             Step::DevDesc8 => {
                 if got.len() < 8 || got[1] != 1 {
@@ -876,7 +962,10 @@ impl Usb {
                     return self.fail(format!("configuration descriptor: {got:02x?}"));
                 }
                 self.conf = got;
-                if self.dev_desc[15] == 0 {
+                // (the names of its jacks are read only where they name ports: with several cables)
+                self.midi = find_midi(&self.conf);
+                self.jack_strs = if self.midi.several() { self.midi.name_strings() } else { Vec::new() };
+                if self.dev_desc[15] == 0 && self.jack_strs.is_empty() {
                     Step::SetConfig
                 } else {
                     Step::Lang
@@ -884,20 +973,31 @@ impl Usb {
             }
             Step::Lang => {
                 self.lang = if got.len() >= 4 { u16::from_le_bytes([got[2], got[3]]) } else { 0x0409 };
-                Step::Product
+                if self.dev_desc[15] == 0 {
+                    name_step(0)
+                } else {
+                    Step::Product
+                }
             }
             Step::Product => {
-                self.product = got.get(2..).unwrap_or(&[]).chunks(2).map(|c| c[0] as char).collect();
-                Step::SetConfig
+                self.product = string(&got);
+                name_step(0)
+            }
+            Step::JackName(n) => {
+                let (istr, name) = (self.jack_strs[n as usize], string(&got));
+                for c in self.midi.out.iter_mut().chain(&mut self.midi.inp).filter(|c| c.istr == istr) {
+                    c.name.clone_from(&name);
+                }
+                name_step(n as usize + 1)
             }
             Step::SetConfig => {
-                self.find_midi();
                 self.audio_stream = find_audio(&self.conf);
                 self.audio_step = AudioStep::Off;
                 let vid = u16::from_le_bytes([self.dev_desc[8], self.dev_desc[9]]);
                 let pid = u16::from_le_bytes([self.dev_desc[10], self.dev_desc[11]]);
-                self.log(|| format!("configured: \"{}\" {vid:04x}:{pid:04x}, MIDI OUT ep {} IN ep {}",
-                                    self.product, self.midi_out_ep, self.midi_in_ep & 0xf));
+                self.log(|| format!("configured: \"{}\" {vid:04x}:{pid:04x}, MIDI OUT ep {} IN ep {}{}",
+                                    self.product, self.midi.out_ep, self.midi.in_ep & 0xf,
+                                    if self.midi.several() { format!(", {} cables out, {} in", self.midi.out.len(), self.midi.inp.len()) } else { String::new() }));
                 self.events.push(UsbEvent::Configured { product: self.product.clone(), vid, pid });
                 self.host = HostState::Configured;
                 self.ctl = None;
@@ -914,50 +1014,29 @@ impl Usb {
         self.start_step(next);
     }
 
-    /// The bulk endpoints of the configuration's MIDI streaming interface (audio class,
-    /// subclass 3).
-    fn find_midi(&mut self) {
-        let (mut i, mut midi) = (0usize, false);
-        self.midi_in_ep = 0;
-        self.midi_out_ep = 0;
-        while i + 2 <= self.conf.len() {
-            let (len, ty) = (self.conf[i] as usize, self.conf[i + 1]);
-            if len < 2 {
-                break;
-            }
-            match ty {
-                4 if i + 7 <= self.conf.len() => midi = self.conf[i + 5] == 1 && self.conf[i + 6] == 3,
-                5 if midi && i + 4 <= self.conf.len() && self.conf[i + 3] & 3 == 2 => {
-                    let ep = self.conf[i + 2];
-                    if ep & 0x80 != 0 && self.midi_in_ep == 0 {
-                        self.midi_in_ep = ep;
-                    } else if ep & 0x80 == 0 && self.midi_out_ep == 0 {
-                        self.midi_out_ep = ep;
-                    }
-                }
-                _ => {}
-            }
-            i += len;
-        }
-    }
-
     fn midi_frame(&mut self, dma: &mut dyn Dma) {
         let addr = self.addr;
-        if self.midi_out_ep != 0 && !self.out_q.is_empty() {
+        if self.midi.out_ep != 0 && !self.out_q.is_empty() {
             let n = self.out_q.len().min(16);
             let data: Vec<u8> = self.out_q.iter().take(n).flatten().copied().collect();
-            if self.dev_out(dma, addr, (self.midi_out_ep & 0xf) as usize, &data) == Reply::Ack {
+            if self.dev_out(dma, addr, (self.midi.out_ep & 0xf) as usize, &data) == Reply::Ack {
                 self.out_q.drain(..n);
                 self.out_packets += 1;
                 self.log(|| format!("OUT {data:02x?}"));
             }
         }
-        if self.midi_in_ep != 0 {
-            if let Reply::Data(d) = self.dev_in(dma, addr, (self.midi_in_ep & 0xf) as usize, false) {
+        if self.midi.in_ep != 0 {
+            if let Reply::Data(d) = self.dev_in(dma, addr, (self.midi.in_ep & 0xf) as usize, false) {
                 self.in_packets += 1;
                 self.log(|| format!("IN {d:02x?}"));
                 for p in d.chunks_exact(4) {
-                    self.in_q.push_back([p[0], p[1], p[2], p[3]]);
+                    // (a cable the endpoint does not have is no port of the computer's: its driver drops it)
+                    if usize::from(p[0] >> 4) < self.midi.inp.len() {
+                        self.in_q.push_back([p[0], p[1], p[2], p[3]]);
+                    } else {
+                        self.in_stray += 1;
+                        self.log(|| format!("IN on cable {}, which the endpoint does not have: dropped", p[0] >> 4));
+                    }
                 }
             }
         }
@@ -1095,6 +1174,57 @@ pub fn find_audio(conf: &[u8]) -> Option<AudioStream> {
     if done(&cur, out) { cur } else { None }
 }
 
+/// The bulk endpoints of a configuration's MIDI streaming interface (audio class, subclass 3):
+/// the first each way, and each one's cables: the embedded jacks its class-specific descriptor
+/// (CS_ENDPOINT, MS_GENERAL) lists, with the string each jack's descriptor names it by; one
+/// cable without the descriptor.
+pub fn find_midi(conf: &[u8]) -> MidiPorts {
+    let mut m = MidiPorts::default();
+    // in the MIDI streaming interface; its jacks so far (id, iJack); the endpoint just read (IN?)
+    let (mut i, mut midi, mut jacks, mut pending) = (0usize, false, Vec::<(u8, u8)>::new(), None::<bool>);
+    while i + 2 <= conf.len() {
+        let len = conf[i] as usize;
+        if len < 2 {
+            break;
+        }
+        let d = &conf[i..(i + len).min(conf.len())];
+        match d[1] {
+            4 if d.len() >= 7 => {
+                midi = d[5] == 1 && d[6] == 3;
+                jacks.clear();
+                pending = None;
+            }
+            // MIDI_IN_JACK / MIDI_OUT_JACK: its type, its id, (an OUT jack's sources,) iJack last
+            0x24 if midi && d.len() == len && len >= 6 && matches!(d[2], 2 | 3) => jacks.push((d[4], d[len - 1])),
+            5 if midi && d.len() >= 4 && d[3] & 3 == 2 => {
+                let ep = d[2];
+                pending = None;
+                if ep & 0x80 != 0 && m.in_ep == 0 {
+                    (m.in_ep, m.inp, pending) = (ep, vec![MidiCable::default()], Some(true));
+                } else if ep & 0x80 == 0 && m.out_ep == 0 {
+                    (m.out_ep, m.out, pending) = (ep, vec![MidiCable::default()], Some(false));
+                }
+            }
+            // MS_GENERAL right after the endpoint: bNumEmbMIDIJack, then the jacks (16 at most:
+            // the cable number is 4 bits)
+            0x25 if d.len() >= 4 && d[2] == 1 => {
+                if let Some(inp) = pending.take() {
+                    let cables: Vec<MidiCable> = d[4..].iter().take((d[3] as usize).min(16)).map(|&jack| {
+                        let istr = jacks.iter().find(|j| j.0 == jack).map_or(0, |j| j.1);
+                        MidiCable { jack, istr, name: String::new() }
+                    }).collect();
+                    if !cables.is_empty() {
+                        *if inp { &mut m.inp } else { &mut m.out } = cables;
+                    }
+                }
+            }
+            _ => pending = None,
+        }
+        i += len;
+    }
+    m
+}
+
 /// A complete MIDI message as USB-MIDI event packets (cable 0).
 pub fn usb_midi_packets(msg: &[u8]) -> Vec<[u8; 4]> {
     let mut out = Vec::new();
@@ -1199,11 +1329,13 @@ mod tests {
         refuse_cur: bool,
         /// The rest of a descriptor longer than a packet (EP0 sends 64 bytes at a time).
         rest: Vec<u8>,
+        /// The descriptors the host asked for (GET_DESCRIPTOR's wValue).
+        asked: Vec<u16>,
     }
     impl Fw {
         fn new(conf: Vec<u8>) -> Self {
             Fw { t: 0, conf, addr: None, got: Vec::new(), alt: 0, rate: 0, cur_data: false, next: 0, feed: true,
-                 refuse_cur: false, rest: Vec::new() }
+                 refuse_cur: false, rest: Vec::new(), asked: Vec::new() }
         }
         fn w(&mut self, u: &mut Usb, r: u32, v: u8) {
             u.write(USB_LO + 4, r << 8 | v as u32, self.t);
@@ -1222,6 +1354,9 @@ mod tests {
                 0x0200 => self.conf.clone(),
                 0x0300 => vec![4, 3, 0x09, 0x04],
                 0x0302 => vec![10, 3, b'T', 0, b'e', 0, b's', 0, b't', 0],
+                // (jack names, for the configurations that have them)
+                0x0303 => vec![10, 3, b'K', 0, b'e', 0, b'y', 0, b's', 0],
+                0x0304 => vec![16, 3, b'C', 0, b'o', 0, b'n', 0, b't', 0, b'r', 0, b'o', 0, b'l', 0],
                 _ => Vec::new(),
             }
         }
@@ -1252,7 +1387,13 @@ mod tests {
                     let s: Vec<u8> = (0..8).map(|i| ram.dma_read8(EP0_BUF + i)).collect();
                     let (wv, wl) = (u16::from_le_bytes([s[2], s[3]]), u16::from_le_bytes([s[6], s[7]]) as usize);
                     match (s[0], s[1]) {
+                        // (a descriptor it does not have: stalled)
+                        (0x80, 6) if self.desc(wv).is_empty() => {
+                            self.asked.push(wv);
+                            self.w(u, S_CSR0, 0x40 | 0x20);
+                        }
                         (0x80, 6) => {
+                            self.asked.push(wv);
                             let d = self.desc(wv);
                             let n = d.len().min(wl);
                             self.ep0_in(u, ram, &d[..n], 0x40);
@@ -1368,7 +1509,7 @@ mod tests {
 
         fw.send(&mut u, &mut ram, [0x08, 0x80, 60, 0]);
         run(&mut u, &mut fw, &mut ram, 2);
-        assert_eq!(u.midi_take(), [vec![0x80, 60, 0]]);
+        assert_eq!(u.midi_take(), [(0, vec![0x80, 60, 0])]);
 
         // the pull-up goes: off the bus
         u.frame(&mut ram, false);
@@ -1481,5 +1622,146 @@ mod tests {
             assert!(matches!(u.events.as_slice(), [UsbEvent::Failed(_)]), "wTotalLength {total}: {:?}", u.events);
             assert_eq!(u.product(), None);
         }
+    }
+
+    /// A configuration as a USB-MIDI device with a cable a name in `names` each way describes
+    /// them (Felucca's has one): a cable's embedded IN and OUT jack (4n + 1, 4n + 3; an external
+    /// jack wired to each), both named by that string (0: no name), and each endpoint's
+    /// class-specific descriptor with its jacks: bulk OUT 1 the embedded IN ones, IN 0x81 the
+    /// embedded OUT ones.
+    fn midi_cables_conf(names: &[u8]) -> Vec<u8> {
+        let mut c = vec![9, 2, 0, 0, 2, 1, 0, 0x80, 50];
+        c.extend([9, 4, 0, 0, 0, 1, 1, 0, 0]);
+        c.extend([9, 0x24, 1, 0x00, 0x01, 9, 0, 1, 1]);
+        c.extend([9, 4, 1, 0, 2, 1, 3, 0, 0]);
+        c.extend([7, 0x24, 1, 0x00, 0x01, 0, 0]);
+        let ms = c.len() - 7;
+        let jack = |n: usize, k: u8| 4 * n as u8 + k;
+        for (n, &name) in names.iter().enumerate() {
+            c.extend([6, 0x24, 2, 1, jack(n, 1), name]);
+            c.extend([6, 0x24, 2, 2, jack(n, 2), 0]);
+            c.extend([9, 0x24, 3, 1, jack(n, 3), 1, jack(n, 2), 1, name]);
+            c.extend([9, 0x24, 3, 2, jack(n, 4), 1, jack(n, 1), 1, 0]);
+        }
+        for (ep, k) in [(0x01, 1), (0x81, 3)] {
+            c.extend([9, 5, ep, 2, 64, 0, 0, 0, 0]);
+            c.extend([4 + names.len() as u8, 0x25, 1, names.len() as u8]);
+            c.extend((0..names.len()).map(|n| jack(n, k)));
+        }
+        let (total, ms_total) = (c.len() as u16, (c.len() - ms) as u16);
+        c[2..4].copy_from_slice(&total.to_le_bytes());
+        c[ms + 5..ms + 7].copy_from_slice(&ms_total.to_le_bytes());
+        c
+    }
+
+    fn cable(jack: u8, istr: u8, name: &str) -> MidiCable {
+        MidiCable { jack, istr, name: name.into() }
+    }
+
+    /// The cables are the jacks each endpoint's class-specific descriptor lists; one cable
+    /// without it. A port a cable, named as a computer names them.
+    #[test]
+    fn the_endpoints_jacks_are_the_devices_cables() {
+        // no class-specific descriptors at all: the endpoints, a cable each
+        let one = find_midi(&midi_conf(45));
+        assert_eq!(one, MidiPorts { out_ep: 0x01, out: vec![cable(0, 0, "")], in_ep: 0x81, inp: vec![cable(0, 0, "")] });
+        assert_eq!(one.names("Test (emu)"), (vec!["Test (emu)".to_string()], vec!["Test (emu)".to_string()]));
+        // one cable, with its jacks (and USB audio after it): still the device's own name, whatever its jack's
+        let mut felucca = audio_conf();
+        felucca.truncate(27);
+        felucca.extend(&midi_cables_conf(&[3])[36..]);
+        felucca.extend(&audio_conf()[45..]);
+        let one = find_midi(&felucca);
+        assert_eq!(one, MidiPorts { out_ep: 0x01, out: vec![cable(1, 3, "")], in_ep: 0x81, inp: vec![cable(3, 3, "")] });
+        assert!(!one.several());
+        assert_eq!(one.names("Test (emu)").1, ["Test (emu)"]);
+        // two cables each way, unnamed: Port 1 and Port 2
+        let mut two = find_midi(&midi_cables_conf(&[0, 0]));
+        assert_eq!(two, MidiPorts { out_ep: 0x01, out: vec![cable(1, 0, ""), cable(5, 0, "")],
+                                    in_ep: 0x81, inp: vec![cable(3, 0, ""), cable(7, 0, "")] });
+        let ports = vec!["Test (emu) Port 1".to_string(), "Test (emu) Port 2".to_string()];
+        assert_eq!(two.names("Test (emu)"), (ports.clone(), ports.clone()));
+        // two from the device and one to it: the one is Port 1 all the same; a jack's name is its port's
+        two.out.truncate(1);
+        two.inp[1].name = "Control".into();
+        assert_eq!(two.names("Test (emu)"), (ports[..1].to_vec(), vec![ports[0].clone(), "Test (emu) Control".to_string()]));
+        // an endpoint that says it has no jacks has its one cable; one cut short has those that are there
+        let mut c = midi_cables_conf(&[0, 0]);
+        let at = c.len() - 6;
+        c[at + 3] = 0;
+        assert_eq!(find_midi(&c).inp, [cable(0, 0, "")]);
+        c[at + 3] = 9;
+        assert_eq!(find_midi(&c).inp, [cable(3, 0, ""), cable(7, 0, "")]);
+        assert_eq!(find_midi(&[]), MidiPorts::default());
+    }
+
+    /// A device with two cables each way: the computer has two ports, and what it sends on the
+    /// second reaches the device on cable 1, what the device sends on cable 1 comes in on the
+    /// second; a SysEx on each at once stays two messages.
+    #[test]
+    fn a_device_with_two_cables_is_two_ports() {
+        let (mut u, mut fw, mut ram) = device(midi_cables_conf(&[0, 0]));
+        run(&mut u, &mut fw, &mut ram, 200);
+        assert_eq!(u.events, [UsbEvent::Configured { product: "Test".into(), vid: 0x1234, pid: 0x5678 }]);
+        assert_eq!((u.midi.out.len(), u.midi.inp.len()), (2, 2));
+        assert_eq!(u.midi.names("Test").1, ["Test Port 1", "Test Port 2"]);
+        assert_eq!(fw.asked, [0x0100, 0x0100, 0x0200, 0x0200, 0x0300, 0x0302], "no names to ask for");
+
+        // to the device: the first port is cable 0, the second cable 1; there is no third
+        u.midi_send(&[0x90, 60, 100]);
+        assert!(u.midi_send_on(1, &[0xb0, 7, 100]));
+        assert!(u.midi_send_on(1, &[0xf0, 0x7d, 1, 2, 0xf7]));
+        assert!(!u.midi_send_on(2, &[0x90, 61, 100]));
+        run(&mut u, &mut fw, &mut ram, 2);
+        assert_eq!(fw.got, [0x09, 0x90, 60, 100, 0x1b, 0xb0, 7, 100, 0x14, 0xf0, 0x7d, 1, 0x16, 2, 0xf7, 0]);
+        assert_eq!(u.midi_pending(), 0);
+
+        // from the device: a message a cable, then a SysEx on each, their packets in turn
+        for p in [[0x18, 0x80, 60, 0], [0x0b, 0xb0, 1, 2],
+                  [0x04, 0xf0, 1, 2], [0x14, 0xf0, 0x7d, 9], [0x06, 3, 0xf7, 0], [0x17, 8, 7, 0xf7]] {
+            fw.send(&mut u, &mut ram, p);
+            run(&mut u, &mut fw, &mut ram, 1);
+        }
+        assert_eq!(u.midi_take(), [(1, vec![0x80, 60, 0]), (0, vec![0xb0, 1, 2]),
+                                   (0, vec![0xf0, 1, 2, 3, 0xf7]), (1, vec![0xf0, 0x7d, 9, 8, 7, 0xf7])]);
+
+        // a cable the endpoint does not have: no port of the computer's gets it
+        fw.send(&mut u, &mut ram, [0x29, 0x90, 60, 100]);
+        run(&mut u, &mut fw, &mut ram, 2);
+        assert_eq!((u.midi_take(), u.in_stray), (vec![], 1));
+    }
+
+    /// The host reads the names of the jacks of a device with several cables, and they name its
+    /// ports; a name the device does not give (stalled) leaves that cable "Port N". Of a device with
+    /// one cable no name is asked for: it is enumerated as it always was.
+    #[test]
+    fn the_jacks_names_are_the_ports_names() {
+        let (mut u, mut fw, mut ram) = device(midi_cables_conf(&[3, 4]));
+        run(&mut u, &mut fw, &mut ram, 200);
+        assert_eq!(u.product(), Some("Test"));
+        assert_eq!(fw.asked[4..], [0x0300, 0x0302, 0x0303, 0x0304]);
+        assert_eq!(u.midi.inp, [cable(3, 3, "Keys"), cable(7, 4, "Control")]);
+        let ports = vec!["Test (emu) Keys".to_string(), "Test (emu) Control".to_string()];
+        assert_eq!(u.midi.names("Test (emu)"), (ports.clone(), ports));
+
+        let (mut u, mut fw, mut ram) = device(midi_cables_conf(&[9, 4]));
+        run(&mut u, &mut fw, &mut ram, 200);
+        assert_eq!(u.events, [UsbEvent::Configured { product: "Test".into(), vid: 0x1234, pid: 0x5678 }]);
+        assert_eq!(fw.asked[6..], [0x0304, 0x0309]);
+        assert_eq!(u.midi.names("Test").0, ["Test Port 1", "Test Control"]);
+        u.midi_send_on(1, &[0xc0, 4]);
+        run(&mut u, &mut fw, &mut ram, 2);
+        assert_eq!(fw.got, [0x1c, 0xc0, 4, 0], "and the device goes on after the stall");
+
+        let (mut u, mut fw, mut ram) = device(midi_cables_conf(&[3]));
+        run(&mut u, &mut fw, &mut ram, 200);
+        assert_eq!(fw.asked, [0x0100, 0x0100, 0x0200, 0x0200, 0x0300, 0x0302]);
+        assert_eq!((u.midi.several(), u.midi.names("Test (emu)").0), (false, vec!["Test (emu)".to_string()]));
+        // (and a cable number it does not have is not sent to it, nor taken from it)
+        assert!(!u.midi_send_on(1, &[0x90, 60, 100]));
+        assert_eq!(u.midi_pending(), 0);
+        fw.send(&mut u, &mut ram, [0x19, 0x90, 60, 100]);
+        run(&mut u, &mut fw, &mut ram, 2);
+        assert_eq!((u.midi_take(), u.in_stray), (vec![], 1));
     }
 }
