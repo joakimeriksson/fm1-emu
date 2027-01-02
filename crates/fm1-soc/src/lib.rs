@@ -831,6 +831,18 @@ impl Soc {
         self.periph.next_due = 0;
     }
 
+    /// The cable pulled out of the host: the device is off the bus from now, until `usb_plug`
+    /// puts the cable back and the host enumerates it again.
+    pub fn usb_unplug(&mut self) {
+        self.usb.unplug();
+        self.periph.next_due = 0;
+    }
+
+    /// Has this run a USB host (`usb_plug`), whether the cable is in now or not?
+    pub fn usb_host(&self) -> bool {
+        self.periph.usb_period != 0
+    }
+
     /// The highest-priority enabled pending interrupt: (irq, prio).
     #[inline]
     pub fn pending_irq(&self) -> Option<(u8, u8)> {

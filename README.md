@@ -120,7 +120,8 @@ through the Nth erase or page program, to see what a firmware makes of a half-wr
 silent, as on a unit with no cable), a host enumerates it, and a USB-MIDI firmware shows up on the
 computer (macOS and Linux; on Windows the bus runs, but no MIDI device appears) as a MIDI device
 "<its product name> (emu)" that any program can play or talk to, Felucca's `fm1_install.py`
-included. It goes away when the firmware drops off USB. The controller supports both polling
+included. It goes away when the firmware drops off USB, or when the cable is pulled
+(`FM1.plugUsb`, [below](#remote-control---remote)). The controller supports both polling
 (Felucca) and interrupts (FM-1 Sampler). Headless, `--shot` with
 `FM1_USB_SEND='MS:HEX;…'` sends MIDI over USB at those times and prints what comes back
 (`FM1_USB_TRACE`: the bus's transactions; `FM1_USB_SIE_NS`: the controller's register access time,
@@ -182,6 +183,7 @@ ws.close()
 |---|---|---|
 | `FM1.pressButton` | `{"id": N, "ms": 100}` | `{}`: key or button N down now, up after `ms` emulated ms (1 to 60000; 100 when left out), to within a millisecond or so. Pressed again before it is up, it goes up at the later call's time |
 | `FM1.turnEncoder` | `{"encoder": N, "clicks": ±N}` | `{}` (`clicks` from -100 to 100) |
+| `FM1.setAnalog` | `{"input": N, "value": 0..1023}` | `{}`: analog input N reads `value` from now on. On an FM-1 N is a SARADC channel: 4 is the MASTER pot (900 at the start), 3 the battery. On an SMK-37 it is a pad's force (0 to 15), a fader (16 to 19), the pitch or mod wheel (20, 21) or the pedal (22) |
 | `FM1.sendMidi` | `{"data": [144, 60, 100]}` | `{}`: the bytes (1024 a call at most) into the queue behind the MIDI IN jack, which takes 3125 a second and holds as many. A call whose bytes do not all fit is refused whole (-32001): send it again later |
 | `FM1.getLcd` | `{"x", "y", "w", "h"}` (left out: the whole LCD) | `{"x", "y", "w", "h", "data": "<base64 RGBA>"}` |
 | `FM1.lcdHash` | as `FM1.getLcd` | `{"hash": N}`: changes when any pixel of that part does |
@@ -190,15 +192,17 @@ ws.close()
 | `FM1.getAudioMetrics` | | `{"frames", "peak", "audio_halves"}`: stereo frames the firmware has made since boot (headless, nothing plays them), and the largest sample (0 to 32768) since the last call from any connection |
 | `FM1.getInfo` | | `{"firmware", "board", "mhz", "status", "uptime_ms", "halted"}`; once the firmware has halted, `{"firmware", "status", "halted": true}` |
 | `FM1.getEngineState` | | `{"halted", "ms"}`; once halted, `{"halted": true}` |
+| `FM1.getUsb` | | `{"host", "cable", "product"}`: whether the run has a USB host (`--usb`), whether the cable is in, and the device's product name once the host has enumerated it (`null` before that, and off the bus) |
+| `FM1.plugUsb` | `{"in": true}` | `{}`: `false` pulls the `--usb` cable out (the host sees the device go at once, and its MIDI device "<product> (emu)" goes from this computer), `true` puts it back (the host enumerates the device again, about a sixth of a second later). A firmware that restarts its USB while the cable is out, as Felucca does once a second when its SIE stops answering, can do so once more just after the cable is back: the device then leaves the bus again, and is back a second or so after the call. Without `--usb`: -32001 |
 | `FM1.quit` | | `{}`: a `--headless` run ends, its `--flash` saved. With a window: -32001 (close the window) |
 | `FM1.streamLcd` | `{"on": true}` | `{}`: from then on the LCD as a binary message (240 × 240 RGBA) when it has changed, 30 a second at most, and `{"type": "status", "text": …}` twice a second |
 
 A call that cannot be done answers `{"error": {"code", "message"}}` in place of `result`: -32602
 for a parameter (an id the board does not have, a part outside the LCD), -32601 for a method there
 is not, -32000 once the firmware has halted, -32001 for what is refused for now (a full MIDI
-queue) or in this run (`FM1.quit` with a window), -32700 for a message that is not JSON and -32600
-for one that is not a call. A message is one call: there are no batches. A call without an `id`
-is done and not answered.
+queue) or in this run (`FM1.quit` with a window, `FM1.plugUsb` without `--usb`), -32700 for a
+message that is not JSON and -32600 for one that is not a call. A message is one call: there are
+no batches. A call without an `id` is done and not answered.
 
 The calls are run by the emulation between two of its runs, and all the connections together get
 a tenth of its time: programs that ask as fast as they are answered wait for one another, and the
@@ -208,9 +212,10 @@ and the encoders 0 to 6 (SELECT, ALGORITHM, KNOB1 to KNOB4, PRESETS).
 
 Input events, with no answer, hold a key for as long as the sender likes:
 `{"type": "key", "id": 21, "down": true}` (and later `false`), `{"type": "enc", "enc": 3, "clicks": 5}`,
-`{"type": "midi", "data": [144, 60, 100]}`. A key event takes its key over from a press: no
-`FM1.pressButton` releases it after that. The page uses them: `btn.PLAY()`, `enc.KNOB1(2)` and
-`remoteRpc('FM1.getInfo')` in its console (the names are the FM-1's).
+`{"type": "analog", "input": 4, "value": 512}`, `{"type": "midi", "data": [144, 60, 100]}`. A key
+event takes its key over from a press: no `FM1.pressButton` releases it after that. The page uses
+them: `btn.PLAY()`, `enc.KNOB1(2)`, `pot(512)` and `remoteRpc('FM1.getInfo')` in its console (the
+names are the FM-1's).
 
 ## In your DAW: AU and VST3
 

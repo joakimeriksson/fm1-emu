@@ -80,6 +80,11 @@ window.pressButton = function(id) {
 window.turnEncoder = function(enc, clicks) {
   if (ws && ws.readyState === 1) ws.send(JSON.stringify({type: 'enc', enc: enc, clicks: clicks}));
 };
+window.setAnalog = function(input, value) {
+  if (ws && ws.readyState === 1) ws.send(JSON.stringify({type: 'analog', input: input, value: value}));
+};
+// (the FM-1's MASTER pot, 0 to 1023)
+window.pot = function(value) { setAnalog(4, value); };
 window.sendMidi = function(bytes) {
   if (ws && ws.readyState === 1) ws.send(JSON.stringify({type: 'midi', data: bytes}));
 };
@@ -107,6 +112,6 @@ window.remoteApi = function() {
           nav: ['SELECT','PRESETS','ALGORITHM'],
           rpc: ['FM1.getInfo','FM1.getLcd','FM1.lcdHash','FM1.lcdRevision',
                 'FM1.getLeds','FM1.getAudioMetrics','FM1.getEngineState',
-                'FM1.pressButton','FM1.turnEncoder','FM1.sendMidi','FM1.streamLcd','FM1.quit']};
+                'FM1.pressButton','FM1.turnEncoder','FM1.setAnalog','FM1.sendMidi','FM1.getUsb','FM1.plugUsb','FM1.streamLcd','FM1.quit']};
 };
 </script></body></html>

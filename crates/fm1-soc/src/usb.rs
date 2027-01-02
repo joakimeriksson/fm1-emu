@@ -288,6 +288,15 @@ impl Usb {
         self.trace = std::env::var_os("FM1_USB_TRACE").is_some();
     }
 
+    /// The cable out again: the host sees the device go now (`UsbEvent::Detached`; not at its
+    /// next frame, which a cable put back within the millisecond would never show it), and the
+    /// SIE is silent, as on a unit with no cable, until `plug` puts the cable back and the host
+    /// enumerates the device anew.
+    pub fn unplug(&mut self) {
+        self.cable = false;
+        self.gone();
+    }
+
     /// After a chip reset (a fresh `Usb`, plugged again if `self` was): the recording goes on
     /// (what was asked for, the samples so far and their counts).
     pub fn keep_recording(&mut self, old: &mut Usb) {
@@ -719,21 +728,27 @@ impl Usb {
         self.ctl = None;
     }
 
+    /// The host finds no device on the bus (its pull-up went, or the cable): what it had with the
+    /// device is over, and the front end is told if it had been told of one.
+    fn gone(&mut self) {
+        if self.host != HostState::Detached {
+            self.log(|| "device gone".into());
+            if !matches!(self.host, HostState::Attached(_)) {
+                self.events.push(UsbEvent::Detached);
+            }
+            self.host = HostState::Detached;
+            self.ctl = None;
+            self.out_q.clear();
+            self.audio_step = AudioStep::Off;
+        }
+    }
+
     /// One millisecond on the bus. `pullup`: USB_IO_CON0 bit 6.
     pub fn frame(&mut self, dma: &mut dyn Dma, pullup: bool) {
         self.frames += 1;
         let present = self.cable && pullup && self.con0() & 1 != 0;
         if !present {
-            if self.host != HostState::Detached {
-                self.log(|| "device gone".into());
-                if !matches!(self.host, HostState::Attached(_)) {
-                    self.events.push(UsbEvent::Detached);
-                }
-                self.host = HostState::Detached;
-                self.ctl = None;
-                self.out_q.clear();
-                self.audio_step = AudioStep::Off;
-            }
+            self.gone();
             return;
         }
         // SOF: the frame number, and the pending bit
@@ -1374,6 +1389,58 @@ mod tests {
         u.frame(&mut ram, false);
         assert_eq!(u.events.last(), Some(&UsbEvent::Detached));
         assert_eq!(u.product(), None);
+    }
+
+    /// The cable pulled out and put back: the device is gone at once, and enumerated again (a bus
+    /// reset, address 0, the descriptors) once the cable is back.
+    #[test]
+    fn the_cable_out_is_the_device_gone_and_back_in_it_enumerates_again() {
+        let (mut u, mut fw, mut ram) = device(midi_conf(45));
+        run(&mut u, &mut fw, &mut ram, 200);
+        assert_eq!(u.product(), Some("Test"));
+        u.midi_send(&[0x90, 60, 100]);
+
+        u.unplug();
+        assert_eq!(u.events.last(), Some(&UsbEvent::Detached));
+        assert_eq!((u.product(), u.midi_pending()), (None, 0), "off the bus, and what waited for it is dropped");
+        for _ in 0..300 {
+            u.frame(&mut ram, true);
+        }
+        assert_eq!(u.events.len(), 2, "nothing more happens on a bus with no cable");
+
+        u.plug(1);
+        run(&mut u, &mut fw, &mut ram, 200);
+        assert_eq!(u.events.last(), Some(&UsbEvent::Configured { product: "Test".into(), vid: 0x1234, pid: 0x5678 }));
+        assert_eq!(u.events.len(), 3);
+        fw.got.clear();
+        u.midi_send(&[0x80, 60, 0]);
+        run(&mut u, &mut fw, &mut ram, 2);
+        assert_eq!(fw.got, [0x08, 0x80, 60, 0]);
+    }
+
+    /// The cable out and back in between two frames (two calls of a remote, one after the other):
+    /// the host has still lost the device, and enumerates it again.
+    #[test]
+    fn a_cable_back_within_the_frame_it_went_in_is_still_a_device_gone() {
+        let (mut u, mut fw, mut ram) = device(midi_conf(45));
+        run(&mut u, &mut fw, &mut ram, 200);
+        assert_eq!(u.events.len(), 1);
+
+        u.unplug();
+        u.plug(1);
+        assert_eq!((u.events.last(), u.product()), (Some(&UsbEvent::Detached), None));
+        run(&mut u, &mut fw, &mut ram, 99);
+        assert_eq!(u.product(), None, "the host waits its tenth of a second before the bus reset");
+        run(&mut u, &mut fw, &mut ram, 101);
+        assert_eq!(u.events, [
+            UsbEvent::Configured { product: "Test".into(), vid: 0x1234, pid: 0x5678 },
+            UsbEvent::Detached,
+            UsbEvent::Configured { product: "Test".into(), vid: 0x1234, pid: 0x5678 },
+        ]);
+        // (and out when it is out already: nothing more to tell)
+        u.unplug();
+        u.unplug();
+        assert_eq!(u.events.len(), 4);
     }
 
     /// MIDI's configuration and a USB audio streaming interface: IF 2, alt 0 without an
