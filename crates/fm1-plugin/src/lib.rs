@@ -48,7 +48,8 @@ pub struct Sector {
     pub data: Arc<Vec<u8>>,
 }
 
-/// The recorder: the file being written and its frames, and what last happened (for the status bar).
+/// The recorder: the file being written and its frames, and what the machine's thread last said (for
+/// the status bar): the recorder's news, or a priority macOS did not give.
 #[derive(Default)]
 pub struct RecView {
     pub file: Option<(std::path::PathBuf, u64)>,

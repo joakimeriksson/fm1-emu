@@ -11,6 +11,8 @@ use fm1_map::{KeysMode, Mapper, Out, Profile, Target};
 use fm1_soc::{machine, Action, Board};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "macos")]
+use std::sync::atomic::AtomicUsize;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -410,6 +412,104 @@ fn save_sectors(m: &Machine, saved: &mut Sectors, params: &crate::Fm1Params) {
     }
 }
 
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn pthread_self() -> usize;
+    fn pthread_mach_thread_np(thread: usize) -> u32;
+    fn thread_policy_set(thread: u32, flavor: u32, info: *const i32, count: u32) -> i32;
+    fn thread_info(thread: u32, flavor: u32, info: *mut ThreadExtendedInfo, count: *mut u32) -> i32;
+    fn getpriority(which: i32, who: u32) -> i32;
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct ThreadExtendedInfo {
+    user_time: u64,
+    system_time: u64,
+    cpu_usage: i32,
+    policy: i32,
+    run_state: i32,
+    flags: i32,
+    sleep_time: i32,
+    curpri: i32,
+    priority: i32,
+    maxpriority: i32,
+    name: [u8; 64],
+}
+
+/// The thread's base priority and the most its process may give it.
+#[cfg(target_os = "macos")]
+fn priority(thread: u32) -> Option<(i32, i32)> {
+    const THREAD_EXTENDED_INFO: u32 = 5;
+    // SAFETY: zeroes are a valid ThreadExtendedInfo, whose 28 words the count says
+    let mut info: ThreadExtendedInfo = unsafe { std::mem::zeroed() };
+    let mut count = 28;
+    // SAFETY: a plain call; the count matches the buffer
+    let r = unsafe { thread_info(thread, THREAD_EXTENDED_INFO, &mut info, &mut count) };
+    (r == 0).then_some((info.priority, info.maxpriority))
+}
+
+/// The thread just above the host's window thread, whose work otherwise makes the audio late: what
+/// macOS answered when it does not take it.
+#[cfg(target_os = "macos")]
+fn high_priority(thread: u32) -> Result<(), String> {
+    // Not the user-interactive QoS class: the window's thread has it too, and on a loaded Mac the
+    // audio came late more often with it than with no priority at all.
+    const THREAD_EXTENDED_POLICY: u32 = 1;
+    const THREAD_PRECEDENCE_POLICY: u32 = 3;
+    // a timeshare thread loses its priority as it uses the CPU, most of all on a busy Mac
+    let timeshare = 0;
+    // over an ordinary thread's 31: 48, past a window's 46 and the front app's 47, below the
+    // 55 and up of real-time audio (`ps -M` shows a process's threads)
+    let importance = 17;
+    // SAFETY: plain calls; each policy is one integer_t, as the count says
+    let (fixed, raised) = unsafe {
+        (thread_policy_set(thread, THREAD_EXTENDED_POLICY, &timeshare, 1), thread_policy_set(thread, THREAD_PRECEDENCE_POLICY, &importance, 1))
+    };
+    if (fixed, raised) != (0, 0) {
+        return Err(format!("The machine runs at the usual priority: macOS answered {fixed} and {raised}"));
+    }
+    // The importance adds to the process's priority, not the thread's: a thread made by a
+    // window's thread starts higher (37) and still ends at the same target.
+    // SAFETY: a plain call; PRIO_PROCESS (0) of this process (0)
+    let target = 31 - unsafe { getpriority(0, 0) } + importance;
+    // a process macOS holds low (in the background, or a CI runner) takes both calls and stays
+    match priority(thread) {
+        Some((now, most)) if now < target => {
+            Err(format!("The machine runs at priority {now}, not {target}: macOS holds this host at {most} or lower"))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// A place among the threads of this process at `high_priority`, free again when dropped.
+#[cfg(target_os = "macos")]
+struct Raised;
+
+#[cfg(target_os = "macos")]
+static RAISED: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(target_os = "macos")]
+impl Raised {
+    fn take(most: usize) -> Option<Raised> {
+        let place = Raised;
+        (RAISED.fetch_add(1, Ordering::Relaxed) < most).then_some(place)
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for Raised {
+    fn drop(&mut self) {
+        RAISED.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Sleeps, and notes when the thread last did.
+fn rest(rested: &mut Instant, d: Duration) {
+    std::thread::sleep(d);
+    *rested = Instant::now();
+}
+
 /// The thread: commands in, MIDI in (stamped), frames out.
 pub fn run(
     shared: Arc<Shared>,
@@ -418,6 +518,19 @@ pub fn run(
     mut midi_in: rtrb::Consumer<Midi>,
     mut out: rtrb::Producer<[f32; 2]>,
 ) {
+    // Half of the CPU's threads at most: with one of these threads on each, nothing else on the
+    // Mac runs, and the 1 ms rests below are too short to let the window draw.
+    #[cfg(target_os = "macos")]
+    let most_raised = match std::env::var_os("FM1_NO_PRIORITY") {
+        Some(_) => 0,
+        None => (std::thread::available_parallelism().map_or(1, |n| n.get()) / 2).max(1),
+    };
+    #[cfg(target_os = "macos")]
+    let mut raised: Option<Raised> = None;
+    // macOS turns a fixed priority back into a timeshare one after about a second without
+    // blocking, and a thread that never sleeps keeps the window off its core: there, one slower
+    // than real time sleeps too
+    let mut rested = Instant::now();
     let mut m: Option<Machine> = None;
     // the instant LCD unless the host's environment asks for the timed one (FM1_LCD_TIMED)
     let lcd_timed = fm1_soc::lcd_timed_from_env();
@@ -445,6 +558,18 @@ pub fn run(
         }
     };
     while !shared.quit.load(Ordering::Relaxed) {
+        #[cfg(target_os = "macos")]
+        if raised.is_none() {
+            raised = Raised::take(most_raised);
+            // TODO: said once, when the thread is raised: a host held low later on, or a copy
+            // past `most_raised`, says nothing; revisit if a host reports late audio with no word
+            if raised.is_some() {
+                // SAFETY: the calling thread's own port
+                if let Err(why) = high_priority(unsafe { pthread_mach_thread_np(pthread_self()) }) {
+                    params.rec.lock().unwrap().msg = Some(why);
+                }
+            }
+        }
         while let Ok(c) = cmds.try_recv() {
             let (c, prepared, loaded) = match c {
                 Cmd::Load { firmware, sectors, reply } => {
@@ -592,7 +717,7 @@ pub fn run(
                     save_sectors(mm, &mut saved, &params);
                 }
             }
-            std::thread::sleep(Duration::from_millis(2));
+            rest(&mut rested, Duration::from_millis(2));
             continue;
         };
         // a control bound to Record (the profile's), as the button does
@@ -615,10 +740,10 @@ pub fn run(
                 busy += t1.elapsed();
                 mm.soc.periph.audio.clear();
             } else {
-                std::thread::sleep(Duration::from_millis(1));
+                rest(&mut rested, Duration::from_millis(1));
             }
         } else if fill >= lead {
-            std::thread::sleep(Duration::from_micros(500));
+            rest(&mut rested, Duration::from_micros(500));
         } else {
             while due.front().is_some_and(|e| e.frame <= made) {
                 let e = due.pop_front().unwrap();
@@ -671,6 +796,9 @@ pub fn run(
         if last_flash.elapsed() >= Duration::from_secs(2) {
             last_flash = Instant::now();
             save_sectors(mm, &mut saved, &params);
+        }
+        if cfg!(target_os = "macos") && rested.elapsed() >= Duration::from_millis(10) {
+            rest(&mut rested, Duration::from_millis(1));
         }
     }
     // the plugin closed while recording: the file keeps what was played, with its length
@@ -797,6 +925,12 @@ mod portable_tests {
         m.soc.xip.fill(0xff); // (no instruction)
         let why = m.run(100).unwrap_err();
         assert!(m.halted().is_some() && why.contains("UnknownInstruction") && why.contains("0x02000120"), "{why}");
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_priority_macos_does_not_give_is_said() {
+        let why = high_priority(0).unwrap_err();
+        assert!(why.starts_with("The machine runs at the usual priority") && why.contains(" and "), "{why}");
     }
     #[test]
     fn a_panic_is_an_error_with_its_text() {
