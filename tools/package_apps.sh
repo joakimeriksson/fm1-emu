@@ -9,7 +9,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 platform=${1:?usage: tools/package_apps.sh PLATFORM}
-version=$(sed -nE 's/^version = "(.*)"/\1/p' Cargo.toml | head -1)
+if [ "${GITHUB_REF_NAME:-}" = "v0.0.0" ]; then
+  version=0.0.0
+else
+  version=$(sed -nE 's/^version = "(.*)"/\1/p' Cargo.toml | head -1)
+fi
 name=fm1-emu-$version-$platform
 out=target/release-apps
 rm -rf "$out/$name" "$out/$name.tar.gz" "$out/$name.zip"
