@@ -156,6 +156,7 @@ fn nz(f: u32, x: u64, bits: u32) -> u32 {
 // Selection has no side effects. An unmodelled first match stays a decode error.
 type Handler = fn(&mut X, &Ops, &mut dyn Bus);
 
+mod copex;
 mod dsp;
 mod multiply;
 mod other;
