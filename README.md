@@ -120,8 +120,11 @@ through the Nth erase or page program, to see what a firmware makes of a half-wr
 silent, as on a unit with no cable), a host enumerates it, and a USB-MIDI firmware shows up on the
 computer (macOS and Linux; on Windows the bus runs, but no MIDI device appears) as a MIDI device
 "<its product name> (emu)" that any program can play or talk to, Felucca's `fm1_install.py`
-included. It goes away when the firmware drops off USB. The controller supports both polling
-(Felucca) and interrupts (FM-1 Sampler). Headless, `--shot` with
+included. It goes away when the firmware drops off USB. A firmware with a USB serial console
+(CDC-ACM) gets a pseudo-terminal for it (macOS and Linux): once the device is up, fm1-live prints
+its path on stderr ("USB: CDC console on /dev/pts/3"; `/dev/ttys003` on a Mac), and `screen` or
+`minicom -D` on that path shows what the firmware prints and sends it what you type.
+The controller supports both polling (Felucca) and interrupts (FM-1 Sampler). Headless, `--shot` with
 `FM1_USB_SEND='MS:HEX;…'` sends MIDI over USB at those times and prints what comes back
 (`FM1_USB_TRACE`: the bus's transactions; `FM1_USB_SIE_NS`: the controller's register access time,
 an estimate, 1 µs by default).
