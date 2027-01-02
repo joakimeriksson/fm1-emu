@@ -100,5 +100,10 @@ to `relative` in the profile (if they turn the wrong way or jump, try `relative-
   controller plays (left out: as played). SLOOP plays channels 1–3 on tracks 1–3 whatever is
   selected, and a channel no track has (4–16) on the selected track: 16 makes your keys play
   the track you select.
+- `light`: the plugin sends the buttons' lights back as MIDI, for a controller whose pads light up
+  from what they send: a lit button is the note or CC bound to it with this velocity or value
+  (1-127, on many controllers the colour), and 0 when it goes out. Left out: nothing is sent. The
+  host has to route the plugin's MIDI output to the controller. As a VST3 only notes get out
+  (clap-wrapper passes on no CCs), so bind pads that send notes.
 - `fm1-live --midi-log` prints each message your controller sends and what it became.
 - The first binding that matches a message takes it; with `pass_unmapped`, the rest go to MIDI IN.
