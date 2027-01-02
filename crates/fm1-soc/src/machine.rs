@@ -354,6 +354,12 @@ impl LoopSkip {
         self.credit > 0
     }
 
+    /// Would `may_probe` let a probe run now? (It does not take the time's share.)
+    pub(crate) fn would_probe(&self, now: u64) -> bool {
+        let earned = (now.saturating_sub(self.credit_at) / 2048).min(CREDIT_MAX as u64) as i64;
+        self.enabled && now >= self.next_try && (self.credit + earned).min(CREDIT_MAX) > 0
+    }
+
     /// No probe for a while (doubling up to ~17 ms at 240 MHz, from now).
     fn back_off(&mut self, now: u64) {
         self.backoff = (self.backoff * 2).clamp(1 << 11, 1 << 22);
@@ -1035,7 +1041,32 @@ fn run_cpu1_in(c1: &mut Cpu, soc: &mut Soc, cycles: u64, probe: (u32, [u32; 16],
     // (`SPIN_CALL`: the budget holds to the instruction, so compiled code and the interpreter
     // end at the same one, and what cpu0 misses of the release is the same in both, and little).
     let mut probing = if until.is_some() { 0 } else { 512u64 };
+    let mut probe = probe;
+    let mut rearms = 0u32;
+    let mut rearm_hit = false;
+    // (see `Soc::core1_rearm`: none allowed, one retry every `REARM_RETRY` runs)
+    let allowed = match soc.core1_rearm {
+        0 if core1_rearms() == 0 => 0,
+        0 => {
+            soc.core1_rearm_wait += 1;
+            if soc.core1_rearm_wait >= REARM_RETRY { soc.core1_rearm_wait = 0; 1 } else { 0 }
+        }
+        a => a,
+    };
     while left > 0 {
+        // A run that began mid-job never gets back to where it began: when its probe has found
+        // nothing, probe again from here (an idle loop comes back round to any of its pcs with
+        // the same registers), as many times as `Soc::core1_rearm` allows. Not inside a repeat
+        // or a pending pair, whose state is not in the registers.
+        if probing == 0 && until.is_none() && rearms < allowed && left > 512
+            && c1.rep_end == 0 && c1.pair_pending.is_none() && c1.pred_skips.is_empty() && c1.hold_irq == 0
+        {
+            probe = (c1.pc, c1.regs, c1.sp);
+            c1.probe[..16].copy_from_slice(&c1.regs);
+            c1.probe[16] = c1.sp;
+            probing = 512;
+            rearms += 1;
+        }
         let irq = if soc.periph.any_pending() { soc.pending_irq_for(1) } else { None };
         if let Some((irq, prio)) = irq {
             if c1.irq_ready(prio) {
@@ -1103,17 +1134,36 @@ fn run_cpu1_in(c1: &mut Cpu, soc: &mut Soc, cycles: u64, probe: (u32, [u32; 16],
             break; // polling TIMER4, which stands still while core 1 runs
         }
         if c1.pc == probe.0 && c1.sp == probe.2 && c1.regs == probe.1 {
+            rearm_hit |= rearms > 0;
             break; // polling with nothing to do
         }
         if until.is_some_and(|w| !soc.still_waits(0, w)) {
             break; // cpu0 would get what it spins on now: back to it
         }
     }
+    if rearm_hit {
+        soc.core1_rearm = core1_rearms();
+    } else if rearms > 0 {
+        soc.core1_rearm -= soc.core1_rearm.div_ceil(4);
+    }
     // (a run that used its whole budget, cut by the cap: the rest of what it was due is not run)
     if left == 0 {
         soc.core1_dropped += cycles - budget;
     }
     Ok(budget - left)
+}
+
+/// A core 1 whose probes again from mid-run keep finding nothing tries one every this many runs.
+const REARM_RETRY: u32 = 16;
+
+/// FM1_CORE1_REARM: how many times a core 1 run may probe again from where it is, after its
+/// first probe found nothing (default 64; 0: never). A core 1 that polls between jobs otherwise
+/// runs its polling loop for real for the rest of a run that began mid-job. The probes are exact.
+pub(crate) fn core1_rearms() -> u32 {
+    static V: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| {
+        std::env::var("FM1_CORE1_REARM").ok().and_then(|v| v.parse().ok()).unwrap_or(64)
+    });
+    *V
 }
 
 /// cpu1's calls while cpu0 spins on a byte lock it holds (`run_cpu1`'s `until`): how far past

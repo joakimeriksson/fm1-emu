@@ -24,6 +24,9 @@ environment: the page's switches are its URL parameters (the README lists them).
 | `FM1_NO_JIT` | fm1-live | The interpreter instead of the JIT (the same audio, slower) |
 | `FM1_NO_BLOCKS` | fm1-live | The reference loop: cpu0 an instruction at a time, without the second core |
 | `FM1_NO_LOOPSKIP` | fm1-live, the plugin | Polling loops run round by round instead of being skipped (the same audio, slower). fm1-emu steps an instruction at a time and skips none |
+| `FM1_CORE1_REARM=N` | fm1-live, fm1-emu, the plugin | How many times a run of the second core may look for its idle loop again from where it is, after the first look found nothing (64; 0: never). The same audio and panel either way; only the second core's instruction count and the speed change |
+| `FM1_RTI_SERVICE` | fm1-live, fm1-emu, the plugin | Every `rti` of the first core ends its run, as before, instead of only one with an interrupt pending (the same audio, slower) |
+| `FM1_ISA_SCAN` | fm1-live, fm1-emu, the plugin | Decodes by scanning the whole instruction table instead of the classes a window's first two bytes allow (the same instructions, slower) |
 | `FM1_NO_RAM_BLOCKS` | fm1-live, fm1-emu, the plugin | Code in RAM runs a step at a time (the reference) |
 | `FM1_SUPERVISOR_START` | fm1-emu, fm1-live **†** | cpu0 starts in supervisor mode, with the one stack, instead of the user mode the loader hands it over in |
 | `FM1_FLASH_CUT=N` | fm1-live, fm1-emu, the plugin | Cuts the power half way through the Nth flash erase or page program (with `fm1-live --flash FILE`, the file keeps what is left) |

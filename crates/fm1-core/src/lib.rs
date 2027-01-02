@@ -109,9 +109,20 @@ pub trait Bus {
     /// Interrupts may have just been unmasked (`sti`, `icfg = R`): with one pending, the run
     /// loop must look before the next instruction, as it does after a slow-path instruction.
     fn irq_window(&mut self) {}
+    /// For `Cpu::irq_window_if`: the priority of the highest interrupt pending for this core
+    /// (Some(None): none pending); None: not known, so every window is opened.
+    fn pending_prio(&self) -> Option<Option<u8>> {
+        None
+    }
     /// The run loop must look before the next instruction, as it does after an instruction off
     /// the micro-op paths: `rti` (the SoC keeps "in an ISR" for its idle skipping, updated there).
     fn service(&mut self) {}
+    /// `rti` on `core`, with `depth` interrupts still in progress after it. The default is
+    /// `service`: the run loop looks before the next instruction. A bus that keeps "in an ISR"
+    /// itself and knows nothing is pending may let the run go on (fm1_soc's `Soc` for core 0).
+    fn rti(&mut self, _core: u32, _depth: usize) {
+        self.service()
+    }
     /// Writes so far to RAM words marked as code (`code_mark`), when the bus counts them: while
     /// the count stays the same, no block built from RAM can have changed. (None: compare.)
     fn code_writes(&self) -> Option<u64> {
@@ -545,6 +556,22 @@ impl Cpu {
         }
     }
 
+    /// `bus.irq_window()`, unless no pending interrupt could be taken now anyway (none pending,
+    /// or one at or below the level in progress, or masked): the run loop would look and do
+    /// nothing. Inside a rep block, a then-part or a pair the window always opens, as before.
+    #[inline]
+    fn irq_window_if<B: Bus>(&self, bus: &mut B) {
+        let transient = self.rep_end != 0 || !self.pred_skips.is_empty() || self.pair_pending.is_some() || self.hold_irq != 0;
+        if !transient {
+            match bus.pending_prio() {
+                Some(None) => return,
+                Some(Some(p)) if !self.irq_ready(p) => return,
+                _ => {}
+            }
+        }
+        bus.irq_window();
+    }
+
     /// Would an interrupt of priority `prio` be taken now? Only between
     /// whole constructs: not inside a rep block, a predicated `if {}` or a
     /// dual-issue pair, whose state lives in the core rather than on the
@@ -664,7 +691,7 @@ impl Cpu {
         let fast = pre.fast.map(Fast::specialise);
         // (a predicated block without an else part is a conditional jump: no careful path)
         let flags_live = fast.is_some_and(|f| f.sets_flags()) && flags_read_later(bus, pc + insn.entry.len as u32);
-        let careful = pair_head || matches!(fast, Some(Fast::IfBlk { has_else: true, .. })) || flags_live;
+        let careful = pair_head || matches!(fast, Some(Fast::IfBlk { has_else: true, .. })) || flags_live || fast.is_some_and(|f| f.careful_always());
         self.icache[slot] = Line { pc, len: insn.entry.len, pair_head, careful, flags_live, fast };
         self.icache_x[slot] = Some(LineX { win, entry: insn.entry, pre });
         Ok(slot)
@@ -1246,8 +1273,18 @@ impl Cpu {
             self.pc = pc;
             return pack(1, still, !still && bus.irq_pending(), false);
         }
+        let pc = self.pc;
         let (still, stop) = self.exec_careful(bus, op.fast, op.pair_head, gated, next_pc);
-        pack(1, still, stop, false)
+        // Back to the run loop where `step` of it, before it had a micro-op, mattered there:
+        // after `idle` and an sp move; a `testset` that found the byte taken (`Bus::spin`); a
+        // `lockset` refused (the lock's wait). The machine looks at the core's waits there.
+        let back = match op.fast {
+            Fast::Idle | Fast::SpMove { .. } => true,
+            Fast::TestSet { .. } => self.flags & F_Z != 0,
+            Fast::HwLock { .. } => self.pc == pc,
+            _ => false,
+        };
+        pack(1, still, stop || back, false)
     }
 
     /// How many instructions the block at pc holds up to `stop` (an instruction of it after the
@@ -1518,7 +1555,8 @@ impl Cpu {
             let Some(f) = l.fast else { break };
             // (an op that is careful only for its flags runs plainly: the interpreter sets them
             // always, and compiled code does for one marked `flags`)
-            let construct = |l: &Line| l.pair_head || matches!(l.fast, Some(Fast::IfBlk { has_else: true, .. }));
+            // (`Fast::careful_always`: ops the careful path runs, never compiled)
+            let construct = |l: &Line| l.pair_head || matches!(l.fast, Some(Fast::IfBlk { has_else: true, .. })) || l.fast.is_some_and(|f| f.careful_always());
             let mut op = BOp { fast: f, len: l.len, careful: construct(&l), pair_head: l.pair_head, glue: false, flags: l.flags_live };
             let q = p + l.len as u32;
             glued = false;
@@ -1808,13 +1846,54 @@ impl Cpu {
         let active = self.irq_levels.iter().fold(0u32, |m, &p| m | 1 << p);
         (self.sreg_store[0] & !0x2ff) | active | if self.ie { 0x200 } else { 0 }
     }
+    /// `psr` as read: the flags in its low four bits
+    #[inline]
+    fn psr(&self) -> u32 {
+        (self.sreg_store[5] & !0xf) | self.flags
+    }
+    /// `SREG_LIST[i]` as `sreg_get_named` reads it, by index (the push and pop of special
+    /// registers in ISR wrappers, without a name to match)
+    #[inline]
+    fn sreg_get_idx(&self, i: usize) -> u32 {
+        match i {
+            0 => self.get_ssp(),
+            1 => self.get_usp(),
+            2 => self.icfg(),
+            3 => self.psr(),
+            4 => self.sreg_store[6],
+            5 => self.rets,
+            6 => self.sreg_store[2],
+            7 => self.sreg_store[3],
+            8 => self.sreg_store[1],
+            _ => self.sp,
+        }
+    }
+    /// `SREG_LIST[i]` written as `set_sreg_named` writes it, by index
+    #[inline]
+    fn set_sreg_idx(&mut self, i: usize, v: u32) {
+        match i {
+            0 => self.set_ssp(v),
+            1 => self.set_usp(v),
+            2 => self.set_icfg(v),
+            3 => {
+                self.flags = v & 0xf;
+                self.sreg_store[5] = v;
+            }
+            4 => self.sreg_store[6] = v,
+            5 => self.rets = v & RETS_MASK,
+            6 => self.sreg_store[2] = v,
+            7 => self.sreg_store[3] = v,
+            8 => self.sreg_store[1] = v,
+            _ => self.sp = v,
+        }
+    }
     fn sregs(&self, n: &str) -> u32 {
         if n == "cnum" {
             self.core_id
         } else if n == "icfg" {
             self.icfg()
         } else if n == "psr" {
-            (self.sreg_store[5] & !0xf) | self.flags
+            self.psr()
         } else {
             self.sreg_store[Self::sreg_index(n)]
         }
@@ -2143,7 +2222,7 @@ impl Cpu {
             Fast::SetIe { on } => {
                 self.ie = on;
                 if on {
-                    bus.irq_window();
+                    self.irq_window_if(bus);
                 }
             }
             Fast::PushRegs { mask } => {
@@ -2166,9 +2245,9 @@ impl Cpu {
                 if mask & SREG_RETI != 0 {
                     self.nest_ok = true;
                 }
-                for (i, name) in SREG_LIST.iter().enumerate() {
+                for i in 0..SREG_LIST.len() {
                     if mask >> i & 1 != 0 {
-                        let val = sreg_get_named(self, name);
+                        let val = self.sreg_get_idx(i);
                         self.sp = self.sp.wrapping_sub(4);
                         bus.write32(self.sp, val);
                     }
@@ -2178,20 +2257,20 @@ impl Cpu {
                     self.flags = 0;
                 }
                 // (nesting may have opened: the run loop looks, as it did after the slow path)
-                bus.irq_window();
+                self.irq_window_if(bus);
             }
             Fast::PopSregs { mask } => {
                 if mask & SREG_RETI != 0 {
                     self.nest_ok = false;
                 }
-                for (i, name) in SREG_LIST.iter().enumerate().rev() {
+                for i in (0..SREG_LIST.len()).rev() {
                     if mask >> i & 1 != 0 {
                         let val = bus.read32(self.sp);
                         self.sp = self.sp.wrapping_add(4);
-                        self.set_sreg_named(name, val);
+                        self.set_sreg_idx(i, val);
                     }
                 }
-                bus.irq_window();
+                self.irq_window_if(bus);
             }
             Fast::Rti => {
                 // back to the mode the interrupt came from; with none in progress, user mode
@@ -2206,8 +2285,8 @@ impl Cpu {
                 }
                 // back in an outer ISR: it was interrupted with reti on its stack
                 self.nest_ok = !self.irq_levels.is_empty();
-                bus.service();
-                return Some(self.sregs("reti"));
+                bus.rti(self.core_id, self.irq_levels.len());
+                return Some(self.sreg_store[1]); // reti (`sreg_index`)
             }
             Fast::AddC { d, a, b, sub } => {
                 let y = self.regs[(b & 15) as usize];
@@ -2218,7 +2297,36 @@ impl Cpu {
             Fast::IcfgRd { d } => self.regs[(d & 15) as usize] = self.icfg(),
             Fast::IcfgWr { s } => {
                 self.set_icfg(self.regs[(s & 15) as usize]);
-                bus.irq_window();
+                self.irq_window_if(bus);
+            }
+            Fast::Idle => bus.idle(self.core_id),
+            Fast::SpMove { k } => match k {
+                0 => self.sp = self.get_usp(),
+                1 => self.set_usp(self.sp),
+                2 => self.sp = self.get_ssp(),
+                _ => self.set_ssp(self.sp),
+            },
+            Fast::PsrRd { d } => self.regs[(d & 15) as usize] = self.psr(),
+            Fast::TestSet { r } => {
+                // (as `execute`'s route 23)
+                let addr = self.regs[(r & 15) as usize];
+                let old = bus.read8(addr);
+                self.flags = (old & 0xf) as u32;
+                bus.write8(addr, 0xff);
+                if self.flags & F_Z != 0 && bus.fetch32(next_pc) == 0xfffd_e840 {
+                    bus.spin(self.core_id, addr);
+                }
+            }
+            Fast::IfZ { eq, target } => {
+                if (self.flags & F_Z != 0) == eq {
+                    return Some(target);
+                }
+            }
+            Fast::HwLock { set } => {
+                // (as `execute`'s route 3: held by the other core, retry; the two are 2 bytes)
+                if !bus.hw_lock(self.core_id, set) {
+                    return Some(next_pc.wrapping_sub(2));
+                }
             }
             Fast::BlockMove { base, mask, store, post, down } => {
                 let base = (base & 15) as usize;
@@ -5077,6 +5185,55 @@ mod tests {
         assert!(seen.keys().any(|s| s.starts_with("[--sp] = {psr")), "a special-register push: {seen:?}");
         assert!(seen.keys().any(|s| s.ends_with("} = [sp++]") && s.contains("reti")), "a special-register pop: {seen:?}");
     }
+    /// `irq_window_if` opens the window only when the pending interrupt could be taken now,
+    /// and always inside a construct; a bus that does not know (`pending_prio` None) gets every one.
+    #[test]
+    fn the_interrupt_window_opens_only_for_an_interrupt_that_can_be_taken() {
+        struct W { pending: Option<Option<u8>>, opened: u32 }
+        impl Bus for W {
+            fn read8(&mut self, _: u32) -> u8 { 0 }
+            fn read16(&mut self, _: u32) -> u16 { 0 }
+            fn read32(&mut self, _: u32) -> u32 { 0 }
+            fn write8(&mut self, _: u32, _: u8) {}
+            fn write16(&mut self, _: u32, _: u16) {}
+            fn write32(&mut self, _: u32, _: u32) {}
+            fn irq_window(&mut self) { self.opened += 1 }
+            fn pending_prio(&self) -> Option<Option<u8>> { self.pending }
+        }
+        let mut cpu = Cpu::new(0);
+        cpu.ie = true;
+        cpu.sreg_store[0] |= 0x100;
+        let opens = |cpu: &Cpu, pending: Option<Option<u8>>| {
+            let mut w = W { pending, opened: 0 };
+            cpu.irq_window_if(&mut w);
+            w.opened == 1
+        };
+        assert!(!opens(&cpu, Some(None)), "nothing pending");
+        assert!(opens(&cpu, None), "not known");
+        let p = (0..8).find(|&p| cpu.irq_ready(p)).expect("a priority that is taken");
+        assert!(opens(&cpu, Some(Some(p))), "one that is taken now");
+        cpu.ie = false;
+        assert!(!opens(&cpu, Some(Some(p))), "masked");
+        cpu.rep_end = 0x100;
+        assert!(opens(&cpu, Some(None)), "inside a rep block: as before");
+    }
+
+    /// The special registers pushed and popped by index read and write as by name.
+    #[test]
+    fn special_registers_by_index_are_the_named_ones() {
+        for (i, name) in SREG_LIST.iter().enumerate() {
+            for v in [0u32, 0xffff_ffff, 0x1234_5679, 0x8000_0203] {
+                let (mut a, mut b) = (Cpu::new(0), Cpu::new(0));
+                a.set_sreg_named(name, v);
+                b.set_sreg_idx(i, v);
+                for (j, other) in SREG_LIST.iter().enumerate() {
+                    assert_eq!(sreg_get_named(&a, other), b.sreg_get_idx(j), "{name} = {v:#x}, then {other}");
+                }
+                assert_eq!((a.flags, a.ie), (b.flags, b.ie), "{name} = {v:#x}");
+            }
+        }
+    }
+
     struct FlatRam {
         mem: Vec<u8>,
     }
@@ -5407,6 +5564,82 @@ mod tests {
         assert_eq!(ram.calls, vec![(1, true), (1, true), (1, false)]);
     }
 
+    /// `idle`, the sp moves, `R = psr`, `testset`, `ifeq` / `ifne goto` and `lockset` / `lockclr`
+    /// as micro-ops do what `execute` does with them: registers, flags, pc, memory and the bus
+    /// calls, from random states (the lock granted and refused, the byte taken and free).
+    #[test]
+    fn the_wait_and_lock_micro_ops_are_execute() {
+        #[derive(Default)]
+        struct B { mem: Vec<u8>, grant: bool, calls: Vec<(u8, u32, u32)> }
+        impl Bus for B {
+            fn read8(&mut self, a: u32) -> u8 { self.mem[a as usize & 0xff] }
+            fn read16(&mut self, a: u32) -> u16 { u16::from_le_bytes([self.read8(a), self.read8(a + 1)]) }
+            fn read32(&mut self, a: u32) -> u32 { u32::from_le_bytes([self.read8(a), self.read8(a + 1), self.read8(a + 2), self.read8(a + 3)]) }
+            fn write8(&mut self, a: u32, v: u8) { self.mem[a as usize & 0xff] = v }
+            fn write16(&mut self, a: u32, v: u16) { for (i, b) in v.to_le_bytes().into_iter().enumerate() { self.write8(a + i as u32, b) } }
+            fn write32(&mut self, a: u32, v: u32) { for (i, b) in v.to_le_bytes().into_iter().enumerate() { self.write8(a + i as u32, b) } }
+            fn idle(&mut self, core: u32) { self.calls.push((0, core, 0)) }
+            fn spin(&mut self, core: u32, addr: u32) { self.calls.push((1, core, addr)) }
+            fn hw_lock(&mut self, core: u32, set: bool) -> bool { self.calls.push((2, core, set as u32)); self.grant }
+        }
+        let syntaxes = ["idle", "sp = usp", "usp = sp", "sp = ssp", "ssp = sp", "R = psr", "testset b[R]", "ifeq goto #i", "ifne goto #i", "lockset", "lockclr"];
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut rnd = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
+        let mut tried = 0;
+        for syn in syntaxes {
+            // (the FPU table's `ifeq` / `ifne goto` have no samples: `40 e8` / `c0 e8`, offsets +8, -16)
+            let own: &[u64] = match syn {
+                "ifeq goto #i" => &[0x0004_e840, 0xfff8_e840],
+                "ifne goto #i" => &[0x0004_e8c0, 0xfff8_e8c0],
+                _ => &[],
+            };
+            let mut words: Vec<(u64, u8)> = fm1_isa::ISA.iter().filter(|e| e.syntax == syn).flat_map(|e| e.samples.iter().take(8).map(move |&w| (w, e.len))).collect();
+            words.extend(own.iter().map(|&w| (w, 4)));
+            assert!(!words.is_empty(), "{syn}: no samples");
+            {
+                for (sample, len) in words {
+                    for round in 0..64 {
+                        let mut code = vec![0u8; 0x100];
+                        code[0x40..0x48].copy_from_slice(&sample.to_le_bytes()[..8]);
+                        // (testset's retry pattern after it, half the time: `ifeq goto` back)
+                        if rnd() % 2 == 0 {
+                            code[0x40 + len as usize..0x44 + len as usize].copy_from_slice(&0xfffd_e840u32.to_le_bytes());
+                        }
+                        for b in code[0x80..].iter_mut() { *b = rnd() as u8 }
+                        let (core, regs, flags, sp, usp, ssp, psr) = (rnd() as u32 & 1, [(); 16].map(|_| 0x80 + (rnd() as u32 & 0x7f)), rnd() as u32 & 0xf, rnd() as u32, rnd() as u32, rnd() as u32, rnd() as u32);
+                        let make = || {
+                            let mut c = Cpu::new(core);
+                            (c.regs, c.flags, c.sp, c.pc) = (regs, flags, sp, 0x40);
+                            c.set_usp(usp);
+                            c.set_ssp(ssp);
+                            c.sreg_store[5] = psr;
+                            c
+                        };
+                        let (mut a, mut b) = (make(), make());
+                        let grant = round % 2 == 0;
+                        let (mut ba, mut bb) = (B { mem: code.clone(), grant, ..Default::default() }, B { mem: code, grant, ..Default::default() });
+                        let slot = a.fetch(&mut ba).unwrap();
+                        let line = a.icache[slot];
+                        assert!(matches!(line.fast, Some(f) if f.careful_always()), "{syn} {sample:#x}: {:?}", line.fast);
+                        a.step(&mut ba).unwrap();
+                        let slot = b.fetch(&mut bb).unwrap();
+                        let x = b.icache_x[slot].unwrap();
+                        let insn = Instruction { addr: b.pc, raw: x.win, entry: x.entry };
+                        let next_pc = b.pc + x.entry.len as u32;
+                        // (the reference: `execute` without the micro-op, as before it had one)
+                        let pre = Pre { fast: None, ..x.pre };
+                        b.execute(&mut bb, &insn, &pre, next_pc).unwrap();
+                        let what = format!("{syn} {sample:#x} round {round}");
+                        assert_eq!((a.pc, a.regs, a.flags, a.sp, a.get_usp(), a.get_ssp(), a.psr()), (b.pc, b.regs, b.flags, b.sp, b.get_usp(), b.get_ssp(), b.psr()), "{what}");
+                        assert_eq!((ba.mem, ba.calls), (bb.mem, bb.calls), "{what}");
+                        tried += 1;
+                    }
+                }
+            }
+        }
+        assert!(tried > 600, "{tried}");
+    }
+
     /// `Cpu::slow_hist` (with `profile`): an instruction off the micro-op path under its class
     /// name, after F (it has a micro-op), H (a pair's head) and P (a pair is in flight).
     #[test]
@@ -5424,8 +5657,9 @@ mod tests {
         let mut got: Vec<(&str, u64)> = cpu.slow_hist.iter().map(|(k, n)| (*k, *n)).collect();
         got.sort();
         let head = format!("FH-{head}");
-        assert_eq!(got, [("---lockclr", 1000), ("---lockset", 1000), ("F-Pnop", 1000), (head.as_str(), 1000)]);
-        assert_eq!(cpu.route_hist[31], 1000, "the goto, a micro-op");
+        // (lockset and lockclr have micro-ops: `Fast::HwLock`)
+        assert_eq!(got, [("F-Pnop", 1000), (head.as_str(), 1000)]);
+        assert_eq!(cpu.route_hist[31], 3000, "the goto, lockset and lockclr: micro-ops");
     }
 
     #[test]
@@ -8079,7 +8313,9 @@ impl Fast {
         Some(match *self {
             Fast::Mov { d, s } | Fast::Ext { d, s, .. } | Fast::BitExt { d, s, .. } | Fast::Un { d, s, .. }
             | Fast::ShlI { d, s, .. } | Fast::SarI { d, s, .. } | Fast::AddRI { d, s, .. } => (m(s), m(d)),
-            Fast::MovI { d, .. } | Fast::RFromSp { d, .. } | Fast::IcfgRd { d } => (0, m(d)),
+            Fast::MovI { d, .. } | Fast::RFromSp { d, .. } | Fast::IcfgRd { d } | Fast::PsrRd { d } => (0, m(d)),
+            Fast::TestSet { r } => (m(r), 0),
+            Fast::IfZ { .. } | Fast::HwLock { .. } | Fast::Idle | Fast::SpMove { .. } => (0, 0),
             Fast::FOp { d, a, b, op: 7 | 8 } => (m(a) | m(b) | m(d), m(d)),
             Fast::Alu3 { d, a, b, .. } | Fast::FOp { d, a, b, .. } | Fast::MinMax { d, a, b, .. } | Fast::Div { d, a, b, .. } => (m(a) | m(b), m(d)),
             Fast::Alu3I { d, a, .. } => (m(a), m(d)),
@@ -8192,7 +8428,8 @@ impl Fast {
             Fast::Raw { route: 39, .. } => false,
             Fast::Alu3 { .. } | Fast::Alu3I { .. } | Fast::Alu2 { .. } | Fast::Alu2I { .. } | Fast::A4 { .. }
             | Fast::ShlI { .. } | Fast::SarI { .. } | Fast::Ext { .. } | Fast::BitExt { .. } | Fast::BitIns { .. } => true,
-            Fast::AddRI { .. } | Fast::Raw { .. } | Fast::Swap { .. } | Fast::AddC { .. } => true,
+            Fast::AddRI { .. } | Fast::Raw { .. } | Fast::Swap { .. } | Fast::AddC { .. } | Fast::TestSet { .. } => true,
+            Fast::Idle | Fast::SpMove { .. } | Fast::PsrRd { .. } | Fast::IfZ { .. } | Fast::HwLock { .. } => false,
             Fast::Un { k, .. } => !matches!(k, 1 | 2),
             Fast::Div { k, .. } => k < 2,
             Fast::FOp { op, .. } => matches!(op, 5 | 6),
@@ -8220,7 +8457,8 @@ impl Fast {
     fn reads_flags(&self) -> bool {
         match *self {
             Fast::Raw { route, raw } if raw_reg_only(route, raw) => false,
-            Fast::Raw { .. } | Fast::Swap { .. } | Fast::AddC { .. } => true,
+            Fast::Raw { .. } | Fast::Swap { .. } | Fast::AddC { .. } | Fast::PsrRd { .. } | Fast::IfZ { .. } => true,
+            Fast::Idle | Fast::SpMove { .. } | Fast::TestSet { .. } | Fast::HwLock { .. } => false,
             Fast::PushSregs { mask } => mask & SREG_PSR != 0,
             Fast::PushRegs { .. } | Fast::PopRegs { .. } | Fast::PopSregs { .. } | Fast::Rti => false,
             Fast::Mov { .. } | Fast::MovI { .. } | Fast::Alu3 { .. } | Fast::Alu3I { .. } | Fast::Alu2 { .. }
@@ -8247,6 +8485,11 @@ impl Fast {
         matches!(self, Fast::SetIe { on: false } | Fast::IcfgRd { .. }) || self.reg_only()
     }
 
+    /// Ops that are always run by the careful path, never compiled (`Fast::Idle` and those after it)
+    fn careful_always(&self) -> bool {
+        matches!(self, Fast::Idle | Fast::SpMove { .. } | Fast::PsrRd { .. } | Fast::TestSet { .. } | Fast::IfZ { .. } | Fast::HwLock { .. })
+    }
+
     /// May this op change pc to anything but the next instruction?
     fn may_jump(&self) -> bool {
         matches!(
@@ -8254,6 +8497,7 @@ impl Fast {
             Fast::BrI { .. } | Fast::BrR { .. } | Fast::Goto { .. } | Fast::Call { .. } | Fast::Rts
                 | Fast::CallR { .. } | Fast::GotoR { .. } | Fast::BitBr { .. } | Fast::DecBr { .. } | Fast::PopPc { .. } | Fast::PopRet | Fast::PopMask { .. }
                 | Fast::IfBlk { .. } | Fast::BrIEq { .. } | Fast::BrINe { .. } | Fast::Tb { .. } | Fast::Rti
+                | Fast::IfZ { .. } | Fast::HwLock { .. }
         )
     }
 
@@ -8596,6 +8840,21 @@ enum Fast {
     /// `R = icfg` / `icfg = R`
     IcfgRd { d: u8 },
     IcfgWr { s: u8 },
+    // careful (`fetch_at`), so never compiled: run by the careful path without `execute`'s
+    // decode and `exec_syntax`'s string match; it returns to the run loop after one where `step`
+    // of it mattered (`exec_careful_op`)
+    /// `idle`: `Bus::idle`
+    Idle,
+    /// `sp = usp` (0), `usp = sp` (1), `sp = ssp` (2), `ssp = sp` (3) (an RTOS's context switch)
+    SpMove { k: u8 },
+    /// `R = psr`: the saved psr bits with the live flags
+    PsrRd { d: u8 },
+    /// `testset b[R]` (route 23)
+    TestSet { r: u8 },
+    /// `ifeq goto` / `ifne goto` (route 24): on psr's Z
+    IfZ { eq: bool, target: u32 },
+    /// `lockset` / `lockclr` (route 3): the cores' hardware lock; refused, the core retries it
+    HwLock { set: bool },
     /// `{regs} = [R+]` / `[R+] = {regs}` (and `[R++]`: the base moves past the block); `down`:
     /// `[-R]` / `[--R]`, the block below the base (`--`: the base moves to its start)
     BlockMove { base: u8, mask: u16, store: bool, post: bool, down: bool },
@@ -8838,6 +9097,9 @@ fn fast_raw(route: u16, insn: &Instruction, alu4: &Option<Alu4>, bittest: &Optio
     let raw = insn.raw;
     let next_pc = insn.addr.wrapping_add(insn.entry.len as u32);
     match route {
+        3 => Some(Fast::HwLock { set: insn.entry.name == "lockset" }),
+        23 if insn.entry.name == "testset_b_r" => Some(Fast::TestSet { r: (raw & 0xf) as u8 }),
+        24 => Some(Fast::IfZ { eq: raw & 0x80 == 0, target: (next_pc as i64 + 2 * ((raw >> 16) as u16 as i16 as i64)) as u32 }),
         0 => {
             let t = (*bittest)?;
             let (mk, mv) = rhs_kind(t.mask);
@@ -9373,6 +9635,7 @@ fn fast_of(insn: &Instruction, s: &'static str) -> Option<Fast> {
         "cli" => return Some(Fast::SetIe { on: false }),
         "sti" => return Some(Fast::SetIe { on: true }),
         "R = icfg" => return Some(Fast::IcfgRd { d: r(0)? }),
+        "R = psr" => return Some(Fast::PsrRd { d: r(0)? }),
         "icfg = R" => return Some(Fast::IcfgWr { s: r(0)? }),
         // block push / pop without rets (exec_syntax's arm): 2-byte `6n 04` / `4n 04`, the
         // registers [max(n, 3) .. min(n, 4)]; 4-byte `d8 e8` / `d4 e8`, a mask at bits 16-31
@@ -9386,6 +9649,11 @@ fn fast_of(insn: &Instruction, s: &'static str) -> Option<Fast> {
             return Some(if s.starts_with("[--sp]") { Fast::PushRegs { mask } } else { Fast::PopRegs { mask } });
         }
         "rti" => return Some(Fast::Rti),
+        "idle" => return Some(Fast::Idle),
+        "sp = usp" => return Some(Fast::SpMove { k: 0 }),
+        "usp = sp" => return Some(Fast::SpMove { k: 1 }),
+        "sp = ssp" => return Some(Fast::SpMove { k: 2 }),
+        "ssp = sp" => return Some(Fast::SpMove { k: 3 }),
         "R = R + R + c" => return Some(Fast::AddC { d: r(0)?, a: r(1)?, b: r(2)?, sub: false }),
         "R = R - R - !c" => return Some(Fast::AddC { d: r(0)?, a: r(1)?, b: r(2)?, sub: true }),
         "btbclr" if insn.raw as u16 == 0x0023 => return None, // exec_syntax raises the exception
