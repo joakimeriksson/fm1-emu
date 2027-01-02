@@ -88,6 +88,11 @@ impl P33 {
         self.changed += 1;
     }
 
+    /// TRIAL (`FM1_TRIAL_JAMESOS`): a main-domain register as the loader left it.
+    pub fn set_reg(&mut self, addr: u16, v: u8) {
+        self.regs[Self::index(addr, false)] = v;
+    }
+
     /// A register's value as the firmware last left it (`rtc`: the RTC domain's bank).
     pub fn reg(&self, addr: u16, rtc: bool) -> u8 {
         self.regs[Self::index(addr, rtc)]
