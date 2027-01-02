@@ -794,7 +794,15 @@ impl Cpu {
                         let r0 = self.regs[(r & 15) as usize];
                         // iterations until the decremented register equals v (2^32 when it does now)
                         let total = match r0.wrapping_sub(v) as u64 { 0 => 1 << 32, t => t };
-                        let k = total.min(room);
+                        // (a stretch whose probe began at this very instruction: no further than to
+                        // where the register is as it was then. The runner looks there, as it does
+                        // after each iteration of the interpreter's: with the rest the same too,
+                        // core 1 is polling with nothing to do)
+                        let back = match r0.wrapping_sub(self.probe[(r & 15) as usize]) as u64 {
+                            d if stretch && d != 0 && pc == self.stop_pc => d,
+                            _ => u64::MAX,
+                        };
+                        let k = total.min(room).min(back);
                         if k > 0 {
                             self.regs[(r & 15) as usize] = r0.wrapping_sub(k as u32);
                             if k == total {
