@@ -4018,6 +4018,27 @@ mod tests {
     }
 
     #[test]
+    fn core_1_back_in_its_delay_loop_ends_its_run_compiled_as_interpreted() {
+        // Uranus 16's core 1 polls with a delay between its looks: `r0 = 256; if (--r0 != 0) goto
+        // self`, run in one go (`run_fast`). A run that begins inside the delay ends where the
+        // register is back at what it was then (polling with nothing to do), which the one go
+        // must not pass: core 1 then ran on to the slice's end, compiled only.
+        // r0 = 256; if (--r0 != 0) goto -4; goto -10
+        let code = [0x40, 0xe0, 0x00, 0x01, 0x00, 0xea, 0xfe, 0xff, 0xf7, 0x9b];
+        let run = |jit: bool| {
+            let (_, mut soc) = machine(&code, &[], false);
+            let mut c1 = Cpu::new(XIP_BASE);
+            c1.core_id = 1;
+            c1.jit_on = jit;
+            c1.stop_checks = true;
+            [100u64, 1024, 1024, 37, 1024, 700, 1024].map(|k| (run_cpu1(&mut c1, &mut soc, k, None).unwrap(), c1.pc, c1.regs[0]))
+        };
+        let want = run(false);
+        assert_eq!(want[1], (258, XIP_BASE + 4, 157), "a round, and back where it began");
+        assert_eq!(run(true), want);
+    }
+
+    #[test]
     fn a_chip_reset_clears_the_hw_units() {
         // the FFT / vector unit, the EQ and the sample-rate converter with a job done and their
         // registers set: after a reset they read as at power-on (JL_FFT's CON 0, not the 0x10100
